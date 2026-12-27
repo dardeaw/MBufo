@@ -16,8 +16,7 @@ Text chat works end to end; long prompts are supported via chunked prefill.
 | Artifact | Pinned identity |
 | --- | --- |
 | thinkingmachines Inkling-2-Mini GGUF (h6-lbf16-UD-Q4_K_M) | operator-supplied file |
-| DSpark draft (BF16 / Q8_0) | operator-supplied file |
-| DFlash2 draft `Inkling-2-Mini-DFlash2-Q4_K_M.gguf` | sha256 `cdc7f89e…ed421` (upstream `gufo-org/Inkling-2-Mini-DFlash2-GGUF`) |
+| Eagle3 draft `neutrino-2-draft.gguf` (default speculative draft) | sha256 `943a5445…86d7de` (upstream `FermionResearch/Neutrino-2-Draft`) |
 | Reference HF checkpoint (ground truth only) | local `inkling-2-mini-hf` safetensors |
 
 The operator obtains the checkpoint and accepts its terms independently.
@@ -42,17 +41,17 @@ mbufo serve llm \
   -c 4096 --sessions 1 -p 18742 -i 127.0.0.1
 ```
 
-Optional speculative decoding (target verifies every token, so output is
-unaffected either way). Measured acceptance/speed is in
-[Benchmarks](BENCHMARKS.md):
+Speculative decoding is on by default: when no draft flags are given, the
+server automatically uses the Eagle3 draft beside the model
+(`neutrino-2-draft.gguf`, served through the dspark backend by draft kind;
+target verifies every token, so output is unaffected either way). Measured
+acceptance/speed is in [Benchmarks](BENCHMARKS.md). To select the draft
+explicitly:
 
 ```sh
-# DSpark draft
+# Eagle3 draft (the default when it sits beside the backbone)
 mbufo serve llm --model <backbone.gguf> \
-  --speculative dspark --dspark-model <models-dir>/inkling-2-mini/dspark-Inkling-2-Mini-Q8_0.gguf
-# DFlash2 draft (5-layer, candidate selector)
-mbufo serve llm --model <backbone.gguf> \
-  --speculative dflash2 --dflash-model <models-dir>/inkling-2-mini/Inkling-2-Mini-DFlash2-Q4_K_M.gguf
+  --speculative dspark --dspark-model <models-dir>/inkling-2-mini/neutrino-2-draft.gguf
 ```
 
 Required environment for single-instance tests (production service must be

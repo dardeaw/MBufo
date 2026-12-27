@@ -122,6 +122,15 @@ std::optional<InklingConfig> InklingConfig::FromGguf(
           .value_or(cfg.intermediate_size);
   cfg.expert_weights_scale =
       gguf.GetMetadataFloat32("inkling2.expert_weights_scale").value_or(8.0F);
+  cfg.trellis_experts =
+      gguf.GetMetadataBool("neutrino2.packed_experts").value_or(false);
+  cfg.draft_kind =
+      std::string(gguf.GetMetadataString("neutrino2.draft_kind").value_or(""));
+  if (!cfg.draft_kind.empty() && cfg.draft_kind != "eagle3_v2_nf4_g128_v2") {
+    Refuse(error_msg,
+           "inkling: unknown neutrino2.draft_kind '" + cfg.draft_kind + "'");
+    return std::nullopt;
+  }
 
   cfg.situ_beta =
       gguf.GetMetadataFloat32("inkling2.activation.situ_beta").value_or(4.0F);

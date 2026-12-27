@@ -2,16 +2,24 @@
   "schema_version": 1,
   "phase": "A2",
   "frozen_default_kv": "k8v4",
-  "baseline_required_modes": ["f16", "q8", "k8v4"],
+  "baseline_required_modes": [
+    "f16",
+    "q8",
+    "k8v4"
+  ],
   "engines": [
     {
       "engine": "deepseek_v4_flash",
       "arch": "deepseek4",
-      "geometry_kinds": ["mla"],
+      "geometry_kinds": [
+        "mla"
+      ],
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "none",
-      "kv_native_modes": ["f16"],
+      "kv_native_modes": [
+        "f16"
+      ],
       "kv_default_fallback": "f16",
       "meets_kv_baseline": false,
       "baseline_exempt": true,
@@ -21,11 +29,15 @@
     {
       "engine": "deepseek41flash",
       "arch": "deepseek41",
-      "geometry_kinds": ["mla"],
+      "geometry_kinds": [
+        "mla"
+      ],
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "none",
-      "kv_native_modes": ["f16"],
+      "kv_native_modes": [
+        "f16"
+      ],
       "kv_default_fallback": "f16",
       "meets_kv_baseline": false,
       "baseline_exempt": true,
@@ -35,44 +47,74 @@
     {
       "engine": "gemma4",
       "arch": "gemma4",
-      "geometry_kinds": ["softmax-gqa"],
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "glimmer",
       "arch": "muse-glimmer",
-      "geometry_kinds": ["softmax-gqa"],
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "gptoss",
       "arch": "gpt-oss",
-      "geometry_kinds": ["softmax-gqa"],
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
       "decode_origin": "core",
       "prefill_origin": "model-private",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "inkling",
       "arch": "inkling2",
-      "geometry_kinds": ["softmax-gqa"],
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
-      "kv_native_modes": ["f16", "q8", "k8v4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true,
       "note": "Keys intentionally stay >= 8-bit (post-RoPE outliers; private StoreKvQ8ByPos/AttentionPrefillQ8 take BlockedKvQ8View); k4v8/q4 remain rejected at load"
@@ -80,79 +122,157 @@
     {
       "engine": "laguna",
       "arch": "laguna",
-      "geometry_kinds": ["softmax-gqa"],
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "lfm3",
       "arch": "lfm3",
-      "geometry_kinds": ["softmax-gqa"],
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "llama",
       "arch": "llama",
-      "geometry_kinds": ["softmax-gqa"],
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "nemochonk",
       "arch": "nemochonk",
-      "geometry_kinds": ["linear-recurrent", "softmax-gqa"],
+      "geometry_kinds": [
+        "linear-recurrent",
+        "softmax-gqa"
+      ],
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "qwen",
       "arch": "qwen4/qwen35",
-      "geometry_kinds": ["softmax-gqa", "linear-recurrent"],
+      "geometry_kinds": [
+        "softmax-gqa",
+        "linear-recurrent"
+      ],
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "qwen35moe",
       "arch": "qwen4moe",
-      "geometry_kinds": ["softmax-gqa"],
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
     },
     {
       "engine": "qwen38_flash_next",
       "arch": "qwen4exp",
-      "geometry_kinds": ["softmax-gqa", "linear-recurrent"],
+      "geometry_kinds": [
+        "softmax-gqa",
+        "linear-recurrent"
+      ],
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
-      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
       "kv_default_fallback": "k8v4",
       "meets_kv_baseline": true
+    },
+    {
+      "engine": "hy4_flash",
+      "arch": "hy_v4_flash",
+      "geometry_kinds": [
+        "mla",
+        "softmax-gqa"
+      ],
+      "decode_origin": "model-private",
+      "prefill_origin": "model-private",
+      "split_k_origin": "none",
+      "kv_native_modes": [
+        "f16"
+      ],
+      "kv_default_fallback": "f16",
+      "meets_kv_baseline": false,
+      "baseline_exempt": true,
+      "exemption_expiry": "2027-06-30",
+      "baseline_gap_reason": "hy4_flash uses hybrid sparse MLA and SWA ring buffers; blocked Q8/K8V4 are not yet enabled on this engine"
     }
   ]
 }

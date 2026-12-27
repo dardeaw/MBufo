@@ -32,7 +32,8 @@ inline constexpr std::string_view kDefaultKvKeyRotation = "adaptive";
 [[nodiscard]] inline std::string_view DefaultKvQuantForArchitecture(
     std::string_view arch) {
   if (arch == "deepseek4" || arch == "deepseek4-dspark" ||
-      arch == "deepseek41" || arch == "deepseek41-dspark")
+      arch == "deepseek41" || arch == "deepseek41-dspark" ||
+      arch == "hy_v4_flash")
     return "f16";
   return kDefaultKvQuant;
 }

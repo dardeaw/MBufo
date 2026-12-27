@@ -2769,7 +2769,8 @@
       const isChat = m && (!m.task || m.task === 'chat') && !m.sidecar;
       if (!isChat) return [];
       if (arch === 'deepseek4' || arch === 'deepseek4-dspark' ||
-          arch === 'deepseek41' || arch === 'deepseek41-dspark') return ['f16'];
+          arch === 'deepseek41' || arch === 'deepseek41-dspark' ||
+          arch === 'hy_v4_flash') return ['f16'];
       if (arch === 'inkling2') return ['k8v4', 'q8', 'f16'];
       return ['k8v4', 'q8', 'k4v8', 'q4', 'f16'];
     }
@@ -2795,6 +2796,8 @@
           o.textContent = 'f16 (Native MLA+FP4)';
         } else if (v === 'f16' && (arch === 'deepseek4' || arch === 'deepseek4-dspark')) {
           o.textContent = 'f16 (Native MLA)';
+        } else if (v === 'f16' && arch === 'hy_v4_flash') {
+          o.textContent = 'f16 (Native sparse MLA)';
         } else {
           o.textContent = KV_LABELS[v] || v;
         }

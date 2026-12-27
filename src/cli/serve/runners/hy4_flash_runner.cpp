@@ -1,0 +1,811 @@
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <hip/hip_runtime_api.h>
+
+#include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/runners/runner_common.hpp"
+#include "src/cli/serve/text_model_runner.hpp"
+#include "src/core/engine/attention_contract.hpp"
+#include "src/core/engine/moe_contract.hpp"
+#include "src/core/reasoning.hpp"
+#include "src/core/sampling.hpp"
+#include "src/models/hy4_flash/chat_template.hpp"
+#include "src/models/hy4_flash/engine_adapter.hpp"
+#include "src/models/hy4_flash/ext_compat.hpp"
+#include "src/models/hy4_flash/runtime/hy4_dfly.hpp"
+#include "src/models/hy4_flash/image_cache.hpp"
+#include "src/models/hy4_flash/runtime/hy4_runtime.hpp"
+#include "src/models/hy4_flash/runtime/hy4_vision.hpp"
+#include "src/models/hy4_flash/vision_prompt.hpp"
+#include "src/models/hy4_flash/runtime/tokenizer.hpp"
+#include "src/models/hy4_flash/text_contract.hpp"
+#include "src/models/hy4_flash/tool_calls.hpp"
+
+namespace mbufo::server {
+
+namespace hy4 = models::hy4_flash;
+
+namespace {
+
+
+class Hy4ImageInputs final : public hy4::ImageInputs {
+ public:
+  Hy4ImageInputs(hy4::VisionEncoder* vision,
+                 std::shared_ptr<const hy4::ImagePrompt> prompt)
+      : vision_(vision), prompt_(std::move(prompt)) {
+    spans_.reserve(prompt_->images.size());
+    encoded_.resize(prompt_->images.size());
+    for (const auto& img : prompt_->images) spans_.push_back(img.span);
+  }
+  [[nodiscard]] std::span<const hy4::ImageSpan> Spans() const override {
+    return spans_;
+  }
+  [[nodiscard]] const float* Embeddings(std::size_t index,
+                                        std::string* error) override {
+    if (index >= prompt_->images.size()) {
+      if (error) *error = "image index out of range";
+      return nullptr;
+    }
+    if (!encoded_[index]) {
+      const auto& img = *prompt_->images[index].image;
+      encoded_[index] =
+          vision_->Encode(img.pixels.pixels.data(), img.pixels.width, img.pixels.height, error);
+      if (!encoded_[index]) return nullptr;
+    }
+    return encoded_[index]->data();
+  }
+
+ private:
+  hy4::VisionEncoder* vision_;
+  std::shared_ptr<const hy4::ImagePrompt> prompt_;
+  std::vector<hy4::ImageSpan> spans_;
+  std::vector<std::shared_ptr<const hy4::DeviceRows>> encoded_;
+};
+
+struct Hy4ImageContext final : TextPromptContext {
+  std::shared_ptr<Hy4ImageInputs> inputs;
+  std::shared_ptr<const hy4::ImagePrompt> prompt;
+};
+
+inline constexpr std::string_view kHy4FlashStateAbi =
+    "hy4flash-gfx1151-state-v1";
+
+class Hy4FlashDecodeKernel final
+    : public core::compute::flash_sink::IFlashDecodeKernel {
+ public:
+  [[nodiscard]] bool Decode(
+      const core::compute::flash_sink::FlashDecodeArgs&) const override {
+    return false;
+  }
+  [[nodiscard]] std::string_view Name() const override {
+    return "hy4_flash_hybrid_mla_swa";
+  }
+};
+
+const Hy4FlashDecodeKernel& DecodeKernel() {
+  static const Hy4FlashDecodeKernel kKernel;
+  return kKernel;
+}
+
+hy4::ext::ChatRole ConvertRole(tokenization::ChatRole role) {
+  switch (role) {
+    case tokenization::ChatRole::kSystem:
+      return hy4::ext::ChatRole::kSystem;
+    case tokenization::ChatRole::kDeveloper:
+      return hy4::ext::ChatRole::kDeveloper;
+    case tokenization::ChatRole::kUser:
+      return hy4::ext::ChatRole::kUser;
+    case tokenization::ChatRole::kAssistant:
+      return hy4::ext::ChatRole::kAssistant;
+    case tokenization::ChatRole::kTool:
+      return hy4::ext::ChatRole::kTool;
+  }
+  return hy4::ext::ChatRole::kUser;
+}
+
+hy4::ext::ChatRequest ConvertRequest(const ChatRequest& req) {
+  hy4::ext::ChatRequest out;
+  out.reasoning = req.reasoning;
+  out.add_vision_id = req.add_vision_id;
+  switch (req.tool_choice) {
+    case ChatRequest::ToolChoice::kAuto:
+      out.tool_choice = hy4::ext::ChatRequest::ToolChoice::kAuto;
+      break;
+    case ChatRequest::ToolChoice::kNone:
+      out.tool_choice = hy4::ext::ChatRequest::ToolChoice::kNone;
+      break;
+    case ChatRequest::ToolChoice::kRequired:
+      out.tool_choice = hy4::ext::ChatRequest::ToolChoice::kRequired;
+      break;
+  }
+  out.tools.reserve(req.tools.size());
+  for (const auto& t : req.tools) {
+    out.tools.push_back(hy4::ext::ChatTool{
+        .name = t.name,
+        .description = t.description,
+        .parameters_json = t.parameters_json,
+        .definition_json = t.definition_json,
+    });
+  }
+  out.messages.reserve(req.messages.size());
+  for (const auto& m : req.messages) {
+    hy4::ext::ChatMessage cm;
+    cm.role = ConvertRole(m.role);
+    cm.content = m.content;
+    cm.reasoning_content = m.thought;
+    cm.thought = m.thought;
+    cm.tool_call_id = m.tool_call_id;
+    for (const auto& tc : m.tool_calls) {
+      hy4::ext::ChatMessage::ToolCall ctc;
+      ctc.name = tc.name;
+      ctc.id = tc.id;
+      for (const auto& arg : tc.arguments) {
+        ctc.arguments.push_back(hy4::ext::ChatMessage::ToolArgument{
+            .name = arg.name,
+            .value = arg.value,
+            .is_string = arg.is_string,
+        });
+      }
+      cm.tool_calls.push_back(std::move(ctc));
+    }
+    for (const auto& img : m.images) {
+      cm.images.push_back(hy4::ext::ChatMessage::ImagePart{
+          .offset = img.offset,
+          .bytes = img.bytes,
+      });
+    }
+    out.messages.push_back(std::move(cm));
+  }
+  return out;
+}
+
+class Hy4FlashTextRunnerState final : public TextRunnerState {
+ public:
+  explicit Hy4FlashTextRunnerState(std::unique_ptr<hy4::Session> session,
+                                     std::uint32_t max_context)
+      : session_(std::move(session)), max_context_(max_context) {}
+
+  void SetCancellationCheck(const CancellationCheck& is_cancelled) override {
+    is_cancelled_ = is_cancelled;
+  }
+  void Invalidate() noexcept override { valid_ = false; }
+  [[nodiscard]] bool valid() const noexcept { return valid_; }
+  void set_valid(bool v) noexcept { valid_ = v; }
+  [[nodiscard]] hy4::Session& session() const noexcept { return *session_; }
+  [[nodiscard]] std::uint32_t max_context() const noexcept {
+    return max_context_;
+  }
+  [[nodiscard]] std::size_t position() const noexcept { return position_; }
+  void set_position(std::size_t p) noexcept { position_ = p; }
+  [[nodiscard]] bool stop_at_eos() const noexcept { return stop_at_eos_; }
+  void set_stop_at_eos(bool v) noexcept { stop_at_eos_ = v; }
+  [[nodiscard]] bool has_pending_anchor() const noexcept {
+    return has_pending_anchor_;
+  }
+  [[nodiscard]] std::int32_t pending_anchor() const noexcept {
+    return pending_anchor_;
+  }
+  void set_pending_anchor(std::int32_t tok) noexcept {
+    pending_anchor_ = tok;
+    has_pending_anchor_ = true;
+  }
+  void clear_pending_anchor() noexcept { has_pending_anchor_ = false; }
+  [[nodiscard]] std::size_t ActiveMemoryBytes() const noexcept {
+    return 0u;
+  }
+
+ private:
+  std::unique_ptr<hy4::Session> session_;
+  std::uint32_t max_context_{0};
+  std::size_t position_{0};
+  bool stop_at_eos_{true};
+  bool valid_{true};
+  bool has_pending_anchor_{false};
+  std::int32_t pending_anchor_{0};
+  CancellationCheck is_cancelled_;
+};
+
+Hy4FlashTextRunnerState& RequireHy4State(TextRunnerState& state) {
+  auto* s = dynamic_cast<Hy4FlashTextRunnerState*>(&state);
+  if (s == nullptr || !s->valid()) {
+    throw std::invalid_argument("Invalid Hy4-Flash runner state");
+  }
+  return *s;
+}
+
+const Hy4FlashTextRunnerState& RequireHy4State(const TextRunnerState& state) {
+  const auto* s = dynamic_cast<const Hy4FlashTextRunnerState*>(&state);
+  if (s == nullptr || !s->valid()) {
+    throw std::invalid_argument("Invalid Hy4-Flash runner state");
+  }
+  return *s;
+}
+
+std::int32_t ArgmaxLogits(hy4::Session& s, std::uint32_t row, bool frontier) {
+  if (frontier) {
+    if (auto am = s.LastArgmax()) return *am;
+  } else {
+    if (auto am = s.Argmax(row)) return *am;
+  }
+  const auto span =
+      frontier ? std::span<const float>(s.LastLogits()) : s.PassLogits(row);
+  float best = span[0];
+  std::int32_t id = 0;
+  for (std::size_t j = 1; j < span.size(); ++j) {
+    if (span[j] > best) {
+      best = span[j];
+      id = static_cast<std::int32_t>(j);
+    }
+  }
+  return id;
+}
+
+class Hy4FlashTextRunner final : public HipTextModelRunner {
+ public:
+  Hy4FlashTextRunner(
+      std::shared_ptr<hy4::ServingModel> model, std::uint32_t max_context,
+      std::optional<core::engine::AttentionGeometry> attention_geometry,
+      std::optional<core::engine::MoeGeometry> moe_geometry)
+      : model_(std::move(model)),
+        max_context_(max_context),
+        attention_geometry_(std::move(attention_geometry)),
+        moe_geometry_(std::move(moe_geometry)),
+        batched_decode_(*this),
+        batched_advance_(*this) {}
+
+  const core::engine::DeviceMemoryOwner* OwnedModel() const override {
+    return model_.get();
+  }
+
+  [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
+  FlashDecodeKernel() const override {
+    return DecodeKernel();
+  }
+
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return model_->HasDrafter() ? &batched_decode_ : nullptr;
+  }
+
+  [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
+      const noexcept override {
+    return &batched_advance_;
+  }
+
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    const bool has_draft = model_->HasDrafter();
+    return {
+        .model_id = model_->ModelDisplayName(),
+        .state_abi = std::string(kHy4FlashStateAbi),
+        .max_context = max_context_,
+        .capabilities =
+            TextRunnerCapabilities{
+                .incremental_prefill = true,
+                .snapshot = false,
+                .fork = false,
+                .final_token_advance_required = false,
+                .incremental_text_is_exact = true,
+                .multi_token_decode = has_draft,
+                .batched_multi_token_decode = has_draft,
+                .batched_multi_token_decode_max_width =
+                    static_cast<std::size_t>(hy4::Model::kVecMax),
+                .prefix_reuse = false,
+            },
+    };
+  }
+
+  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    std::optional<std::size_t> capacity;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+      capacity = free_bytes;
+    }
+    return {
+        .resident_weights_bytes =
+            static_cast<std::size_t>(model_->ResidentBytes()),
+        .state_capacity_bytes = capacity,
+        .requires_device_runtime_lock = true,
+    };
+  }
+
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
+    std::vector<TextExecutionPlan> plans{
+        {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    for (std::size_t w = 2; w <= hy4::Model::kVecMax; ++w) {
+      plans.push_back(
+          {.kind = TextExecutionPlanKind::kBatched, .physical_width = w});
+    }
+    return plans;
+  }
+
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    const std::int32_t eos = model_->Tok().eos();
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        model_->VocabSize(), [this, eos](std::uint32_t id) {
+          return sampling::ConstraintVocabulary::Piece{
+              model_->Tok().Decode(static_cast<std::int32_t>(id)),
+              static_cast<std::int32_t>(id) == eos};
+        });
+  }
+
+  [[nodiscard]] std::uint32_t VocabularySize() const override {
+    return model_->VocabSize();
+  }
+
+  [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override {
+    const auto ids = model_->Tok().Encode(text);
+    return {ids.begin(), ids.end()};
+  }
+
+  [[nodiscard]] std::vector<TextRunnerToken> TokenizeControl(
+      std::string_view text) const override {
+    const auto ids = model_->Tok().EncodeWithSpecials(text);
+    return {ids.begin(), ids.end()};
+  }
+
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest& request) const override {
+    const auto hy_req = ConvertRequest(request);
+    std::vector<hy4::ContentSpan> spans;
+    const std::string rendered = hy4::RenderChat(hy_req, nullptr, &spans);
+    const auto ids = model_->Tok().EncodeWithSpecials(rendered, spans);
+    return std::vector<TextRunnerToken>(ids.begin(), ids.end());
+  }
+
+  [[nodiscard]] std::string Decode(
+      std::span<const TextRunnerToken> tokens) const override {
+    std::string out;
+    for (const auto t : tokens) {
+      out += model_->Tok().Decode(static_cast<std::int32_t>(t));
+    }
+    return out;
+  }
+
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return {
+        std::string(hy4::Hy4Tokens::kThinkOpen),
+        std::string(hy4::Hy4Tokens::kThinkClose),
+        {std::string(hy4::Hy4Tokens::kThinkClose)},
+    };
+  }
+
+  [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
+      const override {
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kHy4Flash);
+  }
+
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    const bool has_images = std::ranges::any_of(
+        request.messages, [](const auto& m) { return !m.images.empty(); });
+    if (!has_images) return std::nullopt;
+    if (!model_->HasVision()) {
+      throw std::invalid_argument(
+          "image input requires mmproj-Hy4-flash-bf16.gguf");
+    }
+    hy4::ext::ChatRequest hy_req = ConvertRequest(request);
+    auto prompt = std::make_shared<hy4::ImagePrompt>(hy4::PrepareImagePrompt(
+        model_->Tok(), hy_req, model_->Vision()->Identity(), max_context_,
+        request.cache_prompt ? &image_cache_ : nullptr));
+    TextPreparedPrompt out;
+    out.tokens.reserve(prompt->tokens.size());
+    for (const std::int32_t t : prompt->tokens) {
+      out.tokens.push_back(static_cast<TextRunnerToken>(t));
+    }
+    out.cache_prefix_tokens = prompt->stable_prefix_tokens;
+    auto ctx = std::make_shared<Hy4ImageContext>();
+    ctx->inputs = std::make_shared<Hy4ImageInputs>(model_->Vision(), prompt);
+    ctx->prompt = std::move(prompt);
+    out.context = std::move(ctx);
+    return out;
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto* sp = dynamic_cast<Hy4FlashTextRunnerState*>(&state);
+    if (sp == nullptr) {
+      throw std::invalid_argument("Invalid Hy4-Flash runner state");
+    }
+    auto& st = *sp;
+    if (!context) {
+      st.session().SetImages(nullptr);
+      return;
+    }
+    const auto* img = dynamic_cast<const Hy4ImageContext*>(context.get());
+    if (!img) {
+      throw std::invalid_argument("Invalid Hy4-Flash prompt context");
+    }
+    st.session().SetImages(img->inputs);
+  }
+
+  [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
+      const ChatRequest& request) const override {
+    const auto effort = hy4::ReasoningEffortName(request.reasoning);
+    return effort == "no_think"
+               ? TextGenerationBackend::InitialOutputState::kContent
+               : TextGenerationBackend::InitialOutputState::kReasoning;
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> CreateState() const override {
+    std::string err;
+    auto session = model_->Target().CreateSession(max_context_, &err);
+    if (!session) {
+      throw std::runtime_error("Hy4-Flash CreateSession failed: " + err);
+    }
+    if (model_->HasDrafter()) {
+      if (!session->EnableTaps(model_->Draft()->TargetLayers(), &err)) {
+        throw std::runtime_error("Hy4-Flash EnableTaps failed: " + err);
+      }
+    }
+    return std::make_unique<Hy4FlashTextRunnerState>(std::move(session),
+                                                     max_context_);
+  }
+
+  [[nodiscard]] TextPrefillStep Prefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
+    auto* sp = dynamic_cast<Hy4FlashTextRunnerState*>(&state);
+    if (sp == nullptr) {
+      throw std::invalid_argument("Invalid Hy4-Flash runner state");
+    }
+    auto& st = *sp;
+    if (offset == 0) {
+      st.session().Reset();
+      st.set_position(0);
+      st.clear_pending_anchor();
+      st.set_valid(true);
+    } else if (!st.valid()) {
+      throw std::invalid_argument("Invalid Hy4-Flash runner state");
+    }
+    const std::size_t remain = prompt.size() > offset ? prompt.size() - offset : 0;
+    const std::size_t chunk_len = std::min(
+        {remain, max_input_tokens > 0 ? max_input_tokens : remain,
+         static_cast<std::size_t>(model_->Target().MaxChunk())});
+    std::vector<std::int32_t> chunk;
+    chunk.reserve(chunk_len);
+    for (std::size_t i = 0; i < chunk_len; ++i) {
+      chunk.push_back(static_cast<std::int32_t>(prompt[offset + i]));
+    }
+    std::string err;
+    if (!st.session().Prompt(chunk, &err)) {
+      throw std::runtime_error("Hy4-Flash Prefill failed: " + err);
+    }
+    st.set_position(offset + chunk_len);
+    return {.consumed_tokens = chunk_len,
+            .decode_ready = (offset + chunk_len) >= prompt.size()};
+  }
+
+  [[nodiscard]] TextDecodeSelection SelectNext(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    auto& st = RequireHy4State(state);
+    if (st.position() >= st.max_context()) {
+      return {.stop = true, .piece = {}};
+    }
+    const auto& logits = st.session().LastLogits();
+    const auto token = sampler.Sample(logits);
+    const bool stop = st.stop_at_eos() &&
+                      static_cast<std::int32_t>(token) == model_->Tok().eos();
+    return {.stop = stop,
+            .token = token,
+            .piece = stop ? std::string{}
+                          : model_->Tok().Decode(static_cast<std::int32_t>(token)),
+            .logprobs = sampling::CollectLogprobs(logits, token,
+                                                  sampler.config().logprobs)};
+  }
+
+  void Advance(TextRunnerState& state, TextRunnerToken token) const override {
+    auto& st = RequireHy4State(state);
+    const std::int32_t id = static_cast<std::int32_t>(token);
+    std::string err;
+    if (!st.session().Step({&id, 1}, &err)) {
+      throw std::runtime_error("Hy4-Flash Advance failed: " + err);
+    }
+    st.set_position(st.position() + 1);
+  }
+
+  [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    if (!model_->HasDrafter() || max_tokens == 0) {
+      auto sel = SelectNext(state, sampler);
+      TextDecodeStep step;
+      step.execution_plan = {.kind = TextExecutionPlanKind::kSerial,
+                             .physical_width = 1u};
+      if (sel.stop) {
+        step.stop = true;
+      } else {
+        step.selections.push_back(std::move(sel));
+      }
+      return step;
+    }
+    const TextRunnerDecode req{
+        .state = state,
+        .max_tokens = max_tokens,
+        .sampler = sampler,
+    };
+    std::vector<TextDecodeStep> steps;
+    const auto status = batched_decode_.DecodeBatch({&req, 1}, &steps);
+    if (status != core::engine::BatchExecStatus::kExecuted || steps.empty()) {
+      throw std::runtime_error("Hy4-Flash DecodeBatch failed");
+    }
+    return std::move(steps.front());
+  }
+
+  [[nodiscard]] std::size_t CheckpointPosition(
+      const TextRunnerState& state) const override {
+    return RequireHy4State(state).position();
+  }
+
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    if (!attention_geometry_.has_value()) return std::nullopt;
+    // Hy4-Flash decodes sparse MLA + SWA rings directly (SplitKOrigin::kNone).
+    return core::engine::AttentionDeclaration{
+        *attention_geometry_,
+        hy4::DescribeHy4FlashAttentionKernels(),
+        hy4::DescribeHy4FlashKvSupport()};
+  }
+
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    RunnerContractDeclarations d;
+    d.engine_name = "hy4_flash";
+    d.attention = true;
+    d.attention_geometry = attention_geometry_;
+    d.attention_kernels = hy4::DescribeHy4FlashAttentionKernels();
+    d.kv_support = hy4::DescribeHy4FlashKvSupport();
+    d.moe = moe_geometry_.has_value() ? moe_geometry_->moe_layers > 0 : true;
+    d.moe_geometry = moe_geometry_;
+    if (d.moe) {
+      d.moe_kernels = hy4::DescribeHy4FlashMoeKernels();
+    }
+    d.continuation = hy4::DescribeHy4FlashContinuation();
+    return d;
+  }
+
+ private:
+  class BatchedDecodeOp final : public BatchedDecodeCapable {
+   public:
+    explicit BatchedDecodeOp(const Hy4FlashTextRunner& owner) : owner_(owner) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override {
+      return static_cast<std::size_t>(hy4::Model::kVecMax);
+    }
+    [[nodiscard]] core::engine::BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
+      if (steps_out == nullptr) return core::engine::BatchExecStatus::kRefused;
+      steps_out->assign(decodes.size(), TextDecodeStep{});
+      auto& results = *steps_out;
+      if (decodes.empty()) return core::engine::BatchExecStatus::kExecuted;
+      const std::size_t n = decodes.size();
+      const TextExecutionPlan plan{
+          .kind = n > 1 ? TextExecutionPlanKind::kBatched
+                        : TextExecutionPlanKind::kSerial,
+          .physical_width = n,
+      };
+      if (!owner_.model_->HasDrafter()) {
+        for (std::size_t i = 0; i < n; ++i) {
+          auto sel = owner_.SelectNext(decodes[i].state.get(),
+                                       decodes[i].sampler.get());
+          results[i].execution_plan = plan;
+          if (sel.stop) {
+            results[i].stop = true;
+          } else {
+            results[i].selections.push_back(std::move(sel));
+          }
+        }
+        return core::engine::BatchExecStatus::kExecuted;
+      }
+
+      const std::uint32_t max_draft = owner_.model_->MaxDraftTokens();
+      const std::uint32_t total_budget =
+          hy4::Model::kVecMax > n
+              ? static_cast<std::uint32_t>(hy4::Model::kVecMax - n)
+              : 0u;
+      const std::uint32_t per_lane =
+          n > 0 ? std::min<std::uint32_t>(
+                      max_draft,
+                      total_budget / static_cast<std::uint32_t>(n))
+                : 0u;
+
+      std::vector<Hy4FlashTextRunnerState*> states(n);
+      std::vector<const hy4::Session*> d_sessions(n);
+      std::vector<std::int32_t> anchors(n);
+      std::vector<std::uint32_t> counts(n, 0u);
+      std::vector<std::vector<std::int32_t>> draft_bufs(n);
+      std::vector<std::vector<std::int32_t>*> draft_ptrs(n);
+      std::vector<std::size_t> max_toks(n);
+
+      std::size_t any_draft = 0;
+      for (std::size_t i = 0; i < n; ++i) {
+        states[i] = &RequireHy4State(decodes[i].state.get());
+        anchors[i] = states[i]->has_pending_anchor()
+                         ? states[i]->pending_anchor()
+                         : ArgmaxLogits(states[i]->session(), 0, true);
+        d_sessions[i] = &states[i]->session();
+        draft_ptrs[i] = &draft_bufs[i];
+        max_toks[i] = decodes[i].max_tokens;
+        const std::uint32_t lane_cap =
+            max_toks[i] > 1
+                ? static_cast<std::uint32_t>(
+                      std::min<std::size_t>(per_lane, max_toks[i] - 1))
+                : 0u;
+        counts[i] = lane_cap;
+        any_draft += lane_cap;
+      }
+
+      std::string err;
+      if (any_draft > 0) {
+        std::vector<const hy4::Session*> active_s;
+        std::vector<std::int32_t> active_a;
+        std::vector<std::uint32_t> active_c;
+        std::vector<std::vector<std::int32_t>*> active_p;
+        for (std::size_t i = 0; i < n; ++i) {
+          if (counts[i] == 0) continue;
+          active_s.push_back(d_sessions[i]);
+          active_a.push_back(anchors[i]);
+          active_c.push_back(counts[i]);
+          active_p.push_back(draft_ptrs[i]);
+        }
+        if (!owner_.model_->Draft()->DraftBatch(
+                active_s, active_a, active_c, 0.55f, active_p, &err,
+                total_budget)) {
+          throw std::runtime_error("Hy4-Flash DraftBatch failed: " + err);
+        }
+      }
+
+      std::vector<hy4::Session*> v_sessions(n);
+      std::vector<std::vector<std::int32_t>> v_toks(n);
+      std::vector<std::span<const std::int32_t>> v_spans(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        v_sessions[i] = &states[i]->session();
+        v_toks[i].push_back(anchors[i]);
+        v_toks[i].insert(v_toks[i].end(), draft_bufs[i].begin(),
+                         draft_bufs[i].end());
+        v_spans[i] = v_toks[i];
+      }
+      if (!hy4::Session::DecodeBatch(v_sessions, v_spans, &err)) {
+        throw std::runtime_error("Hy4-Flash DecodeBatch failed: " + err);
+      }
+
+      const std::int32_t eos = owner_.model_->Tok().eos();
+      for (std::size_t i = 0; i < n; ++i) {
+        auto& st = *states[i];
+        const auto& drafts = draft_bufs[i];
+        auto& out = results[i];
+        out.execution_plan = plan;
+        out.draft_rounds = drafts.empty() ? 0u : 1u;
+        out.draft_tokens = drafts.size();
+        std::size_t n_acc = 0u;
+        std::uint32_t keep = 1u;
+        bool stopped = false;
+        std::int32_t next_tok = -1;
+
+        for (std::size_t j = 0; j < drafts.size(); ++j) {
+          const std::int32_t target =
+              ArgmaxLogits(st.session(), static_cast<std::uint32_t>(j), false);
+          if (target == drafts[j]) {
+            ++n_acc;
+            ++keep;
+            const bool is_eos = st.stop_at_eos() && target == eos;
+            if (is_eos) {
+              out.stop = true;
+              stopped = true;
+              break;
+            }
+            if (out.selections.size() < max_toks[i]) {
+              out.selections.push_back(
+                  {.stop = false,
+                   .token = static_cast<TextRunnerToken>(target),
+                   .piece = owner_.model_->Tok().Decode(target)});
+              st.set_position(st.position() + 1);
+            }
+            if (out.selections.size() >= max_toks[i] ||
+                st.position() >= st.max_context()) {
+              stopped = true;
+              break;
+            }
+          } else {
+            next_tok = target;
+            break;
+          }
+        }
+        if (!stopped) {
+          if (next_tok < 0) {
+            next_tok = ArgmaxLogits(
+                st.session(), static_cast<std::uint32_t>(drafts.size()), false);
+          }
+          const bool is_eos = st.stop_at_eos() && next_tok == eos;
+          if (is_eos) {
+            out.stop = true;
+          } else if (out.selections.size() < max_toks[i]) {
+            out.selections.push_back(
+                {.stop = false,
+                 .token = static_cast<TextRunnerToken>(next_tok),
+                 .piece = owner_.model_->Tok().Decode(next_tok)});
+            st.set_position(st.position() + 1);
+            st.set_pending_anchor(next_tok);
+          }
+        }
+        out.draft_accepted_tokens = n_acc;
+        st.session().Keep(keep);
+      }
+      return core::engine::BatchExecStatus::kExecuted;
+    }
+
+   private:
+    const Hy4FlashTextRunner& owner_;
+  };
+
+  class BatchedAdvanceOp final : public BatchedAdvanceCapable {
+   public:
+    explicit BatchedAdvanceOp(const Hy4FlashTextRunner& owner)
+        : owner_(owner) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override {
+      return static_cast<std::size_t>(hy4::Model::kVecMax);
+    }
+    [[nodiscard]] core::engine::BatchExecStatus AdvanceBatch(
+        std::span<const TextRunnerAdvance> advances) const override {
+      if (advances.empty()) return core::engine::BatchExecStatus::kExecuted;
+      std::vector<hy4::Session*> sessions(advances.size());
+      std::vector<std::int32_t> toks(advances.size());
+      std::vector<std::span<const std::int32_t>> spans(advances.size());
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        auto& st = RequireHy4State(advances[i].state.get());
+        sessions[i] = &st.session();
+        toks[i] = static_cast<std::int32_t>(advances[i].token);
+        spans[i] = {&toks[i], 1};
+      }
+      std::string err;
+      if (!hy4::Session::DecodeBatch(sessions, spans, &err)) {
+        return core::engine::BatchExecStatus::kError;
+      }
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        auto& st = RequireHy4State(advances[i].state.get());
+        st.set_position(st.position() + 1);
+        st.clear_pending_anchor();
+      }
+      return core::engine::BatchExecStatus::kExecuted;
+    }
+
+   private:
+    const Hy4FlashTextRunner& owner_;
+  };
+
+  std::shared_ptr<hy4::ServingModel> model_;
+  mutable hy4::ImageCache image_cache_;
+  std::uint32_t max_context_{0};
+  std::optional<core::engine::AttentionGeometry> attention_geometry_;
+  std::optional<core::engine::MoeGeometry> moe_geometry_;
+  BatchedDecodeOp batched_decode_;
+  BatchedAdvanceOp batched_advance_;
+};
+
+}  // namespace
+
+std::shared_ptr<TextModelRunner> MakeHy4FlashRunner(
+    std::shared_ptr<models::hy4_flash::ServingModel> model,
+    std::uint32_t max_context,
+    std::optional<core::engine::AttentionGeometry> attention_geometry,
+    std::optional<core::engine::MoeGeometry> moe_geometry) {
+  return std::make_shared<Hy4FlashTextRunner>(
+      std::move(model), max_context, std::move(attention_geometry),
+      std::move(moe_geometry));
+}
+
+}  // namespace mbufo::server

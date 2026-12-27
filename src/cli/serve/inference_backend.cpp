@@ -67,6 +67,7 @@
 #include "src/models/inkling/engine.hpp"
 #include "src/models/deepseek41flash/continuation_adapter.hpp"
 #include "src/models/deepseek41flash/engine.hpp"
+#include "src/models/hy4_flash/engine_adapter.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -296,6 +297,7 @@ struct InferenceBackend::Impl {
                             core::engine::KvMode* effective_out = nullptr);
   static bool LoadDeepSeek4Arch(ArchLoadContext& ctx);
   static bool LoadDeepSeek41Arch(ArchLoadContext& ctx);
+  static bool LoadHy4FlashArch(ArchLoadContext& ctx);
   static bool LoadQwen4ExpArch(ArchLoadContext& ctx);
   static bool LoadGemma4Arch(ArchLoadContext& ctx);
 #ifdef MBUFO_ENABLE_NPU
@@ -548,6 +550,33 @@ bool InferenceBackend::Impl::LoadDeepSeek4Arch(ArchLoadContext& ctx) {
       std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config,
       models::deepseek_v4_flash::DescribeAttentionGeometry(*ctx.reader),
       models::deepseek_v4_flash::DescribeMoeGeometry(*ctx.reader));
+}
+
+
+bool InferenceBackend::Impl::LoadHy4FlashArch(ArchLoadContext& ctx) {
+  std::string resolved_kv;
+  if (!ResolveArchKv(ctx, models::hy4_flash::DescribeHy4FlashKvSupport(),
+                     &resolved_kv)) {
+    return false;
+  }
+  models::hy4_flash::ServingOptions opts;
+  opts.max_context = ctx.max_context;
+  opts.dfly_model_path = ctx.speculative_config.draft_model_path;
+  opts.vision_model_path = ctx.vision_model_path;
+  opts.max_draft_tokens = ctx.speculative_config.max_draft_tokens;
+  auto model = models::hy4_flash::ServingModel::Load(
+      ctx.model_path, opts, &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error,
+             "Failed to load Hy4-Flash model: " + ctx.load_error);
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config,
+      models::hy4_flash::DescribeHy4FlashAttentionGeometry(*ctx.reader),
+      models::hy4_flash::DescribeHy4FlashMoeGeometry(*ctx.reader));
 }
 
 bool InferenceBackend::Impl::LoadDeepSeek41Arch(ArchLoadContext& ctx) {
@@ -1535,6 +1564,7 @@ const InferenceBackend::Impl::ArchSpec* InferenceBackend::Impl::FindArchSpec(
       {"bert", true, false, &LoadBertArch},
       {"deepseek4", false, false, &LoadDeepSeek4Arch},
       {"deepseek41", false, false, &LoadDeepSeek41Arch},
+      {"hy_v4_flash", false, false, &LoadHy4FlashArch},
       {"embedding_gemma2", true, false, &LoadEmbeddingGemma2Arch},
       {"gemma4", false, false, &LoadGemma4Arch},
       {"gpt-oss", false, false, &LoadGptOssArch},
@@ -1598,7 +1628,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
     impl_->device_target = target_dev;
   }
   std::string load_error;
-  auto reader_owner = core::GgufReader::OpenFile(model_path, &load_error);
+  auto reader_owner = core::GgufReader::OpenFile(model_path, &load_error, core::GgufOpenOptions{.allow_unsized_tensors = true});
   if (reader_owner == nullptr) {
     SetError(error, "Failed to open GGUF: " + load_error);
     return false;
@@ -1966,6 +1996,47 @@ bool InferenceBackend::load(
         error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
+    return false;
+  }
+}
+
+
+std::shared_ptr<TextModelRunner> MakeHy4FlashRunner(
+    std::shared_ptr<models::hy4_flash::ServingModel> model,
+    std::uint32_t max_context,
+    std::optional<core::engine::AttentionGeometry> attention_geometry,
+    std::optional<core::engine::MoeGeometry> moe_geometry);
+
+bool InferenceBackend::load(
+    std::shared_ptr<models::hy4_flash::ServingModel> model, std::string* error,
+    std::uint32_t max_context, std::size_t session_count,
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    TextSpeculativeConfig speculative_config,
+    TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config,
+    std::optional<core::engine::AttentionGeometry> attention_geometry,
+    std::optional<core::engine::MoeGeometry> moe_geometry) {
+  if (model == nullptr) {
+    SetError(error, "Hy4-Flash model must not be null");
+    return false;
+  }
+  if (max_context == 0) max_context = model->MaxContext();
+  if (session_count == 0) {
+    SetError(error, "HTTP session count must be at least one");
+    return false;
+  }
+  try {
+    auto new_state = std::make_shared<Impl::State>();
+    new_state->max_context = max_context;
+    new_state->supports_images = model->HasVision();
+    auto runner = MakeHy4FlashRunner(
+        std::move(model), max_context, std::move(attention_geometry),
+        std::move(moe_geometry));
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
+  } catch (const std::exception& e) {
+    SetError(error, std::string("Failed to initialize Hy4-Flash runner: ") + e.what());
     return false;
   }
 }

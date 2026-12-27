@@ -3,6 +3,104 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.0 (2026-12-27) - Neutrino-2 trellis engine, Eagle3 drafting, and GPU mode panel
+
+Minor release since v1.8.0. Figures are Strix Halo (`gfx1151`, 120 GiB GTT)
+unless noted.
+
+### New features
+
+- Added **Neutrino-2** (Fermion Research) support on the shared `inkling`
+  engine (`neutrino-2`, GGUF arch `inkling2`): 26.4B looped MoE
+  (128 experts, Top-8), trellis-packed experts (~1.34 bits/weight, ~6.0 GB
+  GGUF) with a dense reference mode, text-only (131K runtime context).
+- Added **Eagle3 speculative drafting** for Neutrino-2 and Inkling-2-Mini
+  (`eagle3_v2_nf4_g128_v2`, ~245 MB draft); companion draft depth defaults
+  to 4. Measured on Radeon 860M / gfx1152 (Windows HIP, experimental):
+  12.7-12.9 tok/s plain -> 13.8-16.3 tok/s with Eagle3 (51-66% acceptance),
+  prefill 315.5 tok/s at a 4,816-token prompt.
+- Added **GPU mode panel** (`tools/gpu-mode-panel/`) with strata model
+  switching and an explicit confirm press for mode switches (PRs #13, #14).
+- Model catalog and READMEs (EN / zh-Hant / zh-CN) list Neutrino-2; docs
+  cards under `docs/models/neutrino-2/` (README, IDENTITY, RUNBOOK,
+  DRAFT_CONSUMER). Recommendation: on **Strix Point** and **Gorgon Point**,
+  prefer Neutrino-2 with Eagle3 drafting for GPU LLM workloads.
+
+### Performance / kernels
+
+- Trellis routed-MoE kernels (`trellis_moe.hip`: slots / split-K / grouped /
+  WMMA prefill), trellis codec (`trellis_codec.hpp`), narrow Q8 GEMV and
+  wave32 sdot4 GEMV, router + loop-gate optimizations, and packed-pair
+  scramble via `v_pk_mul_lo_u16`.
+
+### Bug fixes / CI
+
+- Fixed `contract_audit_test.py` hardcoded engine count (13 -> 14): main has
+  shipped 14 LLM engines since v1.8.0 (`hy4_flash`), so the A3 invariant test
+  had been failing every push since the v1.8.0 merge.
+- `contract_audit.py` golden-baseline reporting now tracks the 14-engine
+  baseline and reports `llm_kv_loaders` coverage (uncovered=0).
+
+### Notes
+
+- The Neutrino-2 branch's CI workflow additions (`oop-contracts.yml`,
+  `ci.yml` edits) were intentionally left out of the merge: the push token
+  lacks the `workflow` scope. Re-land them after `gh auth refresh -s workflow`
+  if desired.
+- Production target remains Linux `gfx1151` (Strix Halo); Neutrino-2 packed
+  mode runs attention/output in Q8_0 (native NF dequant is a later phase).
+
+## v1.8.0 (2026-12-27) - Hy4-Flash & Hy4.1-Flash support, prefill optimizations, and Phase A0-A3 contracts
+
+Minor release since v1.7.1. Figures are Strix Halo (`gfx1151`, 120 GiB GTT).
+
+### New features
+
+- Added `hy4_flash` OOP engine supporting **Hy4-Flash** and **Hy4.1-Flash**
+  (`hy_v4_flash`, 220B-A12B LatentMoE + hybrid Sparse MLA/SWA + SSD-streamed
+  Engram N-gram memory + native DFly2-B6 KV/Index-share speculative decoding).
+- Added automatic `Hy4.1-Flash` display-name detection in
+  `ServingModel::ModelDisplayName()`.
+- Added model cards and benchmark reports under `docs/models/hy4-flash/` and
+  `docs/models/hy4.1-flash/`, plus side-by-side Hy4 family tables in
+  `README.md`, `README.zh-Hant.md`, `README.zh-CN.md`, `docs/BENCHMARKS.md`,
+  and `docs/MODEL_CATALOG.{md,zh-Hant.md,zh-CN.md}`.
+- Completed Phase A0-A3 engine contract convergence (`kv_codec` enforcement,
+  unified `kArchLoaders` table, `AttentionDeclaration` / `SplitKOrigin`,
+  B-interface execution convergence, and `contract_audit.py` baseline 14/14).
+
+### Performance
+
+- **Hy4.1-Flash (`Q4_K_M` + DFly2-B6, `-c 262144`):**
+  - Prefill (`v2fast_bench.py`): 886.3 tok/s @2K, 976.3 @4K, 950.3 @8K,
+    956.5 @16K, 933.7 @32K, 898.0 @64K, 841.6 @128K, 762.1 @250K
+    (single-pass 8K peak: 1,021.7 tok/s).
+  - Decode (`v2fast_bench.py`): 21.1 prose, 48.2 fibonacci, 26.2 json,
+    50.1 greedy code, 57.4 repetitive tok/s.
+  - Multi-stream (`serving_bench.py throughput`, C1-C8): 29.3 / 36.7 / 53.4 /
+    **64.2** output tok/s (52.6 / 65.7 / 95.8 / **115.2** incl. prompt).
+- Key `gfx1151` prefill optimizations: `KLoop::kAhead = 1` (routed `Q6_K`
+  occupancy 7->8, `Q4_K` 8->9), double-buffered `regw_q8_ag_kernel` extended to
+  DSA `attn_gate` and SWA `wq_b`, specialized `dense_q8_wo_kernel`, fused-Q
+  `MlaPrefill32_T32_2WG` (`__launch_bounds__(256)`), `IndexerScoreWmma`,
+  `MlaAbsorbT` fused `q_rope`, BF16 `iHC` residual with FP16 intermediates, and
+  balanced multi-pass prompt chunking.
+## v1.7.1 (2026-12-26) - Inkling 2 Mini reads images correctly
+
+Patch release since v1.7.0. Figures are Strix Halo.
+
+### Bug fixes
+
+- Inkling 2 Mini reads colors, positions and text in images correctly, at the
+  image's own size and up to 4096 tokens per image.
+- Inkling 2 Mini: asking the same question about a different image no longer
+  reuses the previous image's cache, and follow-up turns after an image reuse
+  the conversation cache.
+
+### Tools
+
+- `tools/ci/verify_live_gate.py` checks a running server: drafts, clean output,
+  tools, prompt cache and images.
 ## v1.7.0 (2026-12-26) - Drafts on by default; no more GPU stalls under memory pressure
 
 Minor release since v1.6.2. Figures are Strix Halo.

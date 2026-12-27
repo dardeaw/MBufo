@@ -180,7 +180,8 @@ std::vector<std::string> CatalogKvOptions(const std::string& arch,
   if (!is_chat_gpu)
     return {};
   if (arch == "deepseek4" || arch == "deepseek4-dspark" ||
-      arch == "deepseek41" || arch == "deepseek41-dspark") {
+      arch == "deepseek41" || arch == "deepseek41-dspark" ||
+      arch == "hy_v4_flash") {
     return {"f16"};
   }
   if (arch == "inkling2") {
@@ -355,6 +356,8 @@ std::size_t GgufSsdPleBytes(const std::filesystem::path& shard) {
           return static_cast<std::size_t>((elems / 32) * 34);
         case 20:
           return static_cast<std::size_t>((elems / 32) * 18);
+        case 43:  // F8_E4M3 (1 byte/elem)
+          return static_cast<std::size_t>(elems);
         case 134:
           return static_cast<std::size_t>((elems / 32) * 14);
         default:
@@ -541,6 +544,9 @@ void ApplyCompanionDraft(AdminLoadRequest* request) {
     return;
   request->speculative = companions.speculative;
   request->draft_model_path = companions.draft_model_path;
+  if (request->max_draft_tokens == 0 && companions.default_draft_tokens > 0) {
+    request->max_draft_tokens = companions.default_draft_tokens;
+  }
 }
 
 ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,

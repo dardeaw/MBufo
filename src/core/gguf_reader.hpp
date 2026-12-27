@@ -181,12 +181,17 @@ struct GgufTensorInfo {
 
 /// One contiguous mapped GGUF file region. Split models expose one region per
 /// shard while single-file and in-memory readers expose exactly one.
+struct GgufOpenOptions {
+  bool allow_unsized_tensors{false};
+};
+
 struct GgufMappedRegion {
   const void* data{nullptr};
   std::size_t size{0};
   /// Borrowed handle, valid for the reader lifetime; kInvalidFile for
   /// memory images.
   platform::PlatformFile file_descriptor{platform::kInvalidFile};
+  std::filesystem::path source_path;
 };
 
 /// Zero-copy, lightweight GGUF binary reader and tensor indexer.
@@ -202,6 +207,9 @@ public:
   /// Memory-maps a .gguf file from disk and parses metadata and tensor headers.
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenFile(
       const std::filesystem::path& path, std::string* error_msg = nullptr);
+  [[nodiscard]] static std::unique_ptr<GgufReader> OpenFile(
+      const std::filesystem::path& path, std::string* error_msg,
+      const GgufOpenOptions& options);
 
   /// Parses a GGUF file from an existing in-memory buffer without file mapping.
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenMemory(
@@ -266,16 +274,28 @@ public:
   /// Inspects presence of vision encoder tensors
   [[nodiscard]] bool HasVisionTensors() const noexcept;
 
+  [[nodiscard]] const GgufTensorInfo* FirstUnsizedTensor() const noexcept {
+    for (const auto& t : tensors_) {
+      if (t.size_bytes == 0) return &t;
+    }
+    return nullptr;
+  }
+  [[nodiscard]] const std::string& UnsizedTensorError() const noexcept {
+    return unsized_tensor_error_;
+  }
+
 private:
   GgufReader() = default;
 
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenSingleFile(
-      const std::filesystem::path& path, std::string* error_msg);
+      const std::filesystem::path& path, std::string* error_msg,
+      const GgufOpenOptions& options = {});
   [[nodiscard]] static std::unique_ptr<GgufReader> OpenSplitFileSet(
       const std::filesystem::path& path, std::unique_ptr<GgufReader> first,
-      std::string* error_msg);
+      std::string* error_msg, const GgufOpenOptions& options = {});
 
-  bool ParseHeaders(std::string* error_msg);
+  bool ParseHeaders(std::string* error_msg,
+                    const GgufOpenOptions& options = {});
 
   const std::uint8_t* data_{nullptr};
   std::size_t size_{0};
@@ -286,6 +306,7 @@ private:
   std::uint64_t alignment_{32};
   std::unordered_map<std::string_view, GgufMetadataValue> metadata_;
   std::vector<GgufTensorInfo> tensors_;
+  std::string unsized_tensor_error_;
   std::unordered_map<std::string_view, std::size_t> tensor_index_;
   std::vector<GgufMappedRegion> mapped_regions_;
   std::vector<std::unique_ptr<GgufReader>> shards_;

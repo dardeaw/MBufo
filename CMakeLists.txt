@@ -210,6 +210,37 @@ endif()
 if (WIN32 AND ENGINE_ENABLE_HIP)
   message(STATUS "mbufo: EXPERIMENTAL Windows HIP build (arch ${CMAKE_HIP_ARCHITECTURES})")
 endif()
+# Windows: the driver-reported gcnArchName can differ from the CPU-name
+# mapping above (e.g. Radeon 860M "Strix Point" reports gfx1152, and
+# kernels built for the wrong arch are rejected by the driver:
+# hipErrorInvalidKernelImage). When MBUFO_HIP_ARCH is unset, probe the
+# device at configure time and prefer its reported arch.
+if (WIN32 AND ENGINE_ENABLE_HIP AND NOT DEFINED ENV{MBUFO_HIP_ARCH} AND DEFINED ENV{HIP_PATH})
+  find_program(_mbufo_probe_cc NAMES clang++.exe amdclang++.exe
+    HINTS "$ENV{HIP_PATH}/lib/llvm/bin" "$ENV{HIP_PATH}/bin" NO_CACHE)
+  if (_mbufo_probe_cc)
+    set(_mbufo_probe_exe "${CMAKE_BINARY_DIR}/mbufo_arch_probe.exe")
+    execute_process(
+      COMMAND ${_mbufo_probe_cc} -x hip --offload-arch=gfx1151 -std=c++17
+              -I "$ENV{HIP_PATH}/include"
+              "${CMAKE_CURRENT_SOURCE_DIR}/cmake/mbufo_arch_probe.cpp"
+              -o ${_mbufo_probe_exe} -L "$ENV{HIP_PATH}/lib" -lamdhip64
+      RESULT_VARIABLE _mbufo_probe_build_rc
+      OUTPUT_QUIET ERROR_QUIET TIMEOUT 300)
+    if (_mbufo_probe_build_rc EQUAL 0 AND EXISTS ${_mbufo_probe_exe})
+      execute_process(
+        COMMAND ${_mbufo_probe_exe}
+        ENVIRONMENT "PATH=$ENV{HIP_PATH}/bin;$ENV{PATH}"
+        OUTPUT_VARIABLE _mbufo_probe_arch
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        RESULT_VARIABLE _mbufo_probe_run_rc TIMEOUT 60)
+      if (_mbufo_probe_run_rc EQUAL 0 AND _mbufo_probe_arch MATCHES "^gfx115[0-3]$")
+        message(STATUS "mbufo: probed HIP arch ${_mbufo_probe_arch} (device-reported, overrides CPU-name default ${_mbufo_default_hip_arch})")
+        set(_mbufo_default_hip_arch "${_mbufo_probe_arch}")
+      endif()
+    endif()
+  endif()
+endif()
 set(CMAKE_HIP_ARCHITECTURES ${_mbufo_default_hip_arch} CACHE STRING "HIP architecture")
 # gfx1150 (Strix Point) / gfx1152 (Kraken Point) kernels share the gfx1151
 # RDNA3.5 code paths behind __gfx115x__ guards; a fat binary may carry any
@@ -237,6 +268,7 @@ endif()
 if (ENGINE_ENABLE_HIP)
   add_subdirectory(src/models/deepseek_v4_flash)
   add_subdirectory(src/models/deepseek41flash)
+  add_subdirectory(src/models/hy4_flash)
 endif()
 
 # Qwen3.8-Flash-Next — model-private CPU reference plus ROCm runtime.
@@ -388,6 +420,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/gemm/routed_moe.hip
     src/core/compute/gemm/moe_decode_kq.hip
     src/core/compute/gemm/moe_decode_wave.hip
+    src/core/compute/gemm/trellis_moe.hip
     src/core/compute/gemm/router_gemv.hip
     src/core/compute/gemm/argmax.hip
     src/core/compute/pooling/pooling_norm.hip
@@ -415,6 +448,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/gemm/routed_moe.hip
     src/core/compute/gemm/moe_decode_kq.hip
     src/core/compute/gemm/moe_decode_wave.hip
+    src/core/compute/gemm/trellis_moe.hip
     src/core/compute/gemm/router_gemv.hip
     src/core/compute/gemm/argmax.hip
     src/core/compute/pooling/pooling_norm.hip PROPERTIES LANGUAGE HIP)
@@ -687,7 +721,7 @@ add_library(mbufo_llm_cli STATIC
   src/cli/prompt/prompt.cpp)
 target_link_libraries(mbufo_llm_cli PUBLIC mbufo_core mbufo_qwen38_flash_next)
 if(ENGINE_ENABLE_HIP)
-  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
+  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_hy4_flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
 endif()
 
 add_library(mbufo_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cpp)
@@ -789,6 +823,7 @@ add_executable(mbufo
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/qwen_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/deepseek_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/deepseek41_runner.cpp>
+  $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/hy4_flash_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/flash_next_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/gptoss_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/laguna_runner.cpp>
@@ -821,6 +856,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/qwen_runner.cpp
     src/cli/serve/runners/deepseek_runner.cpp
     src/cli/serve/runners/deepseek41_runner.cpp
+    src/cli/serve/runners/hy4_flash_runner.cpp
     src/cli/serve/runners/flash_next_runner.cpp
     src/cli/serve/runners/gptoss_runner.cpp
     src/cli/serve/runners/laguna_runner.cpp
@@ -829,7 +865,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/glimmer_runner.cpp
     src/cli/serve/runners/nemochonk_runner.cpp
     src/cli/serve/runners/gemma4_runner.cpp)
-  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_yue2_hip)
+  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_hy4_flash mbufo_yue2_hip)
 endif()
 target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr mbufo_yue2)
 

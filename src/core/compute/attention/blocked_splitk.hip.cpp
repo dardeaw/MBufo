@@ -35,7 +35,7 @@ namespace {
 // Wave-shuffle helpers copied verbatim from blocked_kv.hip.cpp (same wave32
 // DPP transport as the scalar kernel).
 __device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);
