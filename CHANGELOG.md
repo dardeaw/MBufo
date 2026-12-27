@@ -3,6 +3,53 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.0 (2026-12-27) - Neutrino-2 trellis engine, Eagle3 drafting, and GPU mode panel
+
+Minor release since v1.8.0. Figures are Strix Halo (`gfx1151`, 120 GiB GTT)
+unless noted.
+
+### New features
+
+- Added **Neutrino-2** (Fermion Research) support on the shared `inkling`
+  engine (`neutrino-2`, GGUF arch `inkling2`): 26.4B looped MoE
+  (128 experts, Top-8), trellis-packed experts (~1.34 bits/weight, ~6.0 GB
+  GGUF) with a dense reference mode, text-only (131K runtime context).
+- Added **Eagle3 speculative drafting** for Neutrino-2 and Inkling-2-Mini
+  (`eagle3_v2_nf4_g128_v2`, ~245 MB draft); companion draft depth defaults
+  to 4. Measured on Radeon 860M / gfx1152 (Windows HIP, experimental):
+  12.7-12.9 tok/s plain -> 13.8-16.3 tok/s with Eagle3 (51-66% acceptance),
+  prefill 315.5 tok/s at a 4,816-token prompt.
+- Added **GPU mode panel** (`tools/gpu-mode-panel/`) with strata model
+  switching and an explicit confirm press for mode switches (PRs #13, #14).
+- Model catalog and READMEs (EN / zh-Hant / zh-CN) list Neutrino-2; docs
+  cards under `docs/models/neutrino-2/` (README, IDENTITY, RUNBOOK,
+  DRAFT_CONSUMER). Recommendation: on **Strix Point** and **Gorgon Point**,
+  prefer Neutrino-2 with Eagle3 drafting for GPU LLM workloads.
+
+### Performance / kernels
+
+- Trellis routed-MoE kernels (`trellis_moe.hip`: slots / split-K / grouped /
+  WMMA prefill), trellis codec (`trellis_codec.hpp`), narrow Q8 GEMV and
+  wave32 sdot4 GEMV, router + loop-gate optimizations, and packed-pair
+  scramble via `v_pk_mul_lo_u16`.
+
+### Bug fixes / CI
+
+- Fixed `contract_audit_test.py` hardcoded engine count (13 -> 14): main has
+  shipped 14 LLM engines since v1.8.0 (`hy4_flash`), so the A3 invariant test
+  had been failing every push since the v1.8.0 merge.
+- `contract_audit.py` golden-baseline reporting now tracks the 14-engine
+  baseline and reports `llm_kv_loaders` coverage (uncovered=0).
+
+### Notes
+
+- The Neutrino-2 branch's CI workflow additions (`oop-contracts.yml`,
+  `ci.yml` edits) were intentionally left out of the merge: the push token
+  lacks the `workflow` scope. Re-land them after `gh auth refresh -s workflow`
+  if desired.
+- Production target remains Linux `gfx1151` (Strix Halo); Neutrino-2 packed
+  mode runs attention/output in Q8_0 (native NF dequant is a later phase).
+
 ## v1.8.0 (2026-12-27) - Hy4-Flash & Hy4.1-Flash support, prefill optimizations, and Phase A0-A3 contracts
 
 Minor release since v1.7.1. Figures are Strix Halo (`gfx1151`, 120 GiB GTT).

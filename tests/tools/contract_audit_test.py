@@ -20,8 +20,8 @@ class ContractAuditTest(unittest.TestCase):
         errors = AUDIT.check_invariants(report)
         self.assertEqual(errors, [], errors)
         self.assertEqual(report["phase"], "A3")
-        self.assertEqual(len(report["llm_matrix"]), 13)
-        self.assertEqual(report["a2_attention"]["engine_count"], 13)
+        self.assertEqual(len(report["llm_matrix"]), 14)
+        self.assertEqual(report["a2_attention"]["engine_count"], 14)
         self.assertEqual(report["a2_attention"]["serve_early_kv_rewrites"], 0)
         self.assertGreaterEqual(report["a2_attention"]["resolve_arch_kv_calls"], 12)
         self.assertEqual(report["a2_attention"]["uncovered_llm_loaders"], [])
@@ -55,7 +55,7 @@ class ContractAuditTest(unittest.TestCase):
             report["p0_tables"]["exceptions_and_refused"]["refused_out_param_total"], 0
         )
         oop = report["runner_oop_audit"]
-        self.assertEqual(oop["runner_count"], 12)
+        self.assertEqual(oop["runner_count"], 13)
         self.assertEqual(oop["unregistered_runner_files"], [])
         self.assertEqual(oop["violations"], [])
         self.assertEqual(oop["empty_reason_hits"], [])
