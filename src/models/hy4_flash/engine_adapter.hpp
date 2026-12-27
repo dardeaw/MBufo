@@ -47,6 +47,7 @@ class ServingModel final : public core::engine::DeviceMemoryOwner {
   [[nodiscard]] bool HasDrafter() const noexcept;
   [[nodiscard]] bool DrafterHasConfidence() const noexcept;
   [[nodiscard]] std::uint64_t ResidentBytes() const noexcept;
+  [[nodiscard]] const std::string& ModelDisplayName() const noexcept;
 
   // DeviceMemoryOwner
   void ReleaseAllDeviceMemory() const override;

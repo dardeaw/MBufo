@@ -236,7 +236,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     const bool has_draft = model_->HasDrafter();
     return {
-        .model_id = "Hy4-Flash",
+        .model_id = model_->ModelDisplayName(),
         .state_abi = std::string(kHy4FlashStateAbi),
         .max_context = max_context_,
         .capabilities =

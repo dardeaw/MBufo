@@ -1005,8 +1005,10 @@ bool Session::Evaluate(std::span<const std::int32_t> tokens,
   std::vector<float> part;
   // Other passes release the wide prompt rows (Pass), so with demand-mapped
   // scratch they take at most the resident rows.
+  const std::size_t max_p = model_->PassRows(tokens.size());
+  const std::size_t n_passes = (tokens.size() + max_p - 1) / max_p;
   const std::size_t chunk =
-      prompt ? model_->PassRows(tokens.size())
+      prompt ? (n_passes > 1 ? (tokens.size() + n_passes - 1) / n_passes : max_p)
       : model_->arena_
           ? std::min<std::size_t>(model_->MaxChunk(), Model::kResidentRows)
           : model_->MaxChunk();

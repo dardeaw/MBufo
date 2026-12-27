@@ -14,6 +14,7 @@ struct ServingModel::Impl {
   std::unique_ptr<Model> target;
   std::unique_ptr<Drafter> drafter;
   std::unique_ptr<Tokenizer> tokenizer;
+  std::string display_name{"Hy4-Flash"};
   std::uint32_t max_context{0};
   std::uint32_t max_draft_tokens{0};
   std::uint64_t resident_bytes{0};
@@ -43,6 +44,19 @@ std::shared_ptr<ServingModel> ServingModel::Load(
   if (!impl->tokenizer) return nullptr;
 
   impl->max_context = impl->target->SessionContext(requested_ctx);
+  {
+    const auto slash = model_path.find_last_of("/\\");
+    const std::string base =
+        slash == std::string::npos ? model_path : model_path.substr(slash + 1);
+    std::string lower = base;
+    for (char& ch : lower)
+      ch = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
+    if (lower.find("hy4.1") != std::string::npos ||
+        lower.find("hy4_1") != std::string::npos ||
+        lower.find("hy-4.1") != std::string::npos) {
+      impl->display_name = "Hy4.1-Flash";
+    }
+  }
   impl->resident_bytes = impl->target->ResidentBytes();
 
   if (!options.dfly_model_path.empty()) {
@@ -83,6 +97,10 @@ bool ServingModel::HasDrafter() const noexcept {
 bool ServingModel::DrafterHasConfidence() const noexcept {
   return impl_->drafter != nullptr && impl_->drafter->HasConfidenceHead();
 }
+const std::string& ServingModel::ModelDisplayName() const noexcept {
+  return impl_->display_name;
+}
+
 std::uint64_t ServingModel::ResidentBytes() const noexcept {
   return impl_->resident_bytes;
 }

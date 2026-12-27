@@ -4007,7 +4007,7 @@ __global__ void __launch_bounds__(256, 4)
   }
 }
 
-__global__ void __launch_bounds__(256, 4)
+__global__ void __launch_bounds__(256)
     MlaPrefill32_T32_2WG(const _Float16* __restrict__ q,
                          const _Float16* __restrict__ keys, uint32_t ring,
                          int32_t lo, const int32_t* __restrict__ pos,
@@ -4094,24 +4094,20 @@ __global__ void __launch_bounds__(256, 4)
     __syncthreads();
 
     {
-      MlaFloat8 sc0 = {};
+      MlaFloat8 sc0 = {}, sc1 = {};
       const _Float16* kr0 = kt + row * kKtPitch + sub * (kMlaDk / kSplit);
+      const _Float16* kr1 = kr0 + 16 * kKtPitch;
 #pragma unroll
-      for (uint32_t s = 0; s < kQkSteps; ++s)
-        sc0 = MlaWmma(MlaLoad16(qr + s * 16), MlaLoad16(kr0 + s * 16), sc0);
+      for (uint32_t s = 0; s < kQkSteps; ++s) {
+        const MlaHalf16 qf = MlaLoad16(qr + s * 16);
+        sc0 = MlaWmma(qf, MlaLoad16(kr0 + s * 16), sc0);
+        sc1 = MlaWmma(qf, MlaLoad16(kr1 + s * 16), sc1);
+      }
 #pragma unroll
-      for (uint32_t i = 0; i < 8; ++i)
+      for (uint32_t i = 0; i < 8; ++i) {
         part[sub][qg + 2 * i + half][row] = sc0[i];
-    }
-    {
-      MlaFloat8 sc1 = {};
-      const _Float16* kr1 = kt + (row + 16) * kKtPitch + sub * (kMlaDk / kSplit);
-#pragma unroll
-      for (uint32_t s = 0; s < kQkSteps; ++s)
-        sc1 = MlaWmma(MlaLoad16(qr + s * 16), MlaLoad16(kr1 + s * 16), sc1);
-#pragma unroll
-      for (uint32_t i = 0; i < 8; ++i)
         part[sub][qg + 2 * i + half][row + 16] = sc1[i];
+      }
     }
     __syncthreads();
 

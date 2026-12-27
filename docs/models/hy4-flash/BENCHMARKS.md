@@ -8,6 +8,9 @@ Weights:
 `--kv-quant f16` (native fallback), `-c 262144` (`--sessions 1`) / `-c 8192` (`--sessions 8`),
 thinking off for `v2fast_bench.py`.
 
+
+> **Note:** Subsequent shared `hy4_flash` engine optimizations (`KLoop::kAhead = 1`, double-buffered `regw_q8_ag_kernel`, `dense_q8_wo_kernel`, fused-Q `MlaPrefill32_T32_2WG`, and balanced multi-pass chunking) are benchmarked on [Hy4.1-Flash](../hy4.1-flash/BENCHMARKS.md). The Hy4-Flash numbers below remain from its original measured run.
+
 ## Memory footprint & cold load
 
 | Configuration | Resident / Used | Free GTT | Cold load |

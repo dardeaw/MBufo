@@ -868,7 +868,7 @@ void regw_q8_ag_kernel(const uint8_t* __restrict__ w,
       }
     }
   };
-  RegWQ8Block b0, b1;
+  RegWQ8Block b0, b1, n0, n1;
   load_w(0, b0);
   load_w(1, b1);
   load_x(0);
@@ -876,10 +876,14 @@ void regw_q8_ag_kernel(const uint8_t* __restrict__ w,
   asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   for (int st = 0; st < stages; ++st) {
     load_x(st + 1);
+    if (st + 1 < stages) {
+      load_w(2 * st + 2, n0);
+      load_w(2 * st + 3, n1);
+    }
     mul(st & 1, 0, b0);
-    load_w(2 * st + 2, b0);
     mul(st & 1, 1, b1);
-    load_w(2 * st + 3, b1);
+    b0 = n0;
+    b1 = n1;
     stage_x((st + 1) & 1);
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
   }
@@ -945,7 +949,7 @@ struct KLoop {
   static constexpr int kVec = kPer * sizeof(X) / 16;  // 16-byte loads per stage
   /* Wide formats hold more weight bytes per lane; a shorter ring keeps the
    * register count down. */
-  static constexpr int kAhead = (sizeof(X) == 2 ? 4 : 2) / (F::kWide ? 2 : 1);
+  static constexpr int kAhead = 1;
 
   static __device__ __forceinline__ void run(_Float16* act, const uint8_t* wr,
                                              const X* xs, uint32_t k, int live,
@@ -1325,6 +1329,63 @@ __global__ __launch_bounds__(kNarrowThreads) void dense_f16_narrow_kernel(
   }
 }
 
+
+template<typename Y>
+__global__ __launch_bounds__(kThreads)
+void dense_q8_wo_kernel(const uint8_t* __restrict__ w,
+                        const _Float16* __restrict__ x,
+                        Y* __restrict__ out,
+                        uint32_t m, uint32_t n, uint32_t k) {
+  __shared__ __attribute__((aligned(16))) _Float16 act[2 * kTile * kPitch];
+  const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, h = lane / 16;
+  const uint64_t rb = (uint64_t)k / 256 * Q8::kBlockBytes;
+  const uint32_t block = blockIdx.x;
+  const uint32_t tile = blockIdx.y;
+  const uint32_t row0 = block * kRows + wave * 16;
+  const uint32_t row = min(row0 + lane % 16, m - 1);
+  const uint8_t* wr = w + row * rb;
+  const uint32_t t0 = tile * kTile;
+  const uint32_t rows16 = (n - t0 + 15) / 16;
+  const int live = (int)(rows16 < 8 ? rows16 : 8);
+  const uint32_t st = tid % kTile, sh = tid / kTile;
+  const _Float16* xs = x + (uint64_t)(t0 + st) * k + 16 * sh;
+  using L = KLoop<Q8, 8, _Float16>;
+  float8 acc[8];
+#pragma unroll
+  for (int t = 0; t < 8; ++t) acc[t] = float8{};
+  L::run(act, wr, xs, k, live, acc);
+
+  float* stg = reinterpret_cast<float*>(act);
+  constexpr int kP = kRows + 4;
+  const uint32_t s_tok = tid / 32, s_col = (tid % 32) * 8;
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    if (t >= live) break;
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 8; ++e)
+      stg[(lane % 16) * kP + wave * 16 + 2 * e + h] = acc[t][e];
+    __syncthreads();
+    const float4 lo = *reinterpret_cast<const float4*>(stg + s_tok * kP + s_col);
+    const float4 hi = *reinterpret_cast<const float4*>(stg + s_tok * kP + s_col + 4);
+    Y* o = out + (uint64_t)(t0 + t * 16 + s_tok) * m + block * kRows + s_col;
+    if constexpr (sizeof(Y) == 2) {
+      *reinterpret_cast<half8*>(o) = half8{
+          (_Float16)finite_or_zero(lo.x), (_Float16)finite_or_zero(lo.y),
+          (_Float16)finite_or_zero(lo.z), (_Float16)finite_or_zero(lo.w),
+          (_Float16)finite_or_zero(hi.x), (_Float16)finite_or_zero(hi.y),
+          (_Float16)finite_or_zero(hi.z), (_Float16)finite_or_zero(hi.w)};
+    } else {
+      *reinterpret_cast<float4*>(o) =
+          float4{finite_or_zero(lo.x), finite_or_zero(lo.y),
+                 finite_or_zero(lo.z), finite_or_zero(lo.w)};
+      *reinterpret_cast<float4*>(o + 4) =
+          float4{finite_or_zero(hi.x), finite_or_zero(hi.y),
+                 finite_or_zero(hi.z), finite_or_zero(hi.w)};
+    }
+  }
+}
+
 template<typename F, typename X, typename Y>
 int dense_launch(const DenseArgs& a, hipStream_t stream) {
   const auto* xt = static_cast<const X*>(a.x);
@@ -1343,17 +1404,22 @@ int dense_launch(const DenseArgs& a, hipStream_t stream) {
         kRows * row_bytes, (uint64_t)kTile * a.k * sizeof(X), blocks, full);
     if constexpr (std::is_same_v<F, Q8> && sizeof(X) == 2) {
       if (a.groups == 1 && a.w2 == nullptr && a.gate == nullptr &&
-          a.m >= 16384 && a.m % 256 == 0 && a.k == 3072 &&
+          a.m % 256 == 0 &&
+          ((a.m >= 8192 && a.k == 3072) || (a.m >= 16384 && a.k == 1024)) &&
           (uint64_t)a.n * a.k * 2 < (1ull << 32)) {
         regw_q8_ag_kernel<true, Y>
             <<<dim3(blocks * full), kRegWThreads, 0, stream>>>(
                 a.w, xt, yt, a.m, a.n, a.k, blocks, full,
-                std::min(4u, blocks), std::min(8u, full));
+                std::min(2u, blocks), std::min(8u, full));
       } else if (use_regw) {
         regw_q8_kernel<true, 8, Y>
             <<<dim3(blocks * full), kRegWThreads, 0, stream>>>(
                 a.w, xt, yt, a.m, a.n, a.k, 0, a.w2, y2, a.m2, blocks, full,
                 std::min(c.rows, blocks), std::min(c.tiles, full));
+      } else if (a.groups == 1 && a.w2 == nullptr && a.gate == nullptr &&
+                 a.m % kRows == 0 && a.k >= 8192) {
+        dense_q8_wo_kernel<Y><<<dim3(blocks, full), kThreads, 0, stream>>>(
+            a.w, xt, yt, a.m, a.n, a.k);
       } else {
         dense_f16_kernel<F, true, X, Y>
             <<<dim3(blocks * full * a.groups), kThreads, 0, stream>>>(
@@ -1454,7 +1520,7 @@ int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream) {
 constexpr int kSlots = 128;
 
 template<typename F, typename FUp, typename X, bool kPair, bool kOutHalf = false>
-__global__ __launch_bounds__(kThreads, 2) void routed_f16_kernel(
+__global__ __launch_bounds__(kThreads) void routed_f16_kernel(
     const uint8_t* __restrict__ w0, uint64_t expert_bytes,
     const uint8_t* __restrict__ w1, uint64_t up_expert_bytes,
     const X* __restrict__ x, uint32_t x_div, const int32_t* __restrict__ rows,
