@@ -3,6 +3,55 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.3 (2026-12-27) - hy4_flash prompt cache (13/13 LLM runners) and CI contract gate
+
+Patch release since v1.9.2. Wires `hy4_flash` onto the component prompt cache
+so all 13/13 GPU LLM runners support prompt cache (`snapshot`, `prefix_reuse`,
+`fork`), and locks this invariant into `contract_audit.py`.
+
+### New features
+
+- **`hy4_flash` component prompt cache** (`src/cli/serve/runners/hy4_flash_runner.cpp`,
+  `src/models/hy4_flash/engine_adapter.{hpp,cpp}`,
+  `src/models/hy4_flash/continuation_adapter.cpp`):
+  - Attaches the existing `hy4_flash::ContinuationAdapter` via
+    `UsesComponentCache()`, `CreateComponentCacheResources()`,
+    `BindComponentState()`, `ReconcileComponentState()`, and
+    `PreparePrefixReuse()` (reusing the component-cache path without increasing
+    `MAX_SNAPSHOT_BLOB_RUNNERS = 10`).
+  - Adds `ServingModel::TargetShared()` backed by `std::shared_ptr<Model>`.
+  - Updates `DescribeHy4FlashContinuation()` to declare all three features
+    supported (`snapshot`, `runner_prefix_reuse`, `component_cache`).
+  - Bumps `ContinuationAdapter` layout identity version to `4` and mixes
+    `model_->KvMode()` into `CompatibilityIdentity()` to prevent cross-mode
+    snapshot collisions.
+  - Populates `retained_snapshot_capacity_bytes` /
+    `retained_snapshot_ceiling_bytes` in `ResourceClaim()`.
+  - Routes `Prefill(offset == 0)` resets through `adapter().Invalidate(slot)`
+    so `cache::MutationGuard` stays consistent, and adds a single-token AR
+    fallback when `TapsReady()` is false on exact cache hits with a drafter.
+- **Prompt-cache OOP contract CI gate** (`tools/ci/contract_audit.py`,
+  `tests/tools/contract_audit_test.py`, `docs/NEW_ENGINE_GUIDE.md`):
+  - Adds `PROMPT_CACHE_EXEMPT_RUNNERS` (empty: 13/13 enforced) and verifies
+    every non-exempt LLM runner enables `snapshot`, `prefix_reuse`, and `fork`
+    in `Descriptor()` backed by either `UsesComponentCache()` with its three
+    hooks or `ISnapshotCapable`.
+  - Updates `docs/NEW_ENGINE_GUIDE.md` to reflect the mandatory gate.
+
+### Verification
+
+- Static gates: `contract_audit.py --check` (`0` violations across 13/13 LLM
+  runners), `python -m unittest tests.tools.contract_audit_test` (`6/6` PASS),
+  `check-kv-codec.py` (`0` violations, `55` grandfathered), `check-docs.py`
+  (`176` md / `810` links OK).
+- Live GPU matrix (`tools.mbufo.verify --suites discovery,text,tools,cache,vision,draft,admin --expect-vision on --max-tokens 1024 --max-recompute-ratio 0.25`) on `Hy4-flash-Q4_K_M_MTP_Q8_0` across all 5 KV modes (`spec=off`):
+  - **`k8v4`**: **18/18 PASS** (`36.8s` load, repeat `0.0%` `0/3819`, extend `0.4%` `15/3819`, tool-loop `0.0%`, `device_free=12879 MiB`).
+  - **`q8`**: **18/18 PASS** (`49.0s` load, repeat `0.0%` `0/3819`, extend `0.4%` `15/3819`, tool-loop `0.0%`, `device_free=13899 MiB`).
+  - **`k4v8`**: **18/18 PASS** (`71.7s` load, repeat `0.0%` `0/3819`, extend `0.4%` `15/3819`, tool-loop `0.0%`, `device_free=12918 MiB`).
+  - **`q4`**: **18/18 PASS** (`75.8s` load, repeat `0.0%` `0/3819`, extend `0.4%` `15/3819`, tool-loop `0.0%`, `device_free=13267 MiB`).
+  - **`f16`**: **18/18 PASS** (`85.7s` load, repeat `0.0%` `0/3819`, extend `0.4%` `15/3819`, tool-loop `0.0%`, `device_free=12010 MiB`).
+- Note: loading the local `dfly` `.gguf` companion with `speculative="dspark"` returns `hy4 dfly: bad safetensors header` (existing format mismatch in `Drafter::Load`, which expects safetensors), so live cache verification ran with `spec=off`.
+
 ## v1.9.2 (2026-12-27) - 5-mode quantized KV on hy4_flash and inkling, Admin catalog/UI fixes
 
 Patch release since v1.9.1. Completes 5-mode quantized KV (`f16`, `q8`, `k8v4`,

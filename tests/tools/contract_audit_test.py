@@ -124,6 +124,10 @@ class ContractAuditTest(unittest.TestCase):
             self.assertIn("MixedBatchOps()", joined)
             self.assertIn("JointPrefillOps()", joined)
             self.assertIn("SerialAdvanceBatch()", joined)
+            self.assertIn("prompt cache capability 'snapshot'", joined)
+            self.assertIn("prompt cache capability 'prefix_reuse'", joined)
+            self.assertIn("prompt cache capability 'fork'", joined)
+            self.assertIn("missing prompt cache backend", joined)
             self.assertEqual(len(oop["empty_reason_hits"]), 2)
 
     def test_regression_caps_fail_check_invariants(self):

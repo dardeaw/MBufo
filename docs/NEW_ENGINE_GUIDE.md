@@ -322,10 +322,11 @@ boundary; the reused frontier is frozen before prefill mutates it; admission is
 advisory and a failed capture must not fail the request; eviction never skips a
 victim; the persistence identity must cover model, tokenizer, template, layout,
 precision and context policy. The declaration must match the runner's
-`Descriptor()` (`snapshot` and `prefix_reuse`) and `ISnapshotCapable` /
+`Descriptor()` (`snapshot`, `prefix_reuse`, and `fork`) and `ISnapshotCapable` /
 `UsesComponentCache`; the GPU round-trip test checks claimed features
-bit-exactly. An engine that cannot do it says so with a reason; that is
-acceptable at launch if written in the model card.
+bit-exactly. `tools/ci/contract_audit.py` enforces this for all LLM runners;
+omitting prompt cache requires an explicit exemption in
+`PROMPT_CACHE_EXEMPT_RUNNERS` (currently empty: all 13 runners implement it).
 
 ### 2.7 Speculative decoding (`src/core/speculative`)
 
