@@ -392,7 +392,11 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       const ChatRequest& request) const override {
     const bool has_images = std::ranges::any_of(
         request.messages, [](const auto& m) { return !m.images.empty(); });
-    if (!has_images) return std::nullopt;
+    if (!has_images) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens) return std::nullopt;
+      return TextPreparedPrompt{std::move(*tokens), {}, 0};
+    }
     if (!model_->HasVision()) {
       throw std::invalid_argument(
           "image input requires mmproj-Hy4-flash-bf16.gguf");

@@ -783,6 +783,10 @@ def scan_runner_oop_contracts(repo: Path) -> dict:
         for fb in ("SerialDecodeBatch(", "SerialAdvanceBatch(", "PrefillLanesViaPrefill("):
             if fb in code:
                 violations.append(f"{rel}: calls host fallback {fb}) directly inside runner")
+        if re.search(r"if\s*\(\s*!has_images\s*\)\s*return\s+std::nullopt\s*;", code):
+            violations.append(
+                f"{rel}: PreparePrompt() returns std::nullopt when !has_images (drops text-only prompts)"
+            )
 
         ops_present = {
             op: f"{op}()" in code
