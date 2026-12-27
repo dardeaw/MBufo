@@ -12,7 +12,7 @@
 namespace mbufo::server {
 
 /// Frozen default KV mode. k8v4 = 8-bit keys + 4-bit values on the
-/// blocked-Q8 codec (process-global via MBUFO_KV_Q4/V4).
+/// blocked-Q8 codec (passed explicitly via ModelOptions::kv_key_4bit/kv_value_4bit).
 inline constexpr std::string_view kDefaultKvQuant = "k8v4";
 
 /// Frozen default K4 key rotation (MBUFO_KV_Q4_ROT). Hadamard+sign
@@ -24,13 +24,15 @@ inline constexpr std::string_view kDefaultKvQuant = "k8v4";
 /// constant only records the frozen product default next to the KV one.
 inline constexpr std::string_view kDefaultKvKeyRotation = "adaptive";
 
-/// KV mode applied when a load supplies no kv value. Only f16-only
-/// architectures (laguna, deepseek4) fall back; every other GPU chat
-/// engine accepts the frozen default. Explicitly supplied values are
-/// never rewritten here (unsupported explicit values still error).
+/// KV mode applied when a load supplies no kv value. Only MLA
+/// compressed-latent architectures (deepseek4, deepseek41) fall back to
+/// their native fixed mode ("f16"); every other GPU chat engine accepts the
+/// frozen default. Explicitly supplied values are never rewritten here
+/// (unsupported explicit values still error).
 [[nodiscard]] inline std::string_view DefaultKvQuantForArchitecture(
     std::string_view arch) {
-  if (arch == "laguna" || arch == "deepseek4" || arch == "deepseek4-dspark")
+  if (arch == "deepseek4" || arch == "deepseek4-dspark" ||
+      arch == "deepseek41" || arch == "deepseek41-dspark")
     return "f16";
   return kDefaultKvQuant;
 }
