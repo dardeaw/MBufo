@@ -377,11 +377,11 @@ h1{font-family:Orbitron,"Noto Sans TC",sans-serif;font-size:clamp(22px,3.4vw,34p
   <div class="in"><div class="glow"></div><div class="badge">RUNNING</div>
    <div class="icon">🧠</div>
    <div class="name">strata LLM<small>LLM · :8081</small></div>
-   <div class="desc">卸載遊戲畫面 → 啟動 strata 並<b>自動載入所選模型</b>（數分鐘）。先選模型，按「確定」才會 eject 舊模型並載入新的；切換時 :8081 會中斷重啟。</div>
+   <div class="desc">卸載遊戲畫面 → 啟動 strata 並<b>自動載入所選模型</b>（數分鐘）。切換模型時 :8081 會中斷重啟。</div>
    <div class="mlab">MODEL · 模型選擇</div>
-   <select id="strata-model" class="msel" aria-label="strata 模型" onchange="userModel=this.value;updateStrataBtn()"></select>
+   <select id="strata-model" class="msel" aria-label="strata 模型"></select>
    <div class="st" id="st-strata"></div>
-   <button class="btn" id="strata-btn" onclick="goStrata()">確定 · 切換到所選模型</button>
+   <button class="btn" id="strata-btn" onclick="goStrata()">切換 LLM 模式</button>
    <div class="load"><div class="orbit"><svg viewBox="0 0 74 74"><defs><linearGradient id="og1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fff"/><stop offset=".55" stop-color="var(--ac)"/><stop offset="1" stop-color="transparent"/></linearGradient></defs><circle class="halo" cx="37" cy="37" r="26"/><circle class="track" cx="37" cy="37" r="26"/><circle class="arc" cx="37" cy="37" r="26" stroke="url(#og1)"/><circle class="core" cx="37" cy="37" r="7"/><circle class="sat" cx="37" cy="37" r="3"/></svg></div><span id="loadtxt">載入模型中…</span></div>
   </div></div>
 
@@ -410,35 +410,27 @@ async function go(m){
  toast(r.ok?('⚡ 開始切換 → '+NAMES[m]):('⚠ '+r.msg));
  setTimeout(refresh,1200);
 }
-let modelSig='';let userModel='';let activeModelId='';
-function updateStrataBtn(){
- const sb=document.getElementById('strata-btn');const sel=document.getElementById('strata-model');
- if(!sb||!sel)return;
- const id=sel.value;
- sb.textContent=!id?'切換 LLM 模式':(activeModelId&&id!==activeModelId?'確定切換：'+id:'確定 · 重新載入所選模型');
-}
+let modelSig='';
 async function goStrata(){
  const sel=document.getElementById('strata-model');const id=sel?sel.value:'';
  const opt=(sel&&id)?sel.options[sel.selectedIndex]:null;
  const lab=opt?opt.textContent:id;
+ if(!confirm('切換到「strata LLM 模式」並載入模型？\n'+lab+'\n（會卸載目前 GPU 模式；若 strata 已在跑，:8081 會中斷重啟，載入需數分鐘）'))return;
  const r=await (await fetch('/switch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:'strata',model:id})})).json();
  toast(r.ok?('⚡ 開始切換 → '+lab):('⚠ '+r.msg));
  setTimeout(refresh,1200);
 }
 function syncModels(models,activeId){
- activeModelId=activeId||'';
  const sig=(models||[]).map(m=>m.id+':'+m.available+':'+m.active).join('|');
- if(sig===modelSig){updateStrataBtn();return;}modelSig=sig;
+ if(sig===modelSig)return;modelSig=sig;
  const sel=document.getElementById('strata-model');if(!sel)return;
+ const prev=sel.value;const cur=activeId||prev;
  sel.innerHTML=(models||[]).map(m=>{
   const tag=m.active?' ● 執行中':(m.available?'':'（缺檔不可用）');
   return '<option value="'+m.id+'"'+(m.available?'':' disabled')+'>'+m.label+' · '+m.sub+tag+'</option>';
  }).join('');
- if(userModel&&![...sel.options].some(o=>o.value===userModel&&!o.disabled))userModel='';
- const cur=userModel||activeId||sel.value;
  const wanted=[...sel.options].find(o=>o.value===cur&&!o.disabled);
  sel.value=wanted?wanted.value:((models||[]).find(m=>m.available)||{}).id||'';
- updateStrataBtn();
 }
 function pill(t,ok){return '<span class="pill '+(ok?'ok':'bad')+'">'+t+'</span>'}
 async function refresh(){
@@ -452,7 +444,7 @@ async function refresh(){
  syncModels(d.strata.models,(d.strata.models||[]).find(m=>m.active)?.id||'');
  const am=(d.strata.models||[]).find(m=>m.active);
  document.getElementById('st-strata').innerHTML=pill('strata Server',d.strata.server)+pill('模型已載入',d.strata.model_loaded)+pill(am?('目前：'+am.label):(d.strata.running_model?('目前：'+d.strata.running_model):'尚未載入'),!!am);
- const sb=document.getElementById('strata-btn');if(sb){if(s.busy){sb.textContent='切換中…';}else{updateStrataBtn();}}
+ const sb=document.getElementById('strata-btn');if(sb){sb.textContent=s.busy?'切換中…':(am?'重新載入 / 切換模型':'切換 LLM 模式');}
  const sm=document.getElementById('strata-model');if(sm)sm.disabled=!!s.busy;
  document.getElementById('st-comfyui').innerHTML=pill('ComfyUI 服務',d.comfyui.service==='active')+pill(':8188 就緒',d.comfyui.web);
  document.querySelectorAll('.card').forEach(c=>{
