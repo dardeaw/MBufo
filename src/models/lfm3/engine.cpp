@@ -15,6 +15,7 @@
 #include <cstring>
 #include <vector>
 
+#include "src/core/compute/attention/blocked_kv.hpp"
 #include "src/core/compute/attention/flash_wmma_gqa.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/hip/pinned_copy.hpp"
@@ -176,8 +177,18 @@ struct Session::Impl {
   std::size_t q8_act_capacity{0};
   void* preq{nullptr};       // Q8_1 activations for narrow decode GEMV
   std::size_t preq_bytes{0};
-  std::vector<__half*> kv_k;  // per layer (attention layers only)
+  std::vector<__half*> kv_k;  // per layer (attention layers only, F16 mode)
   std::vector<__half*> kv_v;
+  std::vector<std::uint8_t*> kv_bk;  // per layer (attention layers only, blocked mode)
+  std::vector<std::uint8_t*> kv_bv;
+  __half* stage_k{nullptr};  // single shared F16 staging buffer (blocked mode)
+  __half* stage_v{nullptr};
+  std::uint32_t* d_pos{nullptr};
+  bool use_blocked{false};
+  bool kv_key_4bit{false};
+  bool kv_value_4bit{false};
+  std::uint32_t k_bb{34};
+  std::uint32_t v_bb{34};
   std::vector<float*> conv_state;  // per layer [K-1, H] (conv layers only)
   std::vector<std::int32_t> history;
   std::vector<float> pending_feats;              // host copy until Forward
@@ -215,20 +226,47 @@ struct Session::Impl {
       free(p);
     for (auto* p : kv_v)
       free(p);
+    for (auto* p : kv_bk)
+      free(p);
+    for (auto* p : kv_bv)
+      free(p);
+    free(stage_k);
+    free(stage_v);
+    free(d_pos);
     for (auto* p : conv_state)
       free(p);
   }
 
-  bool Ensure(const ModelWeights& w, std::uint32_t max_context,
+  bool Ensure(const ModelWeights& w, const ModelOptions& opts,
               std::string* error_msg) {
+    const std::uint32_t max_context = opts.max_context;
     if (cap_tokens >= max_context)
       return true;
+    use_blocked = (opts.kv_cache_quant == "q8");
+    kv_key_4bit = use_blocked && opts.kv_key_4bit.value_or(false);
+    kv_value_4bit = use_blocked && opts.kv_value_4bit.value_or(false);
+    k_bb = kv_key_4bit ? 18U : 34U;
+    v_bb = kv_value_4bit ? 18U : 34U;
     const auto& c = w.config;
+    if (use_blocked && (c.head_dim % 32U != 0U)) {
+      if (error_msg != nullptr) {
+        *error_msg = "lfm3 blocked KV requires head_dim to be a multiple of 32";
+      }
+      return false;
+    }
     const std::size_t n = max_context;
     const std::size_t h = c.hidden_size;
     const std::size_t i = c.intermediate_size;
     const std::size_t qd = c.num_heads * c.head_dim;
     const std::size_t kvd = c.num_kv_heads * c.head_dim;
+    const std::size_t rb_k = use_blocked
+                                 ? core::compute::blocked_kv::KvBlockedRowBytes(
+                                       static_cast<std::uint32_t>(kvd), k_bb)
+                                 : kvd * sizeof(__half);
+    const std::size_t rb_v = use_blocked
+                                 ? core::compute::blocked_kv::KvBlockedRowBytes(
+                                       static_cast<std::uint32_t>(kvd), v_bb)
+                                 : kvd * sizeof(__half);
     {
       // Session buffers scale with max_context and a fresh span runs as one
       // activation span, so an oversized context otherwise fails midway
@@ -242,11 +280,14 @@ struct Session::Impl {
         else if (c.conv_kernel > 1)
           conv_elems += static_cast<std::size_t>(c.conv_kernel - 1) * h;
       }
+      const std::size_t kv_per_tok =
+          attn_layers * (rb_k + rb_v) +
+          (use_blocked ? 2 * kvd * sizeof(__half) : 0);
       const std::size_t per_token =
           (5 * h + 2 * qd + 2 * kvd + c.num_heads + 3 * i) * sizeof(float) +
           static_cast<std::size_t>(std::max({h, i, static_cast<std::size_t>(c.vocab_size)})) *
               sizeof(__half) +
-          attn_layers * 2 * kvd * sizeof(__half) +
+          kv_per_tok +
           hip::QuantizedActivationBytes(1, std::max(h, i));
       const std::size_t fixed = c.vocab_size * sizeof(float) + conv_elems * sizeof(float) +
                                 core::compute::gemm::NarrowQ80PrequantBytes(8, std::max(h, i)) +
@@ -311,16 +352,40 @@ struct Session::Impl {
       return false;
     kv_k.assign(c.num_layers, nullptr);
     kv_v.assign(c.num_layers, nullptr);
+    kv_bk.assign(c.num_layers, nullptr);
+    kv_bv.assign(c.num_layers, nullptr);
     conv_state.assign(c.num_layers, nullptr);
+    if (use_blocked) {
+      const std::size_t stage_bytes =
+          static_cast<std::size_t>(max_context) * kvd * sizeof(__half);
+      if (!Check(hipMalloc(reinterpret_cast<void**>(&stage_k), stage_bytes),
+                 error_msg, "stage_k alloc") ||
+          !Check(hipMalloc(reinterpret_cast<void**>(&stage_v), stage_bytes),
+                 error_msg, "stage_v alloc") ||
+          !Check(hipMalloc(reinterpret_cast<void**>(&d_pos),
+                           sizeof(std::uint32_t)),
+                 error_msg, "d_pos alloc"))
+        return false;
+    }
     for (std::uint32_t il = 0; il < c.num_layers; ++il) {
       if (w.layers[il].is_attention) {
-        const std::size_t bytes =
-            static_cast<std::size_t>(max_context) * kvd * sizeof(__half);
-        if (!Check(hipMalloc(reinterpret_cast<void**>(&kv_k[il]), bytes),
-                   error_msg, "kv alloc") ||
-            !Check(hipMalloc(reinterpret_cast<void**>(&kv_v[il]), bytes),
-                   error_msg, "kv alloc"))
-          return false;
+        if (use_blocked) {
+          if (!Check(hipMalloc(reinterpret_cast<void**>(&kv_bk[il]),
+                               static_cast<std::size_t>(max_context) * rb_k),
+                     error_msg, "kv_bk alloc") ||
+              !Check(hipMalloc(reinterpret_cast<void**>(&kv_bv[il]),
+                               static_cast<std::size_t>(max_context) * rb_v),
+                     error_msg, "kv_bv alloc"))
+            return false;
+        } else {
+          const std::size_t bytes =
+              static_cast<std::size_t>(max_context) * kvd * sizeof(__half);
+          if (!Check(hipMalloc(reinterpret_cast<void**>(&kv_k[il]), bytes),
+                     error_msg, "kv alloc") ||
+              !Check(hipMalloc(reinterpret_cast<void**>(&kv_v[il]), bytes),
+                     error_msg, "kv alloc"))
+            return false;
+        }
       } else if (c.conv_kernel > 1) {
         const std::size_t elems =
             static_cast<std::size_t>(c.conv_kernel - 1) * h;
@@ -486,7 +551,7 @@ std::unique_ptr<Session> Model::CreateSession(std::string* error_msg) {
   auto session =
       std::unique_ptr<Session>(new Session(shared_from_this(), error_msg));
   std::string error;
-  if (!session->impl_->Ensure(*weights_, options_.max_context, &error)) {
+  if (!session->impl_->Ensure(*weights_, options_, &error)) {
     if (error_msg != nullptr)
       *error_msg = error;
     return nullptr;
@@ -593,6 +658,12 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
   }
 
   const float score_scale = 1.0F / std::sqrt(static_cast<float>(c.head_dim));
+  if (impl.use_blocked) {
+    if (!Check(hipMemcpyAsync(impl.d_pos, &start_pos, sizeof(start_pos),
+                              hipMemcpyHostToDevice, stream),
+               error_msg, "lfm3 copy d_pos"))
+      return false;
+  }
 
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const auto& l = w.layers[il];
@@ -643,7 +714,9 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
       // Decode (n==1, d==128): fused norm+rope(+store) kernels reproduce
       // HeadRmsNorm+RopeZeroTail(+StoreKvF16) bit-for-bit with fewer
       // launches. V store stays separate (V has no norm/rope).
-      const bool fused_qk = (n == 1 && c.head_dim == 128u);
+      const bool fused_qk = (!impl.use_blocked && n == 1 && c.head_dim == 128u);
+      __half* k_plane = impl.kv_k[il];
+      __half* v_plane = impl.kv_v[il];
       if (fused_qk) {
         kernels::QNormRopeFused(impl.qbuf,
                                 static_cast<const float*>(l.attn_q_norm.device),
@@ -653,6 +726,8 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
             impl.kbuf, static_cast<const float*>(l.attn_k_norm.device),
             impl.kv_k[il], n, c.num_kv_heads, c.head_dim, rot_dim, start_pos,
             theta, c.rms_eps, stream);
+        llama::kernels::StoreKvF16(impl.vbuf, impl.kv_v[il], n, KVD, start_pos,
+                                   stream);
       } else {
         kernels::HeadRmsNorm(
             impl.qbuf, static_cast<const float*>(l.attn_q_norm.device), impl.qbuf,
@@ -664,11 +739,31 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
                               start_pos, theta, stream);
         kernels::RopeZeroTail(impl.kbuf, n, c.num_kv_heads, c.head_dim, rot_dim,
                               start_pos, theta, stream);
-        llama::kernels::StoreKvF16(impl.kbuf, impl.kv_k[il], n, KVD, start_pos,
-                                   stream);
+        if (impl.use_blocked) {
+          namespace blocked = core::compute::blocked_kv;
+          const float k_range = impl.kv_key_4bit ? 7.0F : 127.0F;
+          const float v_range = impl.kv_value_4bit ? 7.0F : 127.0F;
+          blocked::QuantizeKvRows(impl.kbuf, KVD, c.head_dim, impl.kv_bk[il],
+                                  KVD, c.num_kv_heads, c.head_dim, n,
+                                  blocked::KvCodec::kQ8, k_range, impl.k_bb,
+                                  impl.d_pos, stream);
+          blocked::QuantizeKvRows(impl.vbuf, KVD, c.head_dim, impl.kv_bv[il],
+                                  KVD, c.num_kv_heads, c.head_dim, n,
+                                  blocked::KvCodec::kQ8, v_range, impl.v_bb,
+                                  impl.d_pos, stream);
+          (void)blocked::DequantizeKvRows(
+              impl.kv_bk[il], impl.stage_k, impl.kv_bv[il], impl.stage_v,
+              (start_pos + n) * c.num_kv_heads, c.head_dim, impl.k_bb,
+              impl.v_bb, blocked::KvCodec::kQ8, stream);
+          k_plane = impl.stage_k;
+          v_plane = impl.stage_v;
+        } else {
+          llama::kernels::StoreKvF16(impl.kbuf, impl.kv_k[il], n, KVD,
+                                     start_pos, stream);
+          llama::kernels::StoreKvF16(impl.vbuf, impl.kv_v[il], n, KVD,
+                                     start_pos, stream);
+        }
       }
-      llama::kernels::StoreKvF16(impl.vbuf, impl.kv_v[il], n, KVD, start_pos,
-                                 stream);
       // WMMA flash attention (d=128, any even GQA ratio, sliding
       // window native) for prefill AND decode; unsupported shapes
       // keep the scalar grouped window kernel. Math: F16 QK/P with
@@ -676,7 +771,7 @@ bool Session::ForwardSpan(const std::int32_t* ids, std::uint32_t n,
       // path, standard flash tradeoff; validated by generation
       // determinism checks.
       (void)DecodeKernel().Decode(
-          {impl.qbuf, impl.kv_k[il], impl.kv_v[il], nullptr, impl.attn_out, n,
+          {impl.qbuf, k_plane, v_plane, nullptr, impl.attn_out, n,
            start_pos, start_pos + n, c.num_heads, c.num_kv_heads, c.head_dim,
            sliding ? c.sliding_window : 0u, score_scale, stream, nullptr, 0});
       if (!fused_qkv) {
@@ -964,17 +1059,42 @@ struct SnapHeader {
   std::uint32_t hidden;
   std::uint32_t kvdim;
   std::uint32_t conv_keep;
+  std::uint32_t kv_tag;
+  std::uint32_t rb_k;
+  std::uint32_t rb_v;
 };
+
+std::uint32_t Lfm3SnapKvTag(const ModelOptions& opts) {
+  if (opts.kv_cache_quant != "q8") return 0u;
+  const bool k4 = opts.kv_key_4bit.value_or(false);
+  const bool v4 = opts.kv_value_4bit.value_or(false);
+  if (k4 && v4) return 4u;
+  if (k4) return 3u;
+  if (v4) return 2u;
+  return 1u;
+}
+
+std::uint32_t Lfm3RowBytesSide(const Config& c, bool blocked,
+                               bool is_4bit) {
+  const std::uint32_t kvdim = c.num_kv_heads * c.head_dim;
+  return blocked ? static_cast<std::uint32_t>(
+                       core::compute::blocked_kv::KvBlockedRowBytes(
+                           kvdim, is_4bit ? 18U : 34U))
+                 : static_cast<std::uint32_t>(kvdim * sizeof(std::uint16_t));
+}
 }  // namespace
 
 std::size_t Session::SnapshotPayloadBytes() const {
   const auto& c = model_->weights_->config;
+  const std::size_t rb_k =
+      Lfm3RowBytesSide(c, impl_->use_blocked, impl_->kv_key_4bit);
+  const std::size_t rb_v =
+      Lfm3RowBytesSide(c, impl_->use_blocked, impl_->kv_value_4bit);
   std::size_t bytes =
       sizeof(SnapHeader) + impl_->history.size() * sizeof(std::int32_t);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
-      bytes += 2ull * impl_->length * c.num_kv_heads * c.head_dim *
-               sizeof(std::uint16_t);
+      bytes += static_cast<std::size_t>(impl_->length) * (rb_k + rb_v);
     }
     if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {
       bytes += static_cast<std::size_t>(c.conv_kernel - 1) * c.hidden_size *
@@ -992,13 +1112,20 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> dst,
       *error_msg = "lfm3 snapshot size mismatch";
     return false;
   }
+  const std::uint32_t rb_k =
+      Lfm3RowBytesSide(c, impl_->use_blocked, impl_->kv_key_4bit);
+  const std::uint32_t rb_v =
+      Lfm3RowBytesSide(c, impl_->use_blocked, impl_->kv_value_4bit);
   std::uint8_t* p = dst.data();
   SnapHeader h{impl_->length,
                c.num_layers,
                model_->options_.max_context,
                c.hidden_size,
                c.num_kv_heads * c.head_dim,
-               c.conv_kernel > 0 ? c.conv_kernel - 1 : 0};
+               c.conv_kernel > 0 ? c.conv_kernel - 1 : 0,
+               Lfm3SnapKvTag(model_->options_),
+               rb_k,
+               rb_v};
   std::memcpy(p, &h, sizeof(h));
   p += sizeof(h);
   std::memcpy(p, impl_->history.data(),
@@ -1013,11 +1140,15 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> dst,
   };
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
-      const std::size_t bytes = static_cast<std::size_t>(impl_->length) *
-                                c.num_kv_heads * c.head_dim *
-                                sizeof(std::uint16_t);
-      if (!copy_out(impl_->kv_k[il], bytes) ||
-          !copy_out(impl_->kv_v[il], bytes))
+      const std::size_t bytes_k = static_cast<std::size_t>(impl_->length) * rb_k;
+      const std::size_t bytes_v = static_cast<std::size_t>(impl_->length) * rb_v;
+      const void* k = impl_->use_blocked
+                          ? static_cast<const void*>(impl_->kv_bk[il])
+                          : static_cast<const void*>(impl_->kv_k[il]);
+      const void* v = impl_->use_blocked
+                          ? static_cast<const void*>(impl_->kv_bv[il])
+                          : static_cast<const void*>(impl_->kv_v[il]);
+      if (!copy_out(k, bytes_k) || !copy_out(v, bytes_v))
         return false;
     }
     if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {
@@ -1038,13 +1169,19 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
       *error_msg = "lfm3 snapshot size mismatch";
     return false;
   }
+  const std::uint32_t rb_k =
+      Lfm3RowBytesSide(c, impl_->use_blocked, impl_->kv_key_4bit);
+  const std::uint32_t rb_v =
+      Lfm3RowBytesSide(c, impl_->use_blocked, impl_->kv_value_4bit);
+  const std::uint32_t tag = Lfm3SnapKvTag(model_->options_);
   const std::uint8_t* p = payload.data();
   SnapHeader h{};
   std::memcpy(&h, p, sizeof(h));
   p += sizeof(h);
   if (h.layers != c.num_layers || h.hidden != c.hidden_size ||
       h.kvdim != c.num_kv_heads * c.head_dim || h.length > impl_->cap_tokens ||
-      h.conv_keep != (c.conv_kernel > 0 ? c.conv_kernel - 1 : 0)) {
+      h.conv_keep != (c.conv_kernel > 0 ? c.conv_kernel - 1 : 0) ||
+      h.kv_tag != tag || h.rb_k != rb_k || h.rb_v != rb_v) {
     if (error_msg != nullptr)
       *error_msg = "lfm3 snapshot header mismatch";
     return false;
@@ -1057,8 +1194,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
                          static_cast<std::size_t>(h.length) * sizeof(std::int32_t);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
-      expected += 2ull * h.length * c.num_kv_heads * c.head_dim *
-                  sizeof(std::uint16_t);
+      expected += static_cast<std::size_t>(h.length) * (rb_k + rb_v);
     }
     if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {
       expected += static_cast<std::size_t>(c.conv_kernel - 1) * c.hidden_size *
@@ -1083,10 +1219,13 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload,
   };
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     if (c.LayerHasKv(il)) {
-      const std::size_t bytes = static_cast<std::size_t>(impl_->length) *
-                                c.num_kv_heads * c.head_dim *
-                                sizeof(std::uint16_t);
-      if (!copy_in(impl_->kv_k[il], bytes) || !copy_in(impl_->kv_v[il], bytes))
+      const std::size_t bytes_k = static_cast<std::size_t>(impl_->length) * rb_k;
+      const std::size_t bytes_v = static_cast<std::size_t>(impl_->length) * rb_v;
+      void* k = impl_->use_blocked ? static_cast<void*>(impl_->kv_bk[il])
+                                   : static_cast<void*>(impl_->kv_k[il]);
+      void* v = impl_->use_blocked ? static_cast<void*>(impl_->kv_bv[il])
+                                   : static_cast<void*>(impl_->kv_v[il]);
+      if (!copy_in(k, bytes_k) || !copy_in(v, bytes_v))
         return false;
     }
     if (!c.LayerIsAttention(il) && c.conv_kernel > 1) {

@@ -1228,7 +1228,9 @@ bool InferenceBackend::Impl::LoadGlimmerArch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadLagunaArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::laguna::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::laguna::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (!ctx.vision_model_path.empty()) {
@@ -1250,6 +1252,10 @@ bool InferenceBackend::Impl::LoadLagunaArch(ArchLoadContext& ctx) {
       models::laguna::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kK4V8 ||
+                          effective_kv == core::engine::KvMode::kQ4),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kK8V4 ||
+                            effective_kv == core::engine::KvMode::kQ4),
           .load_cancel = ctx.load_cancel,
       },
       &ctx.load_error);
@@ -1376,7 +1382,9 @@ bool InferenceBackend::Impl::LoadLfm3Arch(ArchLoadContext& ctx) {
     return false;
   }
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::lfm3::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::lfm3::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   auto model = models::lfm3::Model::Load(
@@ -1384,6 +1392,10 @@ bool InferenceBackend::Impl::LoadLfm3Arch(ArchLoadContext& ctx) {
       models::lfm3::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kK4V8 ||
+                          effective_kv == core::engine::KvMode::kQ4),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kK8V4 ||
+                            effective_kv == core::engine::KvMode::kQ4),
           .vision_model_path = ctx.vision_model_path,
       },
       &ctx.load_error);

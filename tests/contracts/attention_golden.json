@@ -79,10 +79,9 @@
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
-      "kv_native_modes": ["f16"],
-      "kv_default_fallback": "f16",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "laguna supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1"
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "lfm3",
@@ -91,10 +90,9 @@
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
-      "kv_native_modes": ["f16"],
-      "kv_default_fallback": "f16",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "lfm3 supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1"
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "llama",

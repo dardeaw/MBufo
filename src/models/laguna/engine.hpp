@@ -6,6 +6,7 @@
 #include "src/core/engine/engine_batch.hpp"
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -23,6 +24,9 @@ namespace mbufo::models::laguna {
 struct ModelOptions {
   std::uint32_t max_context = 32768;
   std::string kv_cache_quant = "f16";
+  /// Explicit per-side 4-bit KV grid switches (used when kv_cache_quant == "q8").
+  std::optional<bool> kv_key_4bit;
+  std::optional<bool> kv_value_4bit;
   /// Cooperative load cancellation; checked between weight-upload layers.
   /// Null = never cancel.
   std::shared_ptr<const std::atomic<bool>> load_cancel;
@@ -148,9 +152,20 @@ class Session final {
   std::shared_ptr<Model> model_;
   hipStream_t stream_{nullptr};
 
-  // Per-layer F16 KV cache [max_context, n_kv_heads, head_dim]
+  // Per-layer F16 KV cache [max_context, n_kv_heads, head_dim] (when kv_cache_quant != "q8")
   std::vector<void*> k_cache_;
   std::vector<void*> v_cache_;
+  // Per-layer blocked quantized KV cache + single shared F16 staging pair (when kv_cache_quant == "q8")
+  std::vector<std::uint8_t*> k_bk_;
+  std::vector<std::uint8_t*> v_bv_;
+  __half* stage_k_{nullptr};
+  __half* stage_v_{nullptr};
+  std::uint32_t* d_pos_{nullptr};
+  bool kv_blocked_{false};
+  bool kv_key_4bit_{false};
+  bool kv_value_4bit_{false};
+  std::uint32_t k_bb_{34};
+  std::uint32_t v_bb_{34};
 
   // Activation & MoE scratch buffers
   std::int32_t* d_tokens_{nullptr};
