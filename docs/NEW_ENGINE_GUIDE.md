@@ -213,12 +213,12 @@ kernel origin, split-K origin, and KV mode support (`KvSupport`):
     `contract_audit.py --check` hard-rejects any engine missing `kKvBaseline`
     unless it carries `baseline_exempt: true`, non-empty `baseline_gap_reason`,
     and non-empty `exemption_expiry`.
-  - Current matrix coverage: 9 engines declare `kKvAllFive` (`gemma4`,
-    `glimmer`, `gptoss`, `laguna`, `lfm3`, `llama`, `qwen`, `qwen35moe`,
-    `qwen38_flash_next`); `inkling` declares `kKvBaseline` (keys intentionally
-    stay >= 8-bit for post-RoPE outliers; explicit `k4v8`/`q4` are rejected at
-    load); 3 heterogeneous architectures carry formal exemptions
-    (`deepseek_v4_flash`, `deepseek41flash`, `nemochonk`).
+  - Current matrix coverage: 10 engines declare `kKvAllFive` (`gemma4`,
+    `glimmer`, `gptoss`, `laguna`, `lfm3`, `llama`, `nemochonk`, `qwen`,
+    `qwen35moe`, `qwen38_flash_next`); `inkling` declares `kKvBaseline` (keys
+    intentionally stay >= 8-bit for post-RoPE outliers; explicit `k4v8`/`q4`
+    are rejected at load); 2 MLA compressed-latent architectures carry formal
+    exemptions (`deepseek_v4_flash`, `deepseek41flash`).
   - Any explicit mode mapping shortcut in `explicit_mappings` must declare both
     valid endpoints and a non-empty `reason`.
 
@@ -279,13 +279,13 @@ validates `ValidateMoeContract` and logs `[moe-contract]` at load.
 - Blocked Q8 needs `head_dim % 32 == 0`. Use the shared blocked KV layer
   (`core/compute/attention/blocked_kv.hpp`, `blocked_kv_codec.hpp`, blocked
   split-K, attention dispatcher). Engines with model-private F16 attention
-  kernels (`laguna`, `lfm3`) store per-layer blocked quantized KV buffers and
-  dequantize through a single shared F16 staging pair per session so all 5
-  modes save VRAM cleanly without rewriting attention kernels. A heterogeneous
-  engine that stores only F16 or compressed latent KV (as `deepseek_v4_flash`,
-  `deepseek41flash`, and `nemochonk` do) must be listed in
-  `Describe*KvSupport()`, `tests/contracts/attention_golden.json` (with
-  `baseline_exempt: true`, `baseline_gap_reason`, and `exemption_expiry`),
+  kernels (`laguna`, `lfm3`, `nemochonk`) store per-layer blocked quantized
+  KV buffers and dequantize through a single shared F16 staging pair per
+  session/engine so all 5 modes save VRAM cleanly without rewriting attention
+  kernels. An MLA compressed-latent engine (`deepseek_v4_flash`,
+  `deepseek41flash`) must be listed in `Describe*KvSupport()`,
+  `tests/contracts/attention_golden.json` (with `baseline_exempt: true`,
+  `baseline_gap_reason`, and `exemption_expiry`),
   `DefaultKvQuantForArchitecture`, and `model_admin_api.cpp`, and its catalog
   `kv_cache` list must say `["f16"]`.
 - **No codec forks**: Check `tools/ci/check-kv-codec.py` when touching codec

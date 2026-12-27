@@ -227,6 +227,14 @@ private:
   std::size_t pos_{0};
   float* logits_{};
   bool logits_screened_{false};
+  std::size_t k_row_bytes_{Config::kHeadDim * 2};
+  std::size_t v_row_bytes_{Config::kHeadDim * 2};
+};
+
+struct EngineKvOptions {
+  std::string mode = "f16";
+  bool key_4bit = false;
+  bool value_4bit = false;
 };
 
 class Engine {
@@ -281,6 +289,8 @@ public:
       std::function<void(std::size_t index, const PrefillCheckpoint&)>;
 
   ~Engine();
+  using KvOptions = EngineKvOptions;
+
   /// Opens the trunk GGUF (first shard), uploads and repacks its weights;
   /// with `mtp_model`, also the MTP head of that sidecar GGUF (its
   /// token_embd and output are byte-identical to the trunk's and are not
@@ -289,7 +299,8 @@ public:
   [[nodiscard]] static std::unique_ptr<Engine> Load(
       const std::string& model, std::size_t max_context, std::string* error,
       const std::string& mtp_model = {},
-      std::shared_ptr<const core::GgufReader> reader = {});
+      std::shared_ptr<const core::GgufReader> reader = {},
+      const KvOptions& kv_options = KvOptions{});
 
   [[nodiscard]] const Config& config() const { return config_; }
   [[nodiscard]] std::size_t max_context() const { return max_context_; }
@@ -466,6 +477,15 @@ private:
             int logit_rows, float* logits_out, const PrefillYield* yield,
             bool follow);
   void Block(Session& s, Scratch& sc, int il, int rows, std::size_t pos0);
+  /// Stores K and V rows into `kv` using either F16 planes or blocked quantized KV.
+  void StoreMqaKvPair(const float* k_src, const float* v_src,
+                      std::uint32_t src_tok_stride, Session::Mqa& kv, int p0,
+                      int rows);
+  /// Returns F16 K/V pointers readable by Attention/AttentionPrefill.
+  /// In blocked mode, dequantizes [0, kv_len) into the shared staging pair.
+  [[nodiscard]] std::pair<const __half*, const __half*> StageMqaKv(
+      const Session::Mqa& kv, std::uint32_t kv_len);
+
   /// The K, V and indexer-key rows of an MQA block for `xa` (sc.proj holds
   /// them after; with `with_q`, the queries too).
   void MqaStoreKv(const DeviceBlock& b, Session::Mqa& kv, Scratch& sc, int rows,
@@ -597,6 +617,15 @@ private:
   std::size_t verify_pos0_{0};
   int verify_rows_{0};
   const Session* verify_session_{nullptr};
+  KvOptions kv_options_{};
+  bool kv_blocked_{false};
+  std::uint32_t k_bb_{34};
+  std::uint32_t v_bb_{34};
+  std::size_t k_row_bytes_{Config::kHeadDim * 2};
+  std::size_t v_row_bytes_{Config::kHeadDim * 2};
+  __half* stage_k_{nullptr};
+  __half* stage_v_{nullptr};
+  std::uint32_t* d_pos_{nullptr};
 };
 
 }  // namespace mbufo::models::nemochonk

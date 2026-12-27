@@ -117,12 +117,9 @@
       "decode_origin": "model-private",
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
-      "kv_native_modes": ["f16"],
-      "kv_default_fallback": "f16",
-      "meets_kv_baseline": false,
-      "baseline_exempt": true,
-      "exemption_expiry": "2027-06-30",
-      "baseline_gap_reason": "nemochonk sparse MQA/GDP currently supports F16 only (B-1 tiering TBD)"
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "qwen",

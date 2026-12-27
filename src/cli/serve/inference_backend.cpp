@@ -1127,7 +1127,9 @@ bool InferenceBackend::Impl::LoadBertArch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadNemoChonkArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, DescribeNemoChonkKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, DescribeNemoChonkKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -1163,7 +1165,12 @@ bool InferenceBackend::Impl::LoadNemoChonkArch(ArchLoadContext& ctx) {
             ? ctx.speculative_config.draft_model_path
             : std::string{},
         ctx.speculative_config.max_draft_tokens,
-        ctx.speculative_config.min_draft_tokens, ctx.vision_model_path);
+        ctx.speculative_config.min_draft_tokens, ctx.vision_model_path,
+        resolved_kv,
+        effective_kv == core::engine::KvMode::kK4V8 ||
+            effective_kv == core::engine::KvMode::kQ4,
+        effective_kv == core::engine::KvMode::kK8V4 ||
+            effective_kv == core::engine::KvMode::kQ4);
     if (runner == nullptr) return false;
     auto new_state = std::make_shared<InferenceBackend::Impl::State>();
     new_state->sampling_defaults.model =

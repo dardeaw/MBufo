@@ -32,7 +32,7 @@ if (ENGINE_ENABLE_HIP)
     $<$<COMPILE_LANGUAGE:CXX>:-O2>
     $<$<COMPILE_LANGUAGE:HIP>:-O3;-Wno-unused-command-line-argument>)
   target_link_libraries(mbufo_nemochonk PUBLIC
-    mbufo_core mbufo_mem_hip mbufo_hip_host mbufo_cache_hip
+    mbufo_core mbufo_core_blocked_kv mbufo_mem_hip mbufo_hip_host mbufo_cache_hip
     mbufo_llama mbufo_core_gemm
     hip::host roc::hipblas roc::hipblaslt)
 endif()

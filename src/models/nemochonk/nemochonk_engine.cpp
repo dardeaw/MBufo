@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "src/core/compute/attention/blocked_kv.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/device_error.hpp"
 #include "src/core/hip/managed_alloc.hpp"
@@ -690,6 +691,8 @@ void Session::BackMtpRows(std::size_t first, std::size_t end) {
 
 namespace {
 struct SnapshotLayout {
+  std::size_t k_row_bytes = Config::kHeadDim * 2;
+  std::size_t v_row_bytes = Config::kHeadDim * 2;
   std::size_t mqa_row_bytes = Config::kHeadDim * 2 * 2 + Config::kIdxDim * 2;
   std::size_t gdp_state_bytes =
       static_cast<std::size_t>(Config::kGdpHeads) * Config::kGdpValue *
@@ -698,6 +701,10 @@ struct SnapshotLayout {
       static_cast<std::size_t>(Config::kGdpConv - 1) * Config::kGdpChannels * 4;
   std::size_t logits_bytes = static_cast<std::size_t>(Config::kVocab) * 4;
   std::size_t h_last_bytes = static_cast<std::size_t>(Config::kEmbd) * 4;
+  explicit SnapshotLayout(std::size_t kr, std::size_t vr)
+      : k_row_bytes(kr),
+        v_row_bytes(vr),
+        mqa_row_bytes(kr + vr + Config::kIdxDim * 2) {}
 };
 void CheckCopy(hipError_t e, const char* what) {
   if (e != hipSuccess) {
@@ -709,7 +716,7 @@ void CheckCopy(hipError_t e, const char* what) {
 }  // namespace
 
 std::size_t Session::SnapshotBytes() const {
-  const SnapshotLayout L;
+  const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
   std::size_t bytes = L.logits_bytes;
   for (std::size_t i = 0; i < mqa.size(); ++i) {
     if (mqa[i].k != nullptr)
@@ -724,7 +731,7 @@ std::size_t Session::SnapshotBytes() const {
 
 std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
     hip::PinnedCopier& copier) const {
-  const SnapshotLayout L;
+  const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
   auto snap = std::make_unique<SessionSnapshot>();
   snap->position_ = pos_;
   snap->mtp_rows_ = mtp_rows_;
@@ -732,12 +739,13 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
   snap->data_.resize(SnapshotBytes());
   unsigned char* out = snap->data_.data();
   const auto rows_out = [&](const Mqa& m, std::size_t rows) {
-    const std::size_t kb = rows * Config::kHeadDim * 2;
+    const std::size_t kb = rows * L.k_row_bytes;
+    const std::size_t vb = rows * L.v_row_bytes;
     const std::size_t ib = rows * Config::kIdxDim * 2;
     CheckCopy(copier.ToHost(out, m.k, kb), "K");
     out += kb;
-    CheckCopy(copier.ToHost(out, m.v, kb), "V");
-    out += kb;
+    CheckCopy(copier.ToHost(out, m.v, vb), "V");
+    out += vb;
     CheckCopy(copier.ToHost(out, m.idx, ib), "idx");
     out += ib;
   };
@@ -764,7 +772,7 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
 
 void Session::RestoreSnapshot(const SessionSnapshot& snap,
                               hip::PinnedCopier& copier) {
-  const SnapshotLayout L;
+  const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
   const std::size_t pos = snap.position_;
   const std::size_t mtp_rows = snap.mtp_rows_;
   pos_ = 0;
@@ -776,12 +784,13 @@ void Session::RestoreSnapshot(const SessionSnapshot& snap,
     BackMtpRows(0, mtp_rows);
   const unsigned char* in = snap.data_.data();
   const auto rows_in = [&](const Mqa& m, std::size_t rows) {
-    const std::size_t kb = rows * Config::kHeadDim * 2;
+    const std::size_t kb = rows * L.k_row_bytes;
+    const std::size_t vb = rows * L.v_row_bytes;
     const std::size_t ib = rows * Config::kIdxDim * 2;
     CheckCopy(copier.ToDevice(m.k, in, kb), "K");
     in += kb;
-    CheckCopy(copier.ToDevice(m.v, in, kb), "V");
-    in += kb;
+    CheckCopy(copier.ToDevice(m.v, in, vb), "V");
+    in += vb;
     CheckCopy(copier.ToDevice(m.idx, in, ib), "idx");
     in += ib;
   };
@@ -838,6 +847,9 @@ Engine::~Engine() {
                   static_cast<void*>(batch_logits_),
                   static_cast<void*>(batch_snap_),
                   static_cast<void*>(lane_h_),
+                  static_cast<void*>(stage_k_),
+                  static_cast<void*>(stage_v_),
+                  static_cast<void*>(d_pos_),
                   mtp_arena_})
     if (p != nullptr)
       (void)hipFree(p);
@@ -852,9 +864,23 @@ Engine::~Engine() {
 std::unique_ptr<Engine> Engine::Load(
     const std::string& model, std::size_t max_context, std::string* error,
     const std::string& mtp_model,
-    std::shared_ptr<const core::GgufReader> reader) {
+    std::shared_ptr<const core::GgufReader> reader,
+    const KvOptions& kv_options) {
   try {
     std::unique_ptr<Engine> e(new Engine());
+    e->kv_options_ = kv_options;
+    e->kv_blocked_ = (kv_options.mode == "q8");
+    if (e->kv_blocked_) {
+      e->k_bb_ = kv_options.key_4bit ? 18U : 34U;
+      e->v_bb_ = kv_options.value_4bit ? 18U : 34U;
+      e->k_row_bytes_ = core::compute::blocked_kv::KvBlockedRowBytes(
+          Config::kHeadDim, e->k_bb_);
+      e->v_row_bytes_ = core::compute::blocked_kv::KvBlockedRowBytes(
+          Config::kHeadDim, e->v_bb_);
+    } else {
+      e->k_row_bytes_ = Config::kHeadDim * 2;
+      e->v_row_bytes_ = Config::kHeadDim * 2;
+    }
     std::string why;
     e->reader_ = reader ? std::move(reader)
                         : std::shared_ptr<const core::GgufReader>(
@@ -877,6 +903,17 @@ std::unique_ptr<Engine> Engine::Load(
       throw std::runtime_error("nemochonk: wave32 device required");
     Check(hipStreamCreateWithFlags(&e->stream_, hipStreamNonBlocking),
           "stream");
+    if (e->kv_blocked_) {
+      const std::size_t stage_bytes =
+          e->max_context_ * Config::kHeadDim * sizeof(__half);
+      Check(hipMalloc(reinterpret_cast<void**>(&e->stage_k_), stage_bytes),
+            "kv stage_k");
+      Check(hipMalloc(reinterpret_cast<void**>(&e->stage_v_), stage_bytes),
+            "kv stage_v");
+      Check(hipMalloc(reinterpret_cast<void**>(&e->d_pos_),
+                      sizeof(std::uint32_t)),
+            "kv d_pos");
+    }
 
     WeightLoader L(*e->reader_, e->stream_);
     // Plan.
@@ -1080,9 +1117,9 @@ Engine::StateLayout Engine::DeclareState() const {
   for (const auto& b : config_.blocks) {
     if (b.mixer == Mixer::kMqa) {
       L.k.push_back(
-          L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx}));
+          L.state.Context({.row_bytes = k_row_bytes_, .rows = ctx}));
       L.v.push_back(
-          L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx}));
+          L.state.Context({.row_bytes = v_row_bytes_, .rows = ctx}));
       L.idx.push_back(
           L.state.Context({.row_bytes = C::kIdxDim * 2, .rows = ctx}));
       L.gdp.push_back(0);
@@ -1099,8 +1136,8 @@ Engine::StateLayout Engine::DeclareState() const {
   }
   L.logits = L.state.Fixed(static_cast<std::size_t>(C::kVocab) * 4);
   if (mtp_loaded_) {
-    L.mtp_k = L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx});
-    L.mtp_v = L.state.Context({.row_bytes = C::kHeadDim * 2, .rows = ctx});
+    L.mtp_k = L.state.Context({.row_bytes = k_row_bytes_, .rows = ctx});
+    L.mtp_v = L.state.Context({.row_bytes = v_row_bytes_, .rows = ctx});
     L.mtp_idx = L.state.Context({.row_bytes = C::kIdxDim * 2, .rows = ctx});
     L.h_last = L.state.Fixed(static_cast<std::size_t>(C::kEmbd) * 4);
   }
@@ -1121,6 +1158,8 @@ std::size_t Engine::demand_mapped_bytes() const {
 
 std::unique_ptr<Session> Engine::NewSession() {
   std::unique_ptr<Session> s(new Session());
+  s->k_row_bytes_ = k_row_bytes_;
+  s->v_row_bytes_ = v_row_bytes_;
   const StateLayout layout = DeclareState();
   std::string error;
   s->state_ = mem::SessionState::Create(layout.state, &error);
@@ -1214,6 +1253,47 @@ void Engine::MmRead(Scratch& sc, const hipk::Q8Matrix& w, const float* x,
     Mm(sc, w, x, ldx, y, ldy, rows, ep);
 }
 
+void Engine::StoreMqaKvPair(const float* k_src, const float* v_src,
+                            std::uint32_t src_tok_stride, Session::Mqa& m,
+                            int p0, int rows) {
+  using C = Config;
+  const hipStream_t st = stream_;
+  if (!kv_blocked_) {
+    hipk::StoreF16Rows(st, k_src, static_cast<int>(src_tok_stride), m.k,
+                       C::kHeadDim, p0, rows);
+    hipk::StoreF16Rows(st, v_src, static_cast<int>(src_tok_stride), m.v,
+                       C::kHeadDim, p0, rows);
+    return;
+  }
+  namespace blocked = core::compute::blocked_kv;
+  const std::uint32_t pos = static_cast<std::uint32_t>(p0);
+  Check(hipMemcpyAsync(d_pos_, &pos, sizeof(pos), hipMemcpyHostToDevice, st),
+        "kv d_pos");
+  const float k_range = kv_options_.key_4bit ? 7.0F : 127.0F;
+  const float v_range = kv_options_.value_4bit ? 7.0F : 127.0F;
+  blocked::QuantizeKvRows(k_src, src_tok_stride, C::kHeadDim,
+                          reinterpret_cast<std::uint8_t*>(m.k), C::kHeadDim, 1,
+                          C::kHeadDim, static_cast<std::uint32_t>(rows),
+                          blocked::KvCodec::kQ8, k_range, k_bb_, d_pos_, st);
+  blocked::QuantizeKvRows(v_src, src_tok_stride, C::kHeadDim,
+                          reinterpret_cast<std::uint8_t*>(m.v), C::kHeadDim, 1,
+                          C::kHeadDim, static_cast<std::uint32_t>(rows),
+                          blocked::KvCodec::kQ8, v_range, v_bb_, d_pos_, st);
+}
+
+std::pair<const __half*, const __half*> Engine::StageMqaKv(
+    const Session::Mqa& m, std::uint32_t kv_len) {
+  if (!kv_blocked_) {
+    return {m.k, m.v};
+  }
+  namespace blocked = core::compute::blocked_kv;
+  (void)blocked::DequantizeKvRows(
+      reinterpret_cast<const std::uint8_t*>(m.k), stage_k_,
+      reinterpret_cast<const std::uint8_t*>(m.v), stage_v_, kv_len,
+      Config::kHeadDim, k_bb_, v_bb_, blocked::KvCodec::kQ8, stream_);
+  return {stage_k_, stage_v_};
+}
+
 void Engine::MqaStoreKv(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
                         int rows, std::size_t pos0, const float* xa,
                         bool with_q) {
@@ -1233,10 +1313,8 @@ void Engine::MqaStoreKv(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
        hipk::Epilogue::kStore);
   }
   const int p0 = static_cast<int>(pos0);
-  hipk::StoreF16Rows(st, sc.proj + Fused::kMqaK, Fused::kMqaRows, m.k,
-                     C::kHeadDim, p0, rows);
-  hipk::StoreF16Rows(st, sc.proj + Fused::kMqaV, Fused::kMqaRows, m.v,
-                     C::kHeadDim, p0, rows);
+  StoreMqaKvPair(sc.proj + Fused::kMqaK, sc.proj + Fused::kMqaV,
+                 Fused::kMqaRows, m, p0, rows);
   hipk::LayerNorm(st, sc.proj + Fused::kMqaIdxK, Fused::kMqaRows, b.idx_k_norm,
                   b.idx_k_norm_b, sc.idxk, C::kIdxDim, C::kIdxDim, rows,
                   config_.ln_eps);
@@ -1337,9 +1415,11 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
       run_dense(0, rows);
     }
   }
+  const auto [k_plane, v_plane] =
+      StageMqaKv(m, static_cast<std::uint32_t>(n_kv));
   if (sc.prefill)
-    hipk::AttentionPrefill(st, sc.proj, Fused::kMqaRows, m.k, m.v, p0, rows,
-                           sparse ? sc.sel : nullptr,
+    hipk::AttentionPrefill(st, sc.proj, Fused::kMqaRows, k_plane, v_plane, p0,
+                           rows, sparse ? sc.sel : nullptr,
                            sparse ? sc.count : nullptr, C::kIdxTopK, sc.o,
                            kAttentionPrecision, kLdQ);
   else
@@ -1347,7 +1427,7 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
       const NemoDecodeAux aux{Fused::kMqaRows, sparse ? sc.sel : nullptr,
                               sparse ? sc.count : nullptr, C::kIdxTopK, kLdQ};
       (void)DecodeKernel().Decode(
-          {sc.proj, m.k, m.v, nullptr, sc.o,
+          {sc.proj, k_plane, v_plane, nullptr, sc.o,
            static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(p0),
            static_cast<std::uint32_t>(p0 + rows), 16, 1, 256,
            0, 1.0F, st, sc.score, 0, &aux});
@@ -1374,10 +1454,8 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
     Session::Mqa& m = il < 0 ? L.s->mtp : L.s->mqa[il];
     const int p = static_cast<int>(L.pos0);
     const float* pr = row(sc.proj, L.row0, Fused::kMqaRows);
-    hipk::StoreF16Rows(st, pr + Fused::kMqaK, Fused::kMqaRows, m.k, C::kHeadDim,
-                       p, L.rows);
-    hipk::StoreF16Rows(st, pr + Fused::kMqaV, Fused::kMqaRows, m.v, C::kHeadDim,
-                       p, L.rows);
+    StoreMqaKvPair(pr + Fused::kMqaK, pr + Fused::kMqaV, Fused::kMqaRows, m, p,
+                   L.rows);
     hipk::StoreF16Rows(st, row(sc.idxk, L.row0, C::kIdxDim), C::kIdxDim, m.idx,
                        C::kIdxDim, p, L.rows);
     any_sparse =
@@ -1422,12 +1500,14 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
       }
     }
     {
+      const auto [k_plane, v_plane] =
+          StageMqaKv(m, static_cast<std::uint32_t>(n_kv));
       const NemoDecodeAux aux{Fused::kMqaRows,
                               sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
                               sparse ? sc.count + L.row0 : nullptr,
                               C::kIdxTopK, kLdQ};
       (void)DecodeKernel().Decode(
-          {row(sc.proj, L.row0, Fused::kMqaRows), m.k, m.v, nullptr,
+          {row(sc.proj, L.row0, Fused::kMqaRows), k_plane, v_plane, nullptr,
            row(sc.o, L.row0, kLdQ), static_cast<std::uint32_t>(L.rows),
            static_cast<std::uint32_t>(p0),
            static_cast<std::uint32_t>(p0 + L.rows), 16, 1, 256, 0,
