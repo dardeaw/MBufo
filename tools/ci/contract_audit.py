@@ -151,7 +151,7 @@ FUNC_LOOKALIKE_RE = re.compile(r"\)\s*(?:const|noexcept|override|final|\s)*(?:=\
 
 MAX_KV_CODEC_GRANDFATHERED = 55
 MAX_BEHAVIORAL_ENV_VARS = 167
-MAX_B19_LEGACY_STAGING_HITS = 25
+MAX_B19_LEGACY_STAGING_HITS = 14
 
 _CPP_COMMENT_OR_STR_RE = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',
@@ -625,6 +625,32 @@ def scan_a2_attention_golden(repo: Path) -> dict:
             exempt_engines.append(e.get("engine"))
         else:
             unexempt_baseline_gaps.append(e.get("engine"))
+    mapping_kv_drift = []
+    mm_path = repo / "model_mapping.json"
+    if mm_path.is_file():
+        mm = json.loads(mm_path.read_text(encoding="utf-8"))
+        ag_map = {e.get("engine"): sorted(e.get("kv_native_modes", [])) for e in engines}
+        for m in mm.get("models", []):
+            if m.get("task") != "chat":
+                continue
+            eng = m.get("engine")
+            if eng not in ag_map:
+                continue
+            mk = sorted(m.get("kv_cache", []))
+            if mk != ag_map[eng]:
+                mapping_kv_drift.append(f"{m.get('id')}({eng}): {mk} != {ag_map[eng]}")
+    chat_dialect_path = repo / "src/cli/serve/chat_dialect.cpp"
+    bare_json_openers = []
+    if chat_dialect_path.is_file():
+        cd_text = chat_dialect_path.read_text(encoding="utf-8", errors="replace")
+        m_open = re.search(r"kJsonOpeners\s*\{([^}]*)\}", cd_text, re.DOTALL)
+        if m_open:
+            items = re.findall(r'"([^"]+)"', m_open.group(1))
+            if len(items) != len(set(items)):
+                bare_json_openers.append("duplicate entry in kJsonOpeners")
+            for tok in items:
+                if tok in ("<tool_call", "<tool_calls"):
+                    bare_json_openers.append(f"bare prefix {tok!r} in kJsonOpeners")
     return {
         "present": True,
         "engine_count": len(engines),
@@ -633,6 +659,8 @@ def scan_a2_attention_golden(repo: Path) -> dict:
         "exempt_count": len(exempt_engines),
         "exempt_engines": exempt_engines,
         "unexempt_baseline_gaps": unexempt_baseline_gaps,
+        "mapping_kv_drift": mapping_kv_drift,
+        "bare_json_openers": bare_json_openers,
         "warn_only_gaps": len(engines) - baseline_ok,
         "serve_early_kv_rewrites": early_rewrites,
         "resolve_arch_kv_calls": resolve_arch_kv_calls,
@@ -877,6 +905,14 @@ def check_invariants(report: dict) -> list[str]:
                 "attention_golden.json engines failing KV baseline without formal exemption "
                 f"(baseline_exempt=true + non-empty baseline_gap_reason + exemption_expiry): {unexempt}"
             )
+    if a2.get("mapping_kv_drift"):
+        errors.append(
+            f"model_mapping.json kv_cache drifted from attention_golden.json: {a2['mapping_kv_drift']}"
+        )
+    if a2.get("bare_json_openers"):
+        errors.append(
+            f"chat_dialect.cpp kJsonOpeners regression: {a2['bare_json_openers']}"
+        )
     if a2.get("serve_early_kv_rewrites", 1) != 0:
         errors.append(f"serve.cpp still mutates kv_cache_quant/spec_kv to q8 prematurely ({a2['serve_early_kv_rewrites']})")
     if a2.get("kv_grid_env_mutations", 0) != 0:

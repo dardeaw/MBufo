@@ -8,6 +8,7 @@
 #include "src/cli/serve/runners/runner_common.hpp"
 #include "src/cli/serve/runners/glimmer_chat_v15.hpp"
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/core/image.hpp"
 #include "src/models/glimmer/vision.hpp"
 #include <list>
@@ -996,18 +997,10 @@ public:
       glimmer.BeginFeatures(offset, next_position, state.prefill_marks());
       GlimmerSession::TapSink sink;
       sink.layers.assign(tap_ids.begin(), tap_ids.end());
-      // Stage tap rows through pinned memory: a synchronous hipMemcpy into
-      // pageable staging goes through the driver's tiny staging buffer with
-      // a fence per chunk and dominated long-prompt prefill (measured:
-      // spec-on 64K prefill >>10x the spec-off time).
-      struct PinnedGuard {
-        void* p{nullptr};
-        std::size_t elems{0};
-        ~PinnedGuard() {
-          if (p != nullptr)
-            (void)hipFreeHost(p);
-        }
-      } pinned;
+      // Stage tap rows through shared pinned memory copier (avoids driver
+      // pageable-page registration stalling GPU queues on long prefill).
+      hip::PinnedCopier pinned_copier(nullptr, std::size_t{16} << 20);
+      std::vector<float> tap_host;
       sink.fn = [&](std::uint32_t layer, const float* d_rows, std::uint32_t n,
                     std::uint32_t start) {
         glimmer.NoteFeatureStart(start);
@@ -1018,21 +1011,12 @@ public:
           if (sink.layers[slot] != layer)
             continue;
           const std::size_t elems = (hi - lo) * glimmer.hidden();
-          if (elems > pinned.elems) {
-            if (pinned.p != nullptr)
-              (void)hipFreeHost(pinned.p);
-            pinned.elems = elems;
-            pinned.p = nullptr;
-            if (hipHostMalloc(&pinned.p, elems * sizeof(float)) != hipSuccess)
-              throw std::runtime_error("Glimmer DFlash feature capture failed");
-          }
-          if (hipMemcpyAsync(pinned.p, d_rows + (lo - start) * glimmer.hidden(),
-                             elems * sizeof(float), hipMemcpyDeviceToHost,
-                             0) != hipSuccess ||
-              hipStreamSynchronize(0) != hipSuccess)
+          tap_host.resize(elems);
+          if (pinned_copier.ToHost(tap_host.data(),
+                                   d_rows + (lo - start) * glimmer.hidden(),
+                                   elems * sizeof(float)) != hipSuccess)
             throw std::runtime_error("Glimmer DFlash feature capture failed");
-          glimmer.StoreTapRows(slot, lo, hi - lo,
-                               static_cast<const float*>(pinned.p));
+          glimmer.StoreTapRows(slot, lo, hi - lo, tap_host.data());
         }
       };
       if (!glimmer.session().Sync(prefix, &error, &sink, &control)) {

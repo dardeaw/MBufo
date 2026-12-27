@@ -26,6 +26,8 @@ class ContractAuditTest(unittest.TestCase):
         self.assertEqual(report["a2_attention"]["baseline_ok"], 11)
         self.assertEqual(report["a2_attention"]["exempt_count"], 3)
         self.assertEqual(report["a2_attention"]["unexempt_baseline_gaps"], [])
+        self.assertEqual(report["a2_attention"]["mapping_kv_drift"], [])
+        self.assertEqual(report["a2_attention"]["bare_json_openers"], [])
         self.assertEqual(report["a2_attention"]["kv_grid_env_mutations"], 0)
         self.assertGreaterEqual(report["a2_attention"]["resolve_arch_kv_calls"], 12)
         self.assertEqual(report["a2_attention"]["uncovered_llm_loaders"], [])
@@ -134,11 +136,15 @@ class ContractAuditTest(unittest.TestCase):
     def test_kv_baseline_unexempt_gap_fails_invariants(self):
         report = AUDIT.generate_audit(ROOT)
         report["a2_attention"]["unexempt_baseline_gaps"] = ["fake_engine"]
+        report["a2_attention"]["mapping_kv_drift"] = ["fake(fake): ['f16'] != ['f16', 'q8']"]
+        report["a2_attention"]["bare_json_openers"] = ["bare prefix '<tool_call' in kJsonOpeners"]
         errors = AUDIT.check_invariants(report)
         self.assertTrue(
             any("failing KV baseline without formal exemption" in e for e in errors),
             errors,
         )
+        self.assertTrue(any("model_mapping.json kv_cache drifted" in e for e in errors), errors)
+        self.assertTrue(any("kJsonOpeners regression" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

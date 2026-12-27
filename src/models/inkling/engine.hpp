@@ -25,6 +25,10 @@
 #include "src/models/inkling/weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
+namespace mbufo::hip {
+class PinnedCopier;
+}
+
 namespace mbufo::models::inkling {
 
 /// Shared decode-attention kernel for this engine (F16/Q8 split-K
@@ -585,8 +589,7 @@ private:
   std::vector<void*> sconv_bk_v_;
   std::vector<void*> sconv_bk_pa_;
   std::vector<void*> sconv_bk_pm_;
-  mutable void* snap_stage_{nullptr};
-  mutable std::size_t snap_stage_bytes_{0};
+  mutable std::unique_ptr<mbufo::hip::PinnedCopier> snap_copier_;
 
   friend class Model;
 };

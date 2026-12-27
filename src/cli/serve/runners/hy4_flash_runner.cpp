@@ -551,6 +551,11 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
     return RequireHy4State(state).position();
   }
 
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
+      const override {
+    return sampling::JsonConstraint::ToolFormat::kJson;
+  }
+
   [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
   AttentionDeclaration() const override {
     if (!attention_geometry_.has_value()) return std::nullopt;

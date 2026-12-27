@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/chat_dialect.hpp"
 #include "src/cli/serve/chat_streaming.hpp"
 #include "src/cli/serve/gemma_channels.hpp"
 #include "src/core/json.hpp"
@@ -7072,6 +7073,14 @@ void TestEffortCollapseEchoedInResponse() {
     }
   }
   Expect(header_found, "reasoning-applied header is present");
+  const auto& json_markers = mbufo::server::JsonDialectInstance().Markers();
+  bool saw_hy4_open = false;
+  for (std::string_view op : json_markers.openers) {
+    Expect(op != "<tool_call" && op != "<tool_calls",
+           "kJsonOpeners must not contain bare <tool_call/<tool_calls prefixes");
+    if (op == "<tool_call:opensource>") saw_hy4_open = true;
+  }
+  Expect(saw_hy4_open, "kJsonOpeners must explicitly list <tool_call:opensource>");
 }
 
 void TestParsedToolCallIdFallback() {

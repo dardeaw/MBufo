@@ -12,16 +12,18 @@ namespace {
 
 // Mirrors openai_chat.cpp's former kToolMarkers: the JSON fallback has no
 // native counterpart, so its grammar leaves text before the marker
-// unconstrained and models still write their native call syntax. Admit
-// every known opener here (moved verbatim).
-constexpr std::array<std::string_view, 7> kJsonOpeners{
-    "<tool_call",
-    "<｜DSML｜",
+// unconstrained and models still write their native call syntax. Use explicit
+// delimited openers so unknown `<tool_call:...>` dialects do not silently fall
+// into Qwen/DeepSeek parsing.
+constexpr std::array<std::string_view, 8> kJsonOpeners{
+    "<tool_call>",
+    "<tool_calls>",
+    "<tool_call:opensource>",
+    "<tool_calls:opensource>",
     "<｜DSML｜",
     "<DSML｜tool_calls｜",
     "<DSML｜tool_calls",
     "<tool_calls｜",
-    "<tool_calls",
 };
 
 // Mirrors openai_chat.cpp's former kToolClosers (moved verbatim).
