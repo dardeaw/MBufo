@@ -191,10 +191,20 @@ core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model) {
 core::engine::AttentionKernelInfo DescribeAttentionKernels() {
   core::engine::AttentionKernelInfo k;
   k.decode = {core::engine::AttentionKernelOrigin::kCore, "core AttentionBlockedSinkRowChunk (direct Q8 read, sink + window)", "",
-              "F16 KV keeps the earlier sink kernels", true};
+              "F16 KV keeps the earlier sink kernels", true,
+              core::engine::SplitKOrigin::kCore, ""};
   k.prefill = {core::engine::AttentionKernelOrigin::kModelPrivate, "gptoss sink flash prefill",
                "learned-sink softmax prefill is not in the core WMMA flash kernels yet", "", false};
   return k;
+}
+
+core::engine::KvSupport DescribeKvSupport() {
+  core::engine::KvSupport kv;
+  kv.native_modes = core::engine::KvMode::kF16 | core::engine::KvMode::kQ8;
+  kv.default_fallback = core::engine::KvMode::kQ8;
+  kv.fallback_reason = "gptoss sink blocked KV allocates 34-byte Q8 blocks; packed 4-bit K8V4 sink kernels are not wired yet";
+  kv.baseline_gap_reason = "gptoss supports F16 + Q8; K8V4 packed value path is tracked for B-1";
+  return kv;
 }
 
 core::engine::AttentionGeometry GptossEngineModel::AttentionGeometryInfo() const { return DescribeAttentionGeometry(*model_); }

@@ -2923,6 +2923,75 @@
    ],
    "recommended_npu_quant": "q4",
    "speculative": []
+  },
+  {
+   "id": "hy4-flash",
+   "name": "Hy4-Flash",
+   "task": "chat",
+   "params": "220B-A12B LatentMoE + Engram",
+   "engine": "hy4_flash",
+   "format": "gguf",
+   "default_subdir": "hy4-flash",
+   "match": {
+    "gguf_arch": [
+     "hy4flash",
+     "hy_v4_flash"
+    ],
+    "filename_patterns": [
+     "*Hy4-flash*",
+     "*Hy4.1-flash*",
+     "*hy4-flash*"
+    ]
+   },
+   "huggingface": {
+    "repo": "AngelSlim/Hy4-flash-GGUF",
+    "repos": [
+     "AngelSlim/Hy4-flash-GGUF",
+     "tencent/Hy4-flash",
+     "AngelSlim/Hy4.1-flash-GGUF"
+    ],
+    "url": "https://huggingface.co/AngelSlim/Hy4-flash-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q4_K_M_MTP_Q8_0",
+     "Q4_K_M",
+     "Q3_K",
+     "IQ2_AH",
+     "Q8_0",
+     "BF16"
+    ],
+    "kv_modes": [
+     "f16",
+     "q8",
+     "k8v4"
+    ]
+   },
+   "capabilities": {
+    "chat": true,
+    "tools": true,
+    "tool_dialect": "hy4_opensource_xml",
+    "thinking": true,
+    "reasoning_effort": [
+     "no_think",
+     "high"
+    ],
+    "preserved_thinking_with_tools": true,
+    "vision": true,
+    "vision_in_system": false,
+    "speculative": [
+     "mtp",
+     "dfly2"
+    ],
+    "max_context": 1048576,
+    "default_context": 131072
+   },
+   "sampling_defaults": {
+    "temperature": 0.9,
+    "top_p": 1.0,
+    "top_k": -1
+   }
   }
  ]
 }

@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/engine/engine_batch.hpp"
 #include <memory>
 #include <span>
 #include <string>
@@ -146,10 +147,10 @@ class Session final {
     std::int32_t token{0};
   };
   /// One token for every lane in one layer-synchronous pass: the lanes share the projection weight reads (packed
-  /// GemvBatched), each keeps its own rope / KV append / attention. Bit-identical to Evaluate on each lane. Refuses
-  /// cleanly (false, `*refused` true, nothing mutated) for non-Q8_0 weights, >8 lanes, duplicates, exhausted context.
-  [[nodiscard]] static bool StepBatch(std::span<const LaneItem> lanes, std::string* error_msg = nullptr,
-                                      bool* refused = nullptr);
+  /// GemvBatched), each keeps its own rope / KV append / attention. Bit-identical to Evaluate on each lane. Returns
+  /// kRefused cleanly (nothing mutated) for non-Q8_0 weights, >8 lanes, duplicates, exhausted context.
+  [[nodiscard]] static core::engine::BatchExecStatus StepBatch(
+      std::span<const LaneItem> lanes, std::string* error_msg = nullptr);
 
   /// One prefill chunk: prompt is the prefix through the END of the chunk, offset its first row. An empty chunk
   /// (offset == prompt.size()) steps only the lanes.
@@ -163,21 +164,22 @@ class Session final {
   /// Several sessions' prompt pieces (each ChunkItem: prompt through the END of the piece, offset its first row;
   /// every piece must be one canonical-grid piece, i.e. what Extend would run in a single Forward) in ONE
   /// layer-synchronous pass: the projections, FFN and norms run on the concatenated rows so each weight is read
-  /// once, attention and KV stay per session. A false return with `*refused` set mutated nothing.
-  [[nodiscard]] static bool PrefillBatch(std::span<const ChunkItem> items, std::string* error_msg = nullptr,
-                                         bool* refused = nullptr);
+  /// once, attention and KV stay per session. kRefused mutates nothing.
+  [[nodiscard]] static core::engine::BatchExecStatus PrefillBatch(
+      std::span<const ChunkItem> items, std::string* error_msg = nullptr);
   /// StepBatch plus one session's prefill chunk (Extend) in the same call, validated up front. The chunk never
-  /// shares a GEMM with the lanes, so both halves are bit-identical to running them separately. A false return with
-  /// `*refused` set mutated nothing; otherwise `*lanes_advanced` tells whether the lanes already took their step.
-  [[nodiscard]] static bool DecodeBatchWithChunk(std::span<const LaneItem> lanes, const ChunkItem& chunk,
-                                                 std::string* error_msg = nullptr, bool* refused = nullptr,
-                                                 bool* lanes_advanced = nullptr);
+  /// shares a GEMM with the lanes, so both halves are bit-identical to running them separately. kRefused
+  /// mutates nothing; otherwise `*lanes_advanced` tells whether the lanes already took their step.
+  [[nodiscard]] static core::engine::BatchExecStatus DecodeBatchWithChunk(
+      std::span<const LaneItem> lanes, const ChunkItem& chunk,
+      std::string* error_msg = nullptr, bool* lanes_advanced = nullptr);
 
  private:
   Session(std::shared_ptr<Model> model);
 
-  [[nodiscard]] static bool ValidateLanes(std::span<const LaneItem> lanes, const Session* chunk_session,
-                                          std::string* error_msg, bool* refused);
+  [[nodiscard]] static core::engine::BatchExecStatus ValidateLanes(
+      std::span<const LaneItem> lanes, const Session* chunk_session,
+      std::string* error_msg);
   [[nodiscard]] static bool StepLanes(std::span<const LaneItem> lanes, std::string* error_msg);
   static void AttentionCore(Session& s, std::uint32_t il, std::uint32_t n, std::uint32_t start_pos,
                             hipStream_t stream);

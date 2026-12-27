@@ -129,6 +129,9 @@ public:
   [[nodiscard]] const std::string& KvCacheQuant() const noexcept {
     return options_.kv_cache_quant;
   }
+  [[nodiscard]] bool RopeScaled() const noexcept {
+    return options_.rope_scaling.has_value();
+  }
   [[nodiscard]] std::string ModelName() const;
   [[nodiscard]] const Config& config() const noexcept;
   [[nodiscard]] const ModelWeights& weights() const noexcept { return *weights_; }

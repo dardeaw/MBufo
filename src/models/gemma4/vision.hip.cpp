@@ -814,7 +814,9 @@ bool UploadTensor(const core::GgufReader& reader, const char* name,
     const auto* b = static_cast<const std::uint8_t*>(info->data);
     for (std::uint64_t i = 0; i < elems; ++i) {
       const std::uint8_t* blk = b + (i / 32) * 34;
-      const float scale = __half2float(*reinterpret_cast<const __half*>(blk));
+      __half h{};
+      std::memcpy(&h, blk, sizeof(h));
+      const float scale = __half2float(h);
       host[i] = scale * static_cast<float>(
                                static_cast<std::int8_t>(blk[2 + (i % 32)]));
     }

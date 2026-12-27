@@ -21,8 +21,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Validate functional suite selection and reporting (CPU only)
+      - name: Validate repository guards and functional reporting (CPU only)
         run: |
+          python3 tools/ci/check-kv-codec.py --repo .
+          python3 tools/ci/contract_audit.py --repo . --check
+          python3 -m unittest -v tests/tools/check_kv_codec_test.py tests/tools/contract_audit_test.py tests/tools/verify_live_gate_test.py
           python3 -m unittest discover -s tests/functional -p test_impact.py
           python3 -m unittest discover -s tests/functional -p test_report.py
 

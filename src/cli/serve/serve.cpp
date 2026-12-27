@@ -2100,33 +2100,6 @@ int RunServe(std::span<const char* const> args) {
       std::cerr << "Error: --kv-quant must be f16, q8, q4, k8v4 or k4v8\n";
       return 2;
     }
-    // q4/k8v4/k4v8 ride the blocked-Q8 codec; the packed 4-bit key/value
-    // grids are process-global switches read lazily by the kernels
-    // (MBUFO_KV_Q4/V4), so the CLI owns them here, before any engine loads.
-    if (kv_cache_quant == "q4" || kv_cache_quant == "k8v4" ||
-        kv_cache_quant == "k4v8") {
-      const bool key4 = kv_cache_quant != "k8v4";
-      const bool val4 = kv_cache_quant != "k4v8";
-#if defined(_WIN32)
-      _putenv_s("MBUFO_KV_Q4", key4 ? "1" : "0");
-      _putenv_s("MBUFO_KV_V4", val4 ? "1" : "0");
-#else
-      ::setenv("MBUFO_KV_Q4", key4 ? "1" : "0", 1);
-      ::setenv("MBUFO_KV_V4", val4 ? "1" : "0", 1);
-#endif
-      kv_cache_quant = "q8";
-    } else if ((llm_parser.WasSupplied("--kv-quant") ||
-                startup_kv_overridden) &&
-               kv_cache_quant == "q8") {
-      // An explicit q8 wins over any inherited 4-bit grid env vars.
-#if defined(_WIN32)
-      _putenv_s("MBUFO_KV_Q4", "0");
-      _putenv_s("MBUFO_KV_V4", "0");
-#else
-      ::setenv("MBUFO_KV_Q4", "0", 1);
-      ::setenv("MBUFO_KV_V4", "0", 1);
-#endif
-    }
     if (speculative_config.backend == server::TextSpeculativeBackend::kDFlash &&
         (dflash_model_path.empty() || min_draft_tokens != 1)) {
       std::cerr << "Error: DFlash2 requires --dflash-model and "
@@ -2187,8 +2160,7 @@ int RunServe(std::span<const char* const> args) {
           vision_model_path,
           server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes, .reserve_bytes = cache_ram_reserve_bytes},
           kv_cache_quant, enable_yarn,
-          llm_parser.WasSupplied("--kv-quant") ||
-              (startup_kv_overridden && startup_kv_raw == "q8"),
+          llm_parser.WasSupplied("--kv-quant") || startup_kv_overridden,
           startup_device, startup_npu_quant);
       loading.stop();
       if (!load_ok) {
@@ -2300,29 +2272,6 @@ int RunServe(std::span<const char* const> args) {
         sampling_overrides = SamplingOptionsSupplied(llm_parser)](
             const server::AdminLoadRequest& spec, std::string* error)
         -> std::shared_ptr<server::TextGenerationBackend> {
-      // q4/k8v4/k4v8 grids are process-global (MBUFO_KV_Q4/V4): map them
-      // here exactly like --kv-quant does, so /admin/load accepts the same
-      // values. Effective for models whose kernels first run after this
-      // load; already-running models keep their grids until restart.
-      std::string spec_kv = spec.kv_cache_quant;
-      if (spec_kv == "q4" || spec_kv == "k8v4" || spec_kv == "k4v8") {
-        // Process-global grids like --kv-quant: set before first kernels run.
-        // Mid-run changes are inert for already-initialized kernels (same as
-        // the CLI flag after startup); the load itself still proceeds.
-        const bool key4 = spec_kv != "k8v4";
-        const bool val4 = spec_kv != "k4v8";
-#if defined(_WIN32)
-        _putenv_s("MBUFO_KV_Q4", key4 ? "1" : "0");
-        _putenv_s("MBUFO_KV_V4", val4 ? "1" : "0");
-#else
-        ::setenv("MBUFO_KV_Q4", key4 ? "1" : "0", 1);
-        ::setenv("MBUFO_KV_V4", val4 ? "1" : "0", 1);
-#endif
-        spec_kv = "q8";
-      }
-      // NOTE: unlike --kv-quant q8 on the command line, a per-model "q8" here
-      // deliberately does NOT clear a server-wide Q4 grid: clearing mid-run
-      // cannot take effect for already-running kernels anyway.
       server::TextSpeculativeConfig req_spec{};
       // An omitted/zero max_draft_tokens means "the serve default"
       // (--draft-tokens), not "propose nothing": a zero limit made a dflash2
@@ -2379,8 +2328,8 @@ int RunServe(std::span<const char* const> args) {
                   .log_progress = log_progress},
               req_spec, req_disk, spec.vision_model_path,
               server::TextRunnerRamCacheOptions{.capacity_bytes = cache_ram_bytes, .reserve_bytes = cache_ram_reserve_bytes},
-              spec_kv, spec.enable_yarn,
-              spec.kv_cache_quant_supplied && spec_kv == "q8", spec.device,
+              spec.kv_cache_quant, spec.enable_yarn,
+              spec.kv_cache_quant_supplied, spec.device,
               spec.npu_quant, spec.cancel)) {
         return nullptr;
       }

@@ -96,6 +96,10 @@ class LlamaEngineModel final : public core::engine::EngineModel, public core::en
   std::shared_ptr<Model> model_;
 };
 
+[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
+[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
+[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
+
 }  // namespace mbufo::models::llama
 
 #endif  // MBUFO_MODELS_LLAMA_ENGINE_ADAPTER_HPP_

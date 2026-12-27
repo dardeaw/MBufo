@@ -1831,18 +1831,14 @@ bool Session::DecodeBatchImpl(std::span<BatchItem> items, bool exact,
   return true;
 }
 
-bool Session::DecodeBatchWithChunk(std::span<BatchItem> decodes,
-                                   const ChunkItem& chunk,
-                                   std::string* error_msg, bool* refused) {
+core::engine::BatchExecStatus Session::DecodeBatchWithChunk(
+    std::span<BatchItem> decodes, const ChunkItem& chunk,
+    std::string* error_msg) {
   namespace mb = core::compute::mixed_batch;
-  if (refused != nullptr)
-    *refused = false;
   const auto refuse = [&](const std::string& m) {
-    if (refused != nullptr)
-      *refused = true;
     if (error_msg != nullptr && error_msg->empty())
       *error_msg = m;
-    return false;
+    return core::engine::BatchExecStatus::kRefused;
   };
   Session* cs = chunk.session;
   if (cs == nullptr || decodes.empty() ||
@@ -1886,21 +1882,20 @@ bool Session::DecodeBatchWithChunk(std::span<BatchItem> decodes,
   if (!StepBatchExact(items, &error)) {
     if (error_msg != nullptr && error_msg->empty())
       *error_msg = error;
-    return false;
+    return core::engine::BatchExecStatus::kError;
   }
   cimpl.synced_.Rebuild(chunk.prompt);
-  return true;
+  return core::engine::BatchExecStatus::kExecuted;
 }
 
 std::uint32_t Session::PrefillChunkRows() { return kMaxChunk; }
 
-bool Session::PrefillBatch(std::span<const ChunkItem> chunks, std::string* error_msg, bool* refused) {
+core::engine::BatchExecStatus Session::PrefillBatch(
+    std::span<const ChunkItem> chunks, std::string* error_msg) {
   namespace blocked = core::compute::blocked_kv;
-  if (refused != nullptr) *refused = false;
   const auto refuse = [&](const std::string& m) {
-    if (refused != nullptr) *refused = true;
     if (error_msg != nullptr && error_msg->empty()) *error_msg = m;
-    return false;
+    return core::engine::BatchExecStatus::kRefused;
   };
   const std::size_t count = chunks.size();
   if (count < 2 || count > core::compute::mixed_batch::kMaxMixedBlks || !UnifiedBatchEnabled())
@@ -2026,7 +2021,7 @@ bool Session::PrefillBatch(std::span<const ChunkItem> chunks, std::string* error
   }
   (void)hipStreamSynchronize(stream);
   for (std::size_t i = 0; i < count; ++i) chunks[i].session->impl_->synced_.Rebuild(chunks[i].prompt);
-  return true;
+  return core::engine::BatchExecStatus::kExecuted;
 }
 bool Session::Verify(std::span<const std::int32_t> tokens,
                      std::uint32_t start_pos, std::vector<std::int32_t>& vbest,

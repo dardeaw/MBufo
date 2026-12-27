@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/engine/engine_batch.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -152,23 +153,22 @@ class Session final {
 
   /// DecodeBatch with one session's prefill chunk in the same layer-
   /// synchronous pass; bit-identical to Sync(prompt) on the chunk session plus
-  /// Evaluate on every decode session (StepBatchExact arithmetic). Refuses cleanly (returns false, `*refused` true,
-  /// nothing mutated) when the chunk is not exactly what Sync would forward
+  /// Evaluate on every decode session (StepBatchExact arithmetic). Returns kRefused
+  /// (nothing mutated) when the chunk is not exactly what Sync would forward
   /// (retained prefix mismatch, offset/length drift), the chunk exceeds 512
   /// rows, the batch exceeds the item limit, a session is shared between the
-  /// decodes and the chunk, or KV capacity is short. A false return with
-  /// `*refused` false is a real failure.
-  [[nodiscard]] static bool DecodeBatchWithChunk(
+  /// decodes and the chunk, or KV capacity is short. Returns kError on failure.
+  [[nodiscard]] static core::engine::BatchExecStatus DecodeBatchWithChunk(
       std::span<BatchItem> decodes, const ChunkItem& chunk,
-      std::string* error_msg = nullptr, bool* refused = nullptr);
+      std::string* error_msg = nullptr);
 
   /// Rows one prefill chunk (and so one PrefillBatch pass) can hold.
   [[nodiscard]] static std::uint32_t PrefillChunkRows();
   /// Several sessions prefill their next chunk in ONE layer-synchronous pass: the rows of all chunks are concatenated
-  /// so every projection reads each weight once (attention stays per session). Same refusal contract as
+  /// so every projection reads each weight once (attention stays per session). Same status contract as
   /// DecodeBatchWithChunk; total rows must fit one prefill chunk.
-  [[nodiscard]] static bool PrefillBatch(std::span<const ChunkItem> chunks, std::string* error_msg = nullptr,
-                                         bool* refused = nullptr);
+  [[nodiscard]] static core::engine::BatchExecStatus PrefillBatch(
+      std::span<const ChunkItem> chunks, std::string* error_msg = nullptr);
 
   /// Optional controls of one Sync call.
   struct SyncControl {

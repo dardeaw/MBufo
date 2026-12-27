@@ -170,9 +170,9 @@ private:
   mutable bool npu_weights_resident_{false};
   struct NpuState;
   mutable std::shared_ptr<NpuState> npu_;
-#ifdef ENGINE_ENABLE_HIP
   struct HipState;
   std::unique_ptr<HipState> hip_;
+#ifdef ENGINE_ENABLE_HIP
   // Shared encoder prefill for HipSync and HipClsHidden (defined in
   // hip/session.hip).
   [[nodiscard]] static bool PrefillToHidden(EngineModel& model,

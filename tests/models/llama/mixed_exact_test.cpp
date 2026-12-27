@@ -119,8 +119,9 @@ int main(int argc, char** argv) {
       for (int st = 0; st < 24 && same; ++st) {
         std::vector<Lane> lanes;
         for (int i = 0; i < width; ++i) lanes.push_back({ss[i].get(), toks[i]});
-        bool refused = false;
-        if (!g::Session::StepBatch(lanes, &err, &refused)) { std::printf("step fail %s refused=%d\n", err.c_str(), refused); same = false; break; }
+        if (g::Session::StepBatch(lanes, &err) != mbufo::core::engine::BatchExecStatus::kExecuted) {
+          std::printf("step fail %s\n", err.c_str()); same = false; break;
+        }
         for (int i = 0; i < width; ++i) {
           same = same && Same(Snap(*ss[i]), serial[st][i]);
           toks[i] = ss[i]->SampleGreedy();
@@ -169,15 +170,17 @@ int main(int argc, char** argv) {
       while (step < 16 && same) {
         std::vector<Lane> lanes;
         for (int i = 0; i < kLanes; ++i) lanes.push_back({ss[i].get(), toks[i]});
-        bool refused = false, adv = false;
+        bool adv = false;
         if (reported < cprompt.size()) {
           const std::size_t prev = reported;
           reported = std::min<std::size_t>(cprompt.size(), reported + chunk_rows);
           const std::size_t from = prev == 0 ? 0 : cs->Length();
           const std::size_t to = std::max<std::size_t>(from, g::Session::PrefillTarget(reported, cprompt.size()));
           g::Session::ChunkItem item{cs.get(), std::span<const std::int32_t>(cprompt).first(to), from};
-          if (!g::Session::DecodeBatchWithChunk(lanes, item, &err, &refused, &adv)) { std::printf("mixed fail %s refused=%d\n", err.c_str(), refused); same = false; break; }
-        } else if (!g::Session::StepBatch(lanes, &err)) { same = false; break; }
+          if (g::Session::DecodeBatchWithChunk(lanes, item, &err, &adv) != mbufo::core::engine::BatchExecStatus::kExecuted) {
+            std::printf("mixed fail %s\n", err.c_str()); same = false; break;
+          }
+        } else if (g::Session::StepBatch(lanes, &err) != mbufo::core::engine::BatchExecStatus::kExecuted) { same = false; break; }
         for (int i = 0; i < kLanes; ++i) {
           same = same && Same(Snap(*ss[i]), serial[step][i]);
           toks[i] = ss[i]->SampleGreedy();

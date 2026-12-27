@@ -95,12 +95,14 @@ public:
   [[nodiscard]] std::string ModelName() const;
   [[nodiscard]] std::uint32_t MaxContext() const noexcept;
   [[nodiscard]] bool HasDspark() const;
+  [[nodiscard]] const std::string& ModelPath() const noexcept { return model_path_; }
 
 private:
-  Model(ds4_engine* engine, ModelOptions options);
+  Model(ds4_engine* engine, ModelOptions options, std::string model_path);
 
   mutable ds4_engine* engine_ = nullptr;
   ModelOptions options_;
+  std::string model_path_;
 
   friend class Session;
 };

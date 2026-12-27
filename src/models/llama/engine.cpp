@@ -1160,31 +1160,31 @@ bool Model::EnsureLaneScratch(std::string* error_msg) {
 }
 
 namespace {
-bool Refuse(std::string* error_msg, bool* refused, const char* why) {
+core::engine::BatchExecStatus Refuse(std::string* error_msg, const char* why) {
   if (error_msg != nullptr) *error_msg = why;
-  if (refused != nullptr) *refused = true;
-  return false;
+  return core::engine::BatchExecStatus::kRefused;
 }
 }  // namespace
 
-bool Session::ValidateLanes(std::span<const LaneItem> lanes, const Session* chunk_session, std::string* error_msg,
-                            bool* refused) {
-  if (lanes.empty() || lanes.size() > kMaxLanes) return Refuse(error_msg, refused, "llama lane count out of range");
+core::engine::BatchExecStatus Session::ValidateLanes(
+    std::span<const LaneItem> lanes, const Session* chunk_session,
+    std::string* error_msg) {
+  if (lanes.empty() || lanes.size() > kMaxLanes) return Refuse(error_msg, "llama lane count out of range");
   const Model* model = lanes[0].session != nullptr ? lanes[0].session->model_.get() : nullptr;
-  if (model == nullptr) return Refuse(error_msg, refused, "llama lane has no session");
-  if (!model->PackedLanesExact()) return Refuse(error_msg, refused, "llama packed lanes need Q8_0 weights");
+  if (model == nullptr) return Refuse(error_msg, "llama lane has no session");
+  if (!model->PackedLanesExact()) return Refuse(error_msg, "llama packed lanes need Q8_0 weights");
   for (std::size_t i = 0; i < lanes.size(); ++i) {
     const Session* s = lanes[i].session;
-    if (s == nullptr || s->model_.get() != model) return Refuse(error_msg, refused, "llama lane model mismatch");
-    if (s == chunk_session) return Refuse(error_msg, refused, "llama lane is the prefill session");
+    if (s == nullptr || s->model_.get() != model) return Refuse(error_msg, "llama lane model mismatch");
+    if (s == chunk_session) return Refuse(error_msg, "llama lane is the prefill session");
     for (std::size_t j = 0; j < i; ++j)
-      if (lanes[j].session == s) return Refuse(error_msg, refused, "llama duplicate lane");
+      if (lanes[j].session == s) return Refuse(error_msg, "llama duplicate lane");
     if (s->impl_->length + 1 > model->options_.max_context)
-      return Refuse(error_msg, refused, "llama lane context exhausted");
+      return Refuse(error_msg, "llama lane context exhausted");
     if (lanes[i].token < 0 || static_cast<std::uint32_t>(lanes[i].token) >= model->weights_->config.vocab_size)
-      return Refuse(error_msg, refused, "llama lane token out of range");
+      return Refuse(error_msg, "llama lane token out of range");
   }
-  return true;
+  return core::engine::BatchExecStatus::kExecuted;
 }
 
 bool Session::StepLanes(std::span<const LaneItem> lanes, std::string* error_msg) {
@@ -1254,37 +1254,39 @@ bool Session::StepLanes(std::span<const LaneItem> lanes, std::string* error_msg)
   return Check(hipStreamSynchronize(stream), error_msg, "lane step sync");
 }
 
-bool Session::StepBatch(std::span<const LaneItem> lanes, std::string* error_msg, bool* refused) {
-  if (refused != nullptr) *refused = false;
-  if (!ValidateLanes(lanes, nullptr, error_msg, refused)) return false;
-  return StepLanes(lanes, error_msg);
+core::engine::BatchExecStatus Session::StepBatch(
+    std::span<const LaneItem> lanes, std::string* error_msg) {
+  const auto status = ValidateLanes(lanes, nullptr, error_msg);
+  if (status != core::engine::BatchExecStatus::kExecuted) return status;
+  return StepLanes(lanes, error_msg) ? core::engine::BatchExecStatus::kExecuted
+                                     : core::engine::BatchExecStatus::kError;
 }
 
 std::uint32_t Session::PrefillBatchRows() noexcept { return kMaxChunk; }
 
-bool Session::PrefillBatch(std::span<const ChunkItem> items, std::string* error_msg, bool* refused) {
-  if (refused != nullptr) *refused = false;
-  if (items.size() < 2) return Refuse(error_msg, refused, "llama prefill batch needs two pieces");
+core::engine::BatchExecStatus Session::PrefillBatch(
+    std::span<const ChunkItem> items, std::string* error_msg) {
+  if (items.size() < 2) return Refuse(error_msg, "llama prefill batch needs two pieces");
   Session* first = items[0].session;
   const Model* model = first != nullptr ? first->model_.get() : nullptr;
-  if (model == nullptr) return Refuse(error_msg, refused, "llama prefill batch has no session");
+  if (model == nullptr) return Refuse(error_msg, "llama prefill batch has no session");
   std::size_t total = 0;
   for (std::size_t i = 0; i < items.size(); ++i) {
     const ChunkItem& it = items[i];
     if (it.session == nullptr || it.session->model_.get() != model)
-      return Refuse(error_msg, refused, "llama prefill batch model mismatch");
+      return Refuse(error_msg, "llama prefill batch model mismatch");
     for (std::size_t j = 0; j < i; ++j)
-      if (items[j].session == it.session) return Refuse(error_msg, refused, "llama prefill batch duplicate session");
+      if (items[j].session == it.session) return Refuse(error_msg, "llama prefill batch duplicate session");
     if (it.offset >= it.prompt.size() || it.prompt.size() > model->options_.max_context ||
         (it.offset != 0 && it.offset != it.session->impl_->length))
-      return Refuse(error_msg, refused, "llama prefill piece does not continue the retained prefix");
+      return Refuse(error_msg, "llama prefill piece does not continue the retained prefix");
     const std::size_t rows = it.prompt.size() - it.offset;
     const std::size_t grid_end = std::min<std::size_t>(it.prompt.size(), (it.offset / kMaxChunk + 1) * kMaxChunk);
     if (grid_end != it.prompt.size())
-      return Refuse(error_msg, refused, "llama prefill piece spans several grid pieces");
+      return Refuse(error_msg, "llama prefill piece spans several grid pieces");
     total += rows;
   }
-  if (total > kMaxChunk) return Refuse(error_msg, refused, "llama prefill batch exceeds one pass");
+  if (total > kMaxChunk) return Refuse(error_msg, "llama prefill batch exceeds one pass");
   const auto& w = *model->weights_;
   const auto& c = w.config;
   const std::uint32_t hidden = c.hidden_size;
@@ -1351,25 +1353,29 @@ bool Session::PrefillBatch(std::span<const ChunkItem> items, std::string* error_
   const hipError_t err = hipStreamSynchronize(stream);
   if (err != hipSuccess) {
     if (error_msg != nullptr) *error_msg = std::string("llama prefill batch sync: ") + hipGetErrorString(err);
-    return false;
+    return core::engine::BatchExecStatus::kError;
   }
-  return true;
+  return core::engine::BatchExecStatus::kExecuted;
 }
 
-bool Session::DecodeBatchWithChunk(std::span<const LaneItem> lanes, const ChunkItem& chunk, std::string* error_msg,
-                                   bool* refused, bool* lanes_advanced) {
-  if (refused != nullptr) *refused = false;
+core::engine::BatchExecStatus Session::DecodeBatchWithChunk(
+    std::span<const LaneItem> lanes, const ChunkItem& chunk,
+    std::string* error_msg, bool* lanes_advanced) {
   if (lanes_advanced != nullptr) *lanes_advanced = false;
   if (chunk.session == nullptr || chunk.offset > chunk.prompt.size() ||
       (chunk.offset != 0 && chunk.offset != chunk.prompt.size() && chunk.session->impl_->length != chunk.offset))
-    return Refuse(error_msg, refused, "llama chunk does not continue the retained prefix");
+    return Refuse(error_msg, "llama chunk does not continue the retained prefix");
   if (chunk.prompt.size() > chunk.session->model_->options_.max_context)
-    return Refuse(error_msg, refused, "llama chunk exceeds the context");
-  if (!ValidateLanes(lanes, chunk.session, error_msg, refused)) return false;
-  if (!StepLanes(lanes, error_msg)) return false;
+    return Refuse(error_msg, "llama chunk exceeds the context");
+  const auto status = ValidateLanes(lanes, chunk.session, error_msg);
+  if (status != core::engine::BatchExecStatus::kExecuted) return status;
+  if (!StepLanes(lanes, error_msg)) return core::engine::BatchExecStatus::kError;
   if (lanes_advanced != nullptr) *lanes_advanced = true;
-  if (chunk.offset == chunk.prompt.size()) return true;  // the chunk rows are deferred to a later grid boundary
-  return chunk.session->Extend(chunk.prompt, chunk.offset, error_msg);
+  if (chunk.offset == chunk.prompt.size())
+    return core::engine::BatchExecStatus::kExecuted;  // the chunk rows are deferred to a later grid boundary
+  return chunk.session->Extend(chunk.prompt, chunk.offset, error_msg)
+             ? core::engine::BatchExecStatus::kExecuted
+             : core::engine::BatchExecStatus::kError;
 }
 
 }  // namespace mbufo::models::llama

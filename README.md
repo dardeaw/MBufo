@@ -12,6 +12,7 @@ MBufo's flagship models are **Qwen4-35B-A3B**, **Qwen3.8 Flash-Next** and **Mist
 | --- | --- | --- | --- |
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s (2K) / 2,735 (128K) | 87 tok/s prose, MTP/DFlash2 speculative | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
 | **Qwen3.8 Flash-Next** (125B-A6B) ROCmFP4 | 1,733 tok/s (2K) / 1,585 (128K) | 54 tok/s prose, 78 repetitive (MTP) | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
+| **Hy4.1-Flash / Hy4-Flash** (220B-A12B) Q4_K_M | 886 / 873 (2K), 950 / 961 (8K), 842 / 835 (128K), 762 / 753 (250K) tok/s | 21–57 / 19–52 tok/s (DFly2-B6); 8 clients: **64.2** / 59.7 output (**115.2** / 106.6 incl. prompt) | LatentMoE + Sparse MLA + SWA + Engram N-gram streamed from SSD; no llama.cpp reference. [Hy4.1-Flash card](docs/models/hy4.1-flash/README.md) ([benchmarks](docs/models/hy4.1-flash/BENCHMARKS.md)), [Hy4-Flash card](docs/models/hy4-flash/README.md) ([benchmarks](docs/models/hy4-flash/BENCHMARKS.md)). |
 | **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 2,040 (2K) / 2,012 (32K) / 2,079 (128K) tok/s | **78.5 JSON / 72.9 code / 67.3 repetitive (temp 0, MTP)**; plain 38 tok/s; 8 clients: 152 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
 
 Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the same 38 tok/s plain (prefill and MTP not measured).
@@ -39,7 +40,7 @@ Models are split by execution backend (**GPU** and **NPU**) and category, ordere
 
 | Category | Models (newest → oldest) |
 | --- | --- |
-| **Chat / Coding / Reasoning** | Mistral 5 Nano (95B-A7B)<br>Muse Glimmer 1.5 (30B)<br>Qwen4-35B-A3B<br>Swift Qwen4-35B-A3B<br>Agent-Venus (125BA6B / 35BA3B)<br>Inkling-2-Mini (26B-A5.4B)<br>DeepSeek V4.1 / V4 Flash<br>Tiel-Coder / Cyber-Tiel-Coder (35B-A3B)<br>Ornith-1.5-35B-A3B<br>Qwen3.8 Flash-Next (125B-A6B)<br>Qwen3.8 27B<br>Laguna 2.1 (XS / S)<br>Qwen3.6-35B-A3B<br>Gemma 4 (26B-A4B / 12B / E4B / E2B)<br>Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B)<br>GPT-OSS (120B / 20B)<br>Llama-3.1-8B |
+| **Chat / Coding / Reasoning** | Hy4.1-Flash / Hy4-Flash (220B-A12B)<br>Mistral 5 Nano (95B-A7B)<br>Muse Glimmer 1.5 (30B)<br>Qwen4-35B-A3B<br>Swift Qwen4-35B-A3B<br>Agent-Venus (125BA6B / 35BA3B)<br>Inkling-2-Mini (26B-A5.4B)<br>DeepSeek V4.1 / V4 Flash<br>Tiel-Coder / Cyber-Tiel-Coder (35B-A3B)<br>Ornith-1.5-35B-A3B<br>Qwen3.8 Flash-Next (125B-A6B)<br>Qwen3.8 27B<br>Laguna 2.1 (XS / S)<br>Qwen3.6-35B-A3B<br>Gemma 4 (26B-A4B / 12B / E4B / E2B)<br>Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B)<br>GPT-OSS (120B / 20B)<br>Llama-3.1-8B |
 | **Vision (VLM)** | LFM3-VL-2B *(GGUF + mmproj)* |
 | **Embedding & Reranking** | EmbeddingGemma 2<br>Qwen3-Embedding 0.6B<br>Qwen3-Reranker 0.6B<br>bge-reranker-v2-m3<br>bge-m3 |
 | **Image / Video / Music** | Qwen-Image-2.1<br>YuE2-3B<br>MiniMax H3 |
@@ -68,36 +69,36 @@ Measured through the HTTP server with speculative decoding on and F16 KV, one se
 
 ### Prefill (tok/s, higher is better)
 
-| Context Size | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
-|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 3000 | 2040 | 550 | 1416 | 2091 | 564 |
-| **8K** | 3082 | 1982 | 565 | 1651 | 1820 | 582 |
-| **32K** | 2969 | 2012 | 551 | 1620 | 1779 | 529 |
-| **64K** | 2870 | 2147 | 512 | 1579 | 1630 | 476 |
-| **128K** | 2730 | 2079 | 459 | 1523 | 1333 | 391 |
-| **250K** | 2524 | 1957 | 361 | 1461 | 1019 | — |
+| Context Size | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Hy4-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 3000 | 2040 | 886 | 873 | 550 | 1416 | 2091 | 564 |
+| **8K** | 3082 | 1982 | 950 | 961 | 565 | 1651 | 1820 | 582 |
+| **32K** | 2969 | 2012 | 934 | 927 | 551 | 1620 | 1779 | 529 |
+| **64K** | 2870 | 2147 | 898 | 889 | 512 | 1579 | 1630 | 476 |
+| **128K** | 2730 | 2079 | 842 | 835 | 459 | 1523 | 1333 | 391 |
+| **250K** | 2524 | 1957 | 762 | 753 | 361 | 1461 | 1019 | — |
 
 ### Decode (tok/s, speculative on)
 
-| Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
-|---|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 77.0 | 48.8 | 18.6 | 43.2 | 32.6 | 21.5 |
-| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 68.2 | 53.8 | 45.6 | 50.6 |
-| JSON constraints (temp 0) | 80.5 | 79.1 | 54.6 | 57.4 | 51.5 | 42.0 |
-| Greedy code /128 (temp 0) | 133.0 | 70.9 | 33.3 | 68.2 | 47.6 | 52.6 |
-| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 42.3 | 82.6 | 63.5 | 54.2 |
+| Scenario | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Hy4-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Prose generation (temp 0.4) | 77.0 | 48.8 | 21.1 | 19.1 | 18.6 | 43.2 | 32.6 | 21.5 |
+| Fibonacci generation (temp 0.4) | 121.3 | 65.1 | 48.2 | 45.5 | 68.2 | 53.8 | 45.6 | 50.6 |
+| JSON constraints (temp 0) | 80.5 | 79.1 | 26.2 | 32.9 | 54.6 | 57.4 | 51.5 | 42.0 |
+| Greedy code /128 (temp 0) | 133.0 | 70.9 | 50.1 | 52.4 | 33.3 | 68.2 | 47.6 | 52.6 |
+| Repetitive text /256 (temp 0) | 69.5 | 65.7 | 57.4 | 31.7 | 42.3 | 82.6 | 63.5 | 54.2 |
 
 Muse Glimmer and Qwen3.8 27B (DFlash2) decode with their
 official sampling (temp 1.0) in every row, not the temperature in the first column.
 
 ### Concurrent Throughput (total tok/s, speculative on)
 
-| Clients | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
-|---:|---:|---:|---:|---:|---:|---:|
-| **1** | 123.1 | 68.6 | 48.1 | 64.0 | 46.3 | 34.6 |
-| **2** | 138.7 | 102.2 | 65.3 | 83.3 | 52.2 | 45.1 |
-| **4** | 167.4 | 121.8 | 84.8 | 99.5 | 64.1 | 62.6 |
-| **8** | 191.9 | 152.1 | 91.1 | 112.5 | 104.8 | 79.0 |
+| Clients | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Hy4-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | 123.1 | 68.6 | 29.3 | 25.5 | 48.1 | 64.0 | 46.3 | 34.6 |
+| **2** | 138.7 | 102.2 | 36.7 | 32.3 | 65.3 | 83.3 | 52.2 | 45.1 |
+| **4** | 167.4 | 121.8 | 53.4 | 43.8 | 84.8 | 99.5 | 64.1 | 62.6 |
+| **8** | 191.9 | 152.1 | 64.2 | 59.7 | 91.1 | 112.5 | 104.8 | 79.0 |
 
 Total output of all clients together, 256 tokens per reply, prompt: copy code, then write an article (`tools/bench/serving_bench.py throughput`).
 

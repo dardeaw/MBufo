@@ -104,6 +104,7 @@ bool EngineModel::RunNpuCls(std::span<const std::vector<std::uint32_t>> texts,
 #ifndef ENGINE_ENABLE_HIP
 // Out-of-line so the destructor is defined exactly once per build mode;
 // the HIP TU (hip/session.hip) provides it when ENGINE_ENABLE_HIP.
+struct EngineModel::HipState {};
 EngineModel::~EngineModel() = default;
 EngineModel::EngineModel() = default;
 #endif

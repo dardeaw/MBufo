@@ -7,12 +7,15 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_generation_scheduler.hpp"
+#include "src/core/engine/attention_contract.hpp"
+#include "src/core/engine/moe_contract.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 
 namespace mbufo::hip {
@@ -46,6 +49,9 @@ class Model;
 }
 namespace mbufo::models::deepseek41flash {
 class Model;
+}
+namespace mbufo::models::hy4_flash {
+class ServingModel;
 }
 
 namespace mbufo::models::inkling {
@@ -149,10 +155,25 @@ public:
             TextSchedulerPolicy scheduler_policy = {},
             TextSpeculativeConfig speculative_config = {},
             TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerRamCacheOptions ram_cache_config = {});
+            TextRunnerRamCacheOptions ram_cache_config = {},
+            std::optional<core::engine::AttentionGeometry> attention_geometry =
+                std::nullopt,
+            std::optional<core::engine::MoeGeometry> moe_geometry =
+                std::nullopt);
 
   /// Installs a previously loaded DeepSeek V4.1 model with request-owned
   /// sessions.
+  bool load(std::shared_ptr<models::hy4_flash::ServingModel> model,
+            std::string* error, std::uint32_t max_context = 0,
+            std::size_t session_count = 1,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {},
+            TextSpeculativeConfig speculative_config = {},
+            TextDiskCacheConfig disk_cache_config = {},
+            TextRunnerRamCacheOptions ram_cache_config = {},
+            std::optional<core::engine::AttentionGeometry> attention_geometry = std::nullopt,
+            std::optional<core::engine::MoeGeometry> moe_geometry = std::nullopt);
+
   bool load(std::shared_ptr<models::deepseek41flash::Model> model,
             std::string* error, std::uint32_t max_context = 0,
             std::size_t session_count = 1,
@@ -160,7 +181,11 @@ public:
             TextSchedulerPolicy scheduler_policy = {},
             TextSpeculativeConfig speculative_config = {},
             TextDiskCacheConfig disk_cache_config = {},
-            TextRunnerRamCacheOptions ram_cache_config = {});
+            TextRunnerRamCacheOptions ram_cache_config = {},
+            std::optional<core::engine::AttentionGeometry> attention_geometry =
+                std::nullopt,
+            std::optional<core::engine::MoeGeometry> moe_geometry =
+                std::nullopt);
 
   /// Installs a previously loaded Qwen3.8-Flash-Next model with
   /// request-owned sessions, the model's tokenizer, and host-memory

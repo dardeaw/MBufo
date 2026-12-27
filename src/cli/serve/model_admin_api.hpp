@@ -17,9 +17,6 @@
 #include "src/cli/serve/http_server.hpp"
 #include "src/cli/serve/model_registry.hpp"
 #include "src/core/compute/npu/npu_model_registry.hpp"
-#ifdef MBUFO_ENABLE_NPU
-#include "src/cli/serve/npu_servable_host.hpp"
-#endif
 
 namespace mbufo::server {
 
@@ -70,10 +67,8 @@ using MemoryProbe = std::function<std::optional<std::size_t>()>;
 class ModelAdminService final {
 public:
   ModelAdminService(std::shared_ptr<ModelRegistry> registry, ModelLoader loader,
-                    MemoryProbe probe = {})
-      : registry_(std::move(registry)),
-        loader_(std::move(loader)),
-        probe_(std::move(probe)) {}
+                    MemoryProbe probe = {});
+  ~ModelAdminService();
 
   /// Dispatches an /admin/* request. `req` is the parsed HTTP request.
   HttpResponse Handle(const HttpRequest& req);
@@ -99,11 +94,11 @@ private:
   HttpResponse HandleReasoningList(const HttpRequest& req);
   HttpResponse HandleReasoningSet(const HttpRequest& req);
 
+  struct NpuHolderStorage;
+
   std::shared_ptr<ModelRegistry> registry_;
   std::shared_ptr<mbufo::core::npu::NpuModelRegistry> npu_registry_;
-#ifdef MBUFO_ENABLE_NPU
-  npu_wire::NpuServableHost npu_holder_;
-#endif
+  std::unique_ptr<NpuHolderStorage> npu_holder_;
   ModelLoader loader_;
   MemoryProbe probe_;
   std::mutex load_mutex_;  // one load/eject at a time

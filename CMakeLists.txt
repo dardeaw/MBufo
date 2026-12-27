@@ -237,6 +237,7 @@ endif()
 if (ENGINE_ENABLE_HIP)
   add_subdirectory(src/models/deepseek_v4_flash)
   add_subdirectory(src/models/deepseek41flash)
+  add_subdirectory(src/models/hy4_flash)
 endif()
 
 # Qwen3.8-Flash-Next — model-private CPU reference plus ROCm runtime.
@@ -687,7 +688,7 @@ add_library(mbufo_llm_cli STATIC
   src/cli/prompt/prompt.cpp)
 target_link_libraries(mbufo_llm_cli PUBLIC mbufo_core mbufo_qwen38_flash_next)
 if(ENGINE_ENABLE_HIP)
-  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
+  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_hy4_flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
 endif()
 
 add_library(mbufo_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cpp)
@@ -789,6 +790,7 @@ add_executable(mbufo
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/qwen_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/deepseek_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/deepseek41_runner.cpp>
+  $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/hy4_flash_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/flash_next_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/gptoss_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/laguna_runner.cpp>
@@ -821,6 +823,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/qwen_runner.cpp
     src/cli/serve/runners/deepseek_runner.cpp
     src/cli/serve/runners/deepseek41_runner.cpp
+    src/cli/serve/runners/hy4_flash_runner.cpp
     src/cli/serve/runners/flash_next_runner.cpp
     src/cli/serve/runners/gptoss_runner.cpp
     src/cli/serve/runners/laguna_runner.cpp
@@ -829,7 +832,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/glimmer_runner.cpp
     src/cli/serve/runners/nemochonk_runner.cpp
     src/cli/serve/runners/gemma4_runner.cpp)
-  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_yue2_hip)
+  target_link_libraries(mbufo PRIVATE mbufo_cache_hip mbufo_mem_hip mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_hy4_flash mbufo_yue2_hip)
 endif()
 target_link_libraries(mbufo PRIVATE mbufo_qwen3_tts mbufo_qwen3_asr mbufo_yue2)
 
@@ -1289,6 +1292,13 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   add_test(NAME continuation_contract_test COMMAND continuation_contract_test)
   set_tests_properties(continuation_contract_test PROPERTIES LABELS "cpu;contract")
 
+  add_executable(attention_contract_test tests/core/attention_contract_test.cpp)
+  target_link_libraries(attention_contract_test PRIVATE mbufo_core)
+  target_compile_definitions(attention_contract_test PRIVATE
+    MBUFO_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  add_test(NAME attention_contract_test COMMAND attention_contract_test)
+  set_tests_properties(attention_contract_test PROPERTIES LABELS "cpu;contract")
+
   add_executable(draft_registry_test tests/core/test_draft_registry.cpp)
   target_link_libraries(draft_registry_test PRIVATE mbufo_core)
   add_test(NAME draft_registry_test COMMAND draft_registry_test)
@@ -1428,6 +1438,21 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_pr_title_test.py)
   set_tests_properties(check_pr_title_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
+
+  add_test(NAME check_kv_codec_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/check_kv_codec_test.py)
+  set_tests_properties(check_kv_codec_test PROPERTIES LABELS "cpu;kernels" TIMEOUT 30)
+
+  add_test(NAME contract_audit_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/contract_audit_test.py)
+  set_tests_properties(contract_audit_test PROPERTIES LABELS "cpu;docs" TIMEOUT 30)
+
+  add_test(NAME verify_live_gate_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/verify_live_gate_test.py)
+  set_tests_properties(verify_live_gate_test PROPERTIES LABELS "cpu;tools" TIMEOUT 30)
 
   if(ENGINE_ENABLE_HIP)
     # A compiler update can make a kernel spill with no source change. Clang 23

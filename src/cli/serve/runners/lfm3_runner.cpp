@@ -15,6 +15,7 @@
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/lfm3/engine.hpp"
+#include "src/models/lfm3/engine_adapter.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/prompt.hpp"
@@ -271,9 +272,6 @@ class Lfm3TextRunner final : public HipTextModelRunner,
   const core::engine::DeviceMemoryOwner* OwnedModel() const override {
     return model_.get();
   }
-  MBUFO_RUNNER_SERIAL_DECODE_BATCH();
-  MBUFO_RUNNER_SERIAL_ADVANCE_BATCH();
-  MBUFO_RUNNER_NO_MIXED_BATCH();
 
   Lfm3TextRunner(std::shared_ptr<Lfm3Model> model, std::uint32_t max_context)
       : model_(std::move(model)), max_context_(max_context) {}
@@ -354,6 +352,31 @@ class Lfm3TextRunner final : public HipTextModelRunner,
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"<think>", "</think>", {"</think>"}};
+  }
+
+  [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
+  AttentionDeclaration() const override {
+    return core::engine::AttentionDeclaration{
+        models::lfm3::DescribeAttentionGeometry(*model_),
+        models::lfm3::DescribeAttentionKernels(),
+        models::lfm3::DescribeKvSupport()};
+  }
+
+  [[nodiscard]] std::optional<RunnerContractDeclarations>
+  ContractDeclarations() const override {
+    using core::engine::ContinuationFeature;
+    const auto attn = AttentionDeclaration();
+    RunnerContractDeclarations d;
+    d.engine_name = "lfm3";
+    d.moe = false;
+    d.attention = true;
+    d.attention_geometry = attn->geometry;
+    d.attention_kernels = attn->kernels;
+    d.kv_support = attn->kv_support;
+    d.continuation = {
+        ContinuationFeature::Yes(), ContinuationFeature::Yes(),
+        ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
+    return d;
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
@@ -494,12 +517,6 @@ class Lfm3TextRunner final : public HipTextModelRunner,
 
   [[nodiscard]] std::string DecodeToken(std::int32_t token) const {
     return model_->Decode(std::span<const std::int32_t>(&token, 1));
-  }
-
-  // Concurrent prompts: per-lane Prefill in one call (PrefillLanesViaPrefill); parity, interface wired.
-  [[nodiscard]] bool PrefillChunks(
-      std::span<TextRunnerPrefillLane> lanes) const override {
-    return PrefillLanesViaPrefill(lanes);
   }
 
   [[nodiscard]] TextPrefillStep Prefill(

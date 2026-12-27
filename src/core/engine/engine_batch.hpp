@@ -8,6 +8,7 @@
 // Info + Factory + process-wide Instance + file-scope Registrar), so adding
 // a future engine only touches its own adapter files.
 
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,14 @@
 #include "src/core/engine/moe_contract.hpp"
 
 namespace mbufo::core::engine {
+
+/// Outcome of a batched execution entry point that may cleanly decline on
+/// runtime preconditions without mutating state.
+enum class BatchExecStatus : std::uint8_t {
+  kExecuted,  ///< Batch step ran cleanly.
+  kRefused,   ///< Precondition not met; nothing mutated, caller runs fallback.
+  kError,     ///< Runtime failure (partial work possible; see *error_msg).
+};
 
 /// Result of one SpeculativeSession::DecodeStep.
 struct DecodeOutcome {

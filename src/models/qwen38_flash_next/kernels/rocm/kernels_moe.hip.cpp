@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <hipcub/block/block_radix_sort.hpp>
 
+#include "src/core/compute/attention/blocked_kv_codec.hpp"
 #include "src/core/compute/device_math.cuh"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels_common.hpp"
@@ -1098,7 +1099,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
             auto* hp = reinterpret_cast<__half*>(&reg);
             if (v_block_bytes == 34) {
               const float sc =
-                  __half2float(*reinterpret_cast<const __half*>(vent + 32));
+                  mbufo::core::compute::blocked_kv::LoadScaleF16(vent + 32);
 #pragma unroll
               for (std::uint32_t i = 0; i < 8; ++i) {
                 const int q = static_cast<int>(
@@ -1107,7 +1108,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
               }
             } else {
               const float sc =
-                  __half2float(*reinterpret_cast<const __half*>(vent + 16));
+                  mbufo::core::compute::blocked_kv::LoadScaleF16(vent + 16);
               std::uint32_t packed = 0;
               __builtin_memcpy(&packed, vent + ((dim % 32) / 2),
                                sizeof(std::uint32_t));
@@ -1161,14 +1162,14 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       float sc = 0.0F;
       if (live) {
         if (k_block_bytes == 34) {
-          sc = __half2float(*reinterpret_cast<const __half*>(
-              krow + 32));  // prod: codes-first
+          sc = mbufo::core::compute::blocked_kv::LoadScaleF16(
+              krow + 32);  // prod: codes-first
           __builtin_memcpy(out, krow + (slice % 32), 16);
         } else {
           // 18-byte 4-bit block: 16 nibble bytes + f16 scale at byte 16.
           // Nibble code semantics match the f16 unpack path below
           // (q - (q & 8 ? 16 : 0)); only the narrowing is skipped.
-          sc = __half2float(*reinterpret_cast<const __half*>(krow + 16));
+          sc = mbufo::core::compute::blocked_kv::LoadScaleF16(krow + 16);
           const std::uint8_t* nib = krow + ((slice % 32) / 2);
 #pragma unroll
           for (std::uint32_t i = 0; i < 16; ++i) {
@@ -2174,7 +2175,7 @@ __launch_bounds__(256, 2) __global__ void WmmaMixedAttentionKernel(
             const std::uint32_t dim = v_slice + (j * 8);
             const std::uint8_t* blk34 = row + (dim / 32) * 34;
             const float sc =
-                __half2float(*reinterpret_cast<const __half*>(blk34 + 32));
+                mbufo::core::compute::blocked_kv::LoadScaleF16(blk34 + 32);
             auto* hp = reinterpret_cast<__half*>(&reg);
 #pragma unroll
             for (std::uint32_t i = 0; i < 8; ++i) {
@@ -2208,8 +2209,9 @@ __launch_bounds__(256, 2) __global__ void WmmaMixedAttentionKernel(
           const std::uint8_t* blk18 = row + (dim / 32) * 18 + ((dim % 32) / 2);
           std::uint32_t packed = 0;
           __builtin_memcpy(&packed, blk18, sizeof(std::uint32_t));
-          const float sc = __half2float(
-              *reinterpret_cast<const __half*>(row + (dim / 32) * 18 + 16));
+          const float sc =
+              mbufo::core::compute::blocked_kv::LoadScaleF16(
+                  row + (dim / 32) * 18 + 16);
           auto* hp = reinterpret_cast<__half*>(&reg);
 #pragma unroll
           for (std::uint32_t i = 0; i < 8; ++i) {
@@ -2255,14 +2257,14 @@ __launch_bounds__(256, 2) __global__ void WmmaMixedAttentionKernel(
       float sc = 0.0F;
       if (live) {
         if (k_block_bytes == 34) {
-          sc = __half2float(*reinterpret_cast<const __half*>(
-              krow + 32));  // prod: codes-first
+          sc = mbufo::core::compute::blocked_kv::LoadScaleF16(
+              krow + 32);  // prod: codes-first
           __builtin_memcpy(out, krow + (slice % 32), 16);
         } else {
           // 18-byte 4-bit block: 16 nibble bytes + f16 scale at byte 16.
           // Nibble code semantics match the f16 unpack path below
           // (q - (q & 8 ? 16 : 0)); only the narrowing is skipped.
-          sc = __half2float(*reinterpret_cast<const __half*>(krow + 16));
+          sc = mbufo::core::compute::blocked_kv::LoadScaleF16(krow + 16);
           const std::uint8_t* nib = krow + ((slice % 32) / 2);
 #pragma unroll
           for (std::uint32_t i = 0; i < 16; ++i) {
@@ -3243,7 +3245,9 @@ __launch_bounds__(256) __global__
         // Lossless Q8_0 presentation (same math as DequantQ40ToQ8Kernel):
         // d8 = d/16, q8 = (q-8)*16, so d8*q8 == d*(q-8) exactly.
         const auto* blk = f_ptr[u] + ((kb0 + f_c) * 18);
-        const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+        __half dh{};
+        __builtin_memcpy(&dh, blk, sizeof(dh));
+        const float d = __half2float(dh);
         f_dm[u] = __builtin_bit_cast(std::uint32_t,
                                      __floats2half2_rn(d * 0.0625F, 0.0f));
         uint4 q;
