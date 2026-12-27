@@ -86,7 +86,7 @@ DescribeDeepSeek41AttentionKernels();
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeLlamaRunner(
     std::shared_ptr<models::llama::Model> model, std::uint32_t max_context);
 
-[[nodiscard]] std::shared_ptr<TextModelRunner> MakeNemoChonkRunner(const std::string& model_path, std::uint32_t max_context, std::string* error, const std::string& mtp_model_path = {}, std::uint32_t max_drafts = 3, std::uint32_t min_drafts = 1, const std::string& vision_model_path = {});
+[[nodiscard]] std::shared_ptr<TextModelRunner> MakeNemoChonkRunner(const std::string& model_path, std::uint32_t max_context, std::string* error, const std::string& mtp_model_path = {}, std::uint32_t max_drafts = 3, std::uint32_t min_drafts = 1, const std::string& vision_model_path = {}, const std::string& kv_cache_quant = "f16", bool kv_key_4bit = false, bool kv_value_4bit = false);
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeGlimmerRunner(
     std::shared_ptr<models::glimmer::Model> model, std::uint32_t max_context,

@@ -63,25 +63,21 @@
 #include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
+#include "src/models/gemma4/contract_descriptors.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen38_flash_next/engine_adapter.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
@@ -627,10 +623,11 @@ public:
     const Gemma4TextRunner* owner;
     explicit BatchedDecodeImpl(const Gemma4TextRunner* o) : owner(o) {}
     [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 16u; }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (!owner->use_mtp())
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       std::vector<TextDecodeStep> steps(decodes.size());
       std::vector<sampling::SamplerState> working;
       working.reserve(decodes.size());
@@ -676,15 +673,18 @@ public:
       }
       for (std::size_t i = 0; i < decodes.size(); ++i)
         decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
-      return steps;
+      *steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
   };
 
   struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
     const Gemma4TextRunner* owner;
     explicit BatchedAdvanceImpl(const Gemma4TextRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
+      if (advances.size() < 2)
+        return BatchExecStatus::kRefused;
       std::size_t first = 0;
       while (advances.size() - first > 1) {
         std::vector<Gemma4Session::JointLane> lanes;
@@ -719,7 +719,16 @@ public:
         }
         first += width;
       }
-      SerialAdvanceBatch(*owner, advances.subspan(first));
+      if (first < advances.size()) {
+        const auto& a = advances[first];
+        try {
+          owner->Advance(a.state.get(), a.token);
+        } catch (...) {
+          if (a.failure == nullptr) throw;
+          *a.failure = std::current_exception();
+        }
+      }
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -1239,7 +1248,12 @@ public:
     if (!use_mtp())
       return DecodeSingleStep(state, sampler);
     const TextRunnerDecode decode{state, max_tokens, sampler};
-    auto step = std::move(batched_decode_.DecodeBatch({&decode, 1}).front());
+    std::vector<TextDecodeStep> steps;
+    if (batched_decode_.DecodeBatch({&decode, 1}, &steps) ==
+        BatchExecStatus::kRefused) {
+      return DecodeSingleStep(state, sampler);
+    }
+    auto step = std::move(steps.front());
     if (step.failure)
       std::rethrow_exception(step.failure);
     return step;

@@ -40,6 +40,8 @@ struct QwenExecutionPolicy {
   // plane with the untouched legacy kernels; decode reads blocked direct.
   // Off by default, so the f16 path is bit-identical when off.
   bool blocked_q8_attention{false};
+  bool kv_key_4bit{false};
+  bool kv_value_4bit{false};
 
   [[nodiscard]] static constexpr QwenExecutionPolicy Production() noexcept {
     return {};
@@ -53,6 +55,22 @@ struct QwenExecutionPolicy {
     return blocked_q8_attention;
   }
 
+  [[nodiscard]] constexpr std::uint32_t KeyBlockBytes() const noexcept {
+    return kv_key_4bit ? 18U : 34U;
+  }
+
+  [[nodiscard]] constexpr std::uint32_t ValueBlockBytes() const noexcept {
+    return kv_value_4bit ? 18U : 34U;
+  }
+
+  [[nodiscard]] constexpr float KeyRange() const noexcept {
+    return kv_key_4bit ? 7.0F : 127.0F;
+  }
+
+  [[nodiscard]] constexpr float ValueRange() const noexcept {
+    return kv_value_4bit ? 7.0F : 127.0F;
+  }
+
   [[nodiscard]] constexpr bool UsesBf16RecurrentState() const noexcept {
     return recurrent_state_storage == QwenRecurrentStateStorage::kBf16;
   }
@@ -62,7 +80,9 @@ struct QwenExecutionPolicy {
     return (static_cast<std::uint64_t>(fuse_qk_norm_rope_kv) << 0U) |
            (static_cast<std::uint64_t>(UsesFp16AttentionKv()) << 8U) |
            (static_cast<std::uint64_t>(UsesBf16RecurrentState()) << 9U) |
-           (static_cast<std::uint64_t>(UsesBlockedAttentionKv()) << 10U);
+           (static_cast<std::uint64_t>(UsesBlockedAttentionKv()) << 10U) |
+           (static_cast<std::uint64_t>(kv_key_4bit) << 11U) |
+           (static_cast<std::uint64_t>(kv_value_4bit) << 12U);
   }
 };
 

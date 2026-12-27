@@ -43,13 +43,24 @@ int main() {
     Expect(KvKeyRotateModeFor("false") == 0, "false -> 0");
   }
 
-  // f16-only architectures fall back; everything else uses the default.
-  Expect(DefaultKvQuantForArchitecture("laguna") == "f16",
-         "laguna falls back to f16");
+  // MLA compressed-latent architectures fall back to their native mode ("f16");
+  // every other GPU chat engine uses the frozen default.
   Expect(DefaultKvQuantForArchitecture("deepseek4") == "f16",
          "deepseek4 falls back to f16");
   Expect(DefaultKvQuantForArchitecture("deepseek4-dspark") == "f16",
          "deepseek4-dspark falls back to f16");
+  Expect(DefaultKvQuantForArchitecture("deepseek41") == "f16",
+         "deepseek41 falls back to f16");
+  Expect(DefaultKvQuantForArchitecture("deepseek41-dspark") == "f16",
+         "deepseek41-dspark falls back to f16");
+  Expect(DefaultKvQuantForArchitecture("hy_v4_flash") == "f16",
+         "hy_v4_flash falls back to f16");
+  Expect(DefaultKvQuantForArchitecture("laguna") == kDefaultKvQuant,
+         "laguna uses frozen default");
+  Expect(DefaultKvQuantForArchitecture("lfm3") == kDefaultKvQuant,
+         "lfm3 uses frozen default");
+  Expect(DefaultKvQuantForArchitecture("nemochonk") == kDefaultKvQuant,
+         "nemochonk uses frozen default");
   Expect(DefaultKvQuantForArchitecture("qwen4exp") == kDefaultKvQuant,
          "qwen4exp uses frozen default");
   Expect(DefaultKvQuantForArchitecture("gemma4") == kDefaultKvQuant,

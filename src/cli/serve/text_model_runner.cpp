@@ -2435,7 +2435,8 @@ std::vector<std::optional<TextPrefillStep>> TextRunnerPool::Request::PrefillMany
   if (runner == nullptr)
     return out;
   const auto* joint_ops = runner->JointPrefillOps();
-  if (joint_ops == nullptr || std::getenv("MBUFO_NO_LANE_PREFILL") != nullptr)
+  if (joint_ops == nullptr ||
+      !core::engine::ProcessRuntimeConfig().scheduler.lane_prefill)
     return out;
   for (std::size_t index = 0; index < reqs.size(); ++index) {
     Request* r = reqs[index];
@@ -3119,10 +3120,9 @@ std::vector<std::exception_ptr> TextRunnerPool::AdvanceBatch(
     request->CapturePromptSnapshot();
     request->impl_->state_reusable = false;
   }
-  if (const auto* adv_ops = impl_->validated.plan.batched_advance;
-      adv_ops != nullptr) {
-    adv_ops->AdvanceBatch(advances);
-  } else {
+  const auto* adv_ops = impl_->validated.plan.batched_advance;
+  if (adv_ops == nullptr ||
+      adv_ops->AdvanceBatch(advances) == BatchExecStatus::kRefused) {
     SerialAdvanceBatch(*impl_->validated.runner, advances);
   }
   for (std::size_t i = 0; i < requests.size(); ++i) {
@@ -3176,9 +3176,12 @@ std::vector<TextDecodeStep> TextRunnerPool::DecodeBatch(
     request->CapturePromptSnapshot();
     request->impl_->state_reusable = false;
   }
-  auto steps = impl_->validated.plan.batched_decode != nullptr
-                   ? impl_->validated.plan.batched_decode->DecodeBatch(decodes)
-                   : SerialDecodeBatch(*impl_->validated.runner, decodes);
+  std::vector<TextDecodeStep> steps;
+  const auto* dec_ops = impl_->validated.plan.batched_decode;
+  if (dec_ops == nullptr ||
+      dec_ops->DecodeBatch(decodes, &steps) == BatchExecStatus::kRefused) {
+    steps = SerialDecodeBatch(*impl_->validated.runner, decodes);
+  }
   if (steps.size() != requests.size()) {
     throw std::runtime_error(
         "text runner returned an invalid decode batch size");

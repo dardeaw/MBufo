@@ -74,16 +74,16 @@
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
-#include "src/models/qwen38_flash_next/engine_adapter.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
-#include "src/models/glimmer/engine_adapter.hpp"
-#include "src/models/inkling/engine_adapter.hpp"
-#include "src/models/laguna/engine_adapter.hpp"
-#include "src/models/lfm3/engine_adapter.hpp"
-#include "src/models/llama/engine_adapter.hpp"
+#include "src/models/qwen/contract_descriptors.hpp"
+#include "src/models/qwen38_flash_next/contract_descriptors.hpp"
+#include "src/models/gptoss/contract_descriptors.hpp"
+#include "src/models/gemma4/contract_descriptors.hpp"
+#include "src/models/deepseek_v4_flash/contract_descriptors.hpp"
+#include "src/models/glimmer/contract_descriptors.hpp"
+#include "src/models/inkling/contract_descriptors.hpp"
+#include "src/models/laguna/contract_descriptors.hpp"
+#include "src/models/lfm3/contract_descriptors.hpp"
+#include "src/models/llama/contract_descriptors.hpp"
 #include "src/models/bge_m3/engine.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/bge_reranker/engine.hpp"
@@ -293,7 +293,8 @@ struct InferenceBackend::Impl {
   static bool ResolveArchKv(ArchLoadContext& ctx,
                             const core::engine::KvSupport& support,
                             std::string* engine_kv_out,
-                            bool pass_q8_for_4bit = true);
+                            bool pass_q8_for_4bit = true,
+                            core::engine::KvMode* effective_out = nullptr);
   static bool LoadDeepSeek4Arch(ArchLoadContext& ctx);
   static bool LoadDeepSeek41Arch(ArchLoadContext& ctx);
   static bool LoadHy4FlashArch(ArchLoadContext& ctx);
@@ -419,18 +420,6 @@ InferenceBackend::~InferenceBackend() {
 
 #if defined(ENGINE_ENABLE_HIP)
 
-namespace {
-
-void SetKvGridEnv(const char* name, bool enable) {
-#if defined(_WIN32)
-  _putenv_s(name, enable ? "1" : "0");
-#else
-  ::setenv(name, enable ? "1" : "0", 1);
-#endif
-}
-
-}  // namespace
-
 struct InferenceBackend::Impl::ArchLoadContext {
   InferenceBackend& backend;
   InferenceBackend::Impl& impl;
@@ -463,7 +452,8 @@ struct InferenceBackend::Impl::ArchLoadContext {
 
 bool InferenceBackend::Impl::ResolveArchKv(
     ArchLoadContext& ctx, const core::engine::KvSupport& support,
-    std::string* engine_kv_out, bool pass_q8_for_4bit) {
+    std::string* engine_kv_out, bool pass_q8_for_4bit,
+    core::engine::KvMode* effective_out) {
   core::engine::KvMode effective = core::engine::KvMode::kF16;
   std::string note;
   if (!core::engine::ResolveKvMode(support, ctx.kv_cache_quant,
@@ -480,27 +470,8 @@ bool InferenceBackend::Impl::ResolveArchKv(
                          " supplied=" +
                          (ctx.kv_cache_quant_supplied ? "yes" : "no") +
                          (note.empty() ? std::string() : " — " + note));
-  // TODO(B-2, first batch): Replace MBUFO_KV_Q4 / MBUFO_KV_V4 env propagation
-  // with explicit fields on RuntimeConfig instead of mutating process env.
-  const core::engine::KvMode four_bit_mask =
-      core::engine::KvMode::kK8V4 | core::engine::KvMode::kK4V8 |
-      core::engine::KvMode::kQ4;
-  const bool uses_4bit_grids =
-      static_cast<std::uint8_t>(support.native_modes & four_bit_mask) != 0;
-  if (uses_4bit_grids) {
-    if (effective == core::engine::KvMode::kQ4) {
-      SetKvGridEnv("MBUFO_KV_Q4", true);
-      SetKvGridEnv("MBUFO_KV_V4", true);
-    } else if (effective == core::engine::KvMode::kK8V4) {
-      SetKvGridEnv("MBUFO_KV_Q4", false);
-      SetKvGridEnv("MBUFO_KV_V4", true);
-    } else if (effective == core::engine::KvMode::kK4V8) {
-      SetKvGridEnv("MBUFO_KV_Q4", true);
-      SetKvGridEnv("MBUFO_KV_V4", false);
-    } else if (effective == core::engine::KvMode::kQ8) {
-      SetKvGridEnv("MBUFO_KV_Q4", false);
-      SetKvGridEnv("MBUFO_KV_V4", false);
-    }
+  if (effective_out != nullptr) {
+    *effective_out = effective;
   }
   if (engine_kv_out != nullptr) {
     if (pass_q8_for_4bit &&
@@ -684,10 +655,11 @@ bool InferenceBackend::Impl::LoadQwen4ExpArch(ArchLoadContext& ctx) {
     return false;
   }
   std::string resolved_kv;
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
   if (!ResolveArchKv(
           ctx,
           models::qwen38_flash_next::DescribeKvSupport(rope_scaling.has_value()),
-          &resolved_kv)) {
+          &resolved_kv, /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -737,6 +709,10 @@ bool InferenceBackend::Impl::LoadQwen4ExpArch(ArchLoadContext& ctx) {
           .decode_concurrency = static_cast<std::uint32_t>(
               std::clamp<std::size_t>(ctx.session_count, 1, 8)),
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                          effective_kv == core::engine::KvMode::kK4V8),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                            effective_kv == core::engine::KvMode::kK8V4),
           .rope_scaling = rope_scaling,
       },
       &ctx.load_error);
@@ -777,7 +753,9 @@ bool InferenceBackend::Impl::LoadQwen4ExpArch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadGemma4Arch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::gemma4::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::gemma4::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -806,6 +784,10 @@ bool InferenceBackend::Impl::LoadGemma4Arch(ArchLoadContext& ctx) {
           .decode_concurrency = static_cast<std::uint32_t>(
               std::clamp<std::size_t>(ctx.session_count, 1, 8)),
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                          effective_kv == core::engine::KvMode::kK4V8),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                            effective_kv == core::engine::KvMode::kK8V4),
           .vision_model_path = ctx.vision_model_path,
       },
       &ctx.load_error);
@@ -1174,7 +1156,9 @@ bool InferenceBackend::Impl::LoadBertArch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadNemoChonkArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, DescribeNemoChonkKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, DescribeNemoChonkKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -1210,7 +1194,12 @@ bool InferenceBackend::Impl::LoadNemoChonkArch(ArchLoadContext& ctx) {
             ? ctx.speculative_config.draft_model_path
             : std::string{},
         ctx.speculative_config.max_draft_tokens,
-        ctx.speculative_config.min_draft_tokens, ctx.vision_model_path);
+        ctx.speculative_config.min_draft_tokens, ctx.vision_model_path,
+        resolved_kv,
+        effective_kv == core::engine::KvMode::kK4V8 ||
+            effective_kv == core::engine::KvMode::kQ4,
+        effective_kv == core::engine::KvMode::kK8V4 ||
+            effective_kv == core::engine::KvMode::kQ4);
     if (runner == nullptr) return false;
     auto new_state = std::make_shared<InferenceBackend::Impl::State>();
     new_state->sampling_defaults.model =
@@ -1229,7 +1218,9 @@ bool InferenceBackend::Impl::LoadNemoChonkArch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadGlimmerArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::glimmer::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::glimmer::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -1248,6 +1239,10 @@ bool InferenceBackend::Impl::LoadGlimmerArch(ArchLoadContext& ctx) {
       models::glimmer::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                          effective_kv == core::engine::KvMode::kK4V8),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                            effective_kv == core::engine::KvMode::kK8V4),
           .load_cancel = ctx.load_cancel,
       },
       &ctx.load_error);
@@ -1269,7 +1264,9 @@ bool InferenceBackend::Impl::LoadGlimmerArch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadLagunaArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::laguna::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::laguna::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (!ctx.vision_model_path.empty()) {
@@ -1291,6 +1288,10 @@ bool InferenceBackend::Impl::LoadLagunaArch(ArchLoadContext& ctx) {
       models::laguna::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kK4V8 ||
+                          effective_kv == core::engine::KvMode::kQ4),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kK8V4 ||
+                            effective_kv == core::engine::KvMode::kQ4),
           .load_cancel = ctx.load_cancel,
       },
       &ctx.load_error);
@@ -1311,8 +1312,9 @@ bool InferenceBackend::Impl::LoadLagunaArch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadInkling2Arch(ArchLoadContext& ctx) {
   std::string resolved_kv;
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
   if (!ResolveArchKv(ctx, models::inkling::DescribeKvSupport(), &resolved_kv,
-                     /*pass_q8_for_4bit=*/false)) {
+                     /*pass_q8_for_4bit=*/false, &effective_kv)) {
     return false;
   }
   if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -1341,6 +1343,8 @@ bool InferenceBackend::Impl::LoadInkling2Arch(ArchLoadContext& ctx) {
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
           .kv_cache_quant_supplied = ctx.kv_cache_quant_supplied,
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kK8V4 ||
+                            effective_kv == core::engine::KvMode::kQ4),
           .vision_model_path = ctx.vision_model_path,
           .dspark_model_path =
               want_dspark ? ctx.speculative_config.draft_model_path
@@ -1364,7 +1368,9 @@ bool InferenceBackend::Impl::LoadInkling2Arch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadLlamaArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::llama::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::llama::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (!ctx.vision_model_path.empty()) {
@@ -1382,6 +1388,10 @@ bool InferenceBackend::Impl::LoadLlamaArch(ArchLoadContext& ctx) {
       models::llama::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                          effective_kv == core::engine::KvMode::kK4V8),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                            effective_kv == core::engine::KvMode::kK8V4),
       },
       &ctx.load_error);
   if (model == nullptr) {
@@ -1408,7 +1418,9 @@ bool InferenceBackend::Impl::LoadLfm3Arch(ArchLoadContext& ctx) {
     return false;
   }
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::lfm3::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::lfm3::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   auto model = models::lfm3::Model::Load(
@@ -1416,6 +1428,10 @@ bool InferenceBackend::Impl::LoadLfm3Arch(ArchLoadContext& ctx) {
       models::lfm3::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kK4V8 ||
+                          effective_kv == core::engine::KvMode::kQ4),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kK8V4 ||
+                            effective_kv == core::engine::KvMode::kQ4),
           .vision_model_path = ctx.vision_model_path,
       },
       &ctx.load_error);
@@ -1439,7 +1455,9 @@ bool InferenceBackend::Impl::LoadLfm3Arch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadGptOssArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::gptoss::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::gptoss::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (!ctx.vision_model_path.empty()) {
@@ -1458,6 +1476,10 @@ bool InferenceBackend::Impl::LoadGptOssArch(ArchLoadContext& ctx) {
       models::gptoss::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                          effective_kv == core::engine::KvMode::kK4V8),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                            effective_kv == core::engine::KvMode::kK8V4),
       },
       &ctx.load_error);
   if (model == nullptr) {
@@ -1787,7 +1809,13 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
                          (qwen_kv_note.empty() ? std::string()
                                                : " — " + qwen_kv_note));
   qwen_policy.blocked_q8_attention =
-      (effective_qwen_kv == core::engine::KvMode::kQ8);
+      (effective_qwen_kv != core::engine::KvMode::kF16);
+  qwen_policy.kv_key_4bit =
+      (effective_qwen_kv == core::engine::KvMode::kK4V8 ||
+       effective_qwen_kv == core::engine::KvMode::kQ4);
+  qwen_policy.kv_value_4bit =
+      (effective_qwen_kv == core::engine::KvMode::kK8V4 ||
+       effective_qwen_kv == core::engine::KvMode::kQ4);
   std::cerr << "[qwen] kv_cache_quant=" << qwen_kv_quant
             << " source=" << qwen_kv_source << '\n';
   if (qwen_policy.blocked_q8_attention &&

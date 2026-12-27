@@ -22,6 +22,8 @@
       ],
       "kv_default_fallback": "f16",
       "meets_kv_baseline": false,
+      "baseline_exempt": true,
+      "exemption_expiry": "2027-06-30",
       "baseline_gap_reason": "MLA compressed latent KV has no blocked Q8 or K8V4 layout yet"
     },
     {
@@ -38,6 +40,8 @@
       ],
       "kv_default_fallback": "f16",
       "meets_kv_baseline": false,
+      "baseline_exempt": true,
+      "exemption_expiry": "2027-06-30",
       "baseline_gap_reason": "deepseek41flash uses compressed MLA/FP4 KV; blocked Q8/K8V4 N/A unless tiered (B-1)"
     },
     {
@@ -70,11 +74,13 @@
       "split_k_origin": "core",
       "kv_native_modes": [
         "f16",
-        "q8"
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "glimmer supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "gptoss",
@@ -87,11 +93,13 @@
       "split_k_origin": "core",
       "kv_native_modes": [
         "f16",
-        "q8"
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "gptoss supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "inkling",
@@ -108,7 +116,8 @@
         "k8v4"
       ],
       "kv_default_fallback": "k8v4",
-      "meets_kv_baseline": true
+      "meets_kv_baseline": true,
+      "note": "Keys intentionally stay >= 8-bit (post-RoPE outliers; private StoreKvQ8ByPos/AttentionPrefillQ8 take BlockedKvQ8View); k4v8/q4 remain rejected at load"
     },
     {
       "engine": "laguna",
@@ -120,11 +129,14 @@
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
       "kv_native_modes": [
-        "f16"
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "f16",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "laguna supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "lfm3",
@@ -136,11 +148,14 @@
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
       "kv_native_modes": [
-        "f16"
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "f16",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "lfm3 supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "llama",
@@ -153,11 +168,13 @@
       "split_k_origin": "core",
       "kv_native_modes": [
         "f16",
-        "q8"
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "llama supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "nemochonk",
@@ -170,11 +187,14 @@
       "prefill_origin": "model-private",
       "split_k_origin": "model-private",
       "kv_native_modes": [
-        "f16"
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "f16",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "nemochonk sparse MQA/GDP currently supports F16 only (B-1 tiering TBD)"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "qwen",
@@ -188,11 +208,13 @@
       "split_k_origin": "core",
       "kv_native_modes": [
         "f16",
-        "q8"
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "qwen supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "qwen35moe",
@@ -205,11 +227,13 @@
       "split_k_origin": "core",
       "kv_native_modes": [
         "f16",
-        "q8"
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "qwen supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "qwen38_flash_next",
@@ -246,6 +270,8 @@
       ],
       "kv_default_fallback": "f16",
       "meets_kv_baseline": false,
+      "baseline_exempt": true,
+      "exemption_expiry": "2027-06-30",
       "baseline_gap_reason": "hy4_flash uses hybrid sparse MLA and SWA ring buffers; blocked Q8/K8V4 are not yet enabled on this engine"
     }
   ]

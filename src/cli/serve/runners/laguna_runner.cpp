@@ -55,22 +55,18 @@
 #include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/laguna/engine.hpp"
-#include "src/models/laguna/engine_adapter.hpp"
+#include "src/models/laguna/contract_descriptors.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
 #include "src/models/qwen/control_tokens.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -78,7 +74,6 @@
 #include "src/models/qwen/vision/image_cache.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen38_flash_next/engine_adapter.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
@@ -243,11 +238,10 @@ public:
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return kMaxBatchLanes;
     }
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (advances.size() < 2 || advances.size() > kMaxBatchLanes) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<LagunaSession*> lanes;
       std::vector<std::int32_t> tokens;
@@ -256,8 +250,7 @@ public:
       for (const auto& advance : advances) {
         if (advance.token > static_cast<TextRunnerToken>(
                                 std::numeric_limits<std::int32_t>::max())) {
-          SerialAdvanceBatch(*owner, advances);
-          return;
+          return BatchExecStatus::kRefused;
         }
         lanes.push_back(
             &dynamic_cast<LagunaTextRunnerState&>(advance.state.get())
@@ -268,8 +261,7 @@ public:
       const auto status = LagunaSession::AdvanceBatchWithChunk(
           lanes, tokens, nullptr, {}, 0, &error);
       if (status == BatchExecStatus::kRefused) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       if (status == BatchExecStatus::kError) {
         const auto failure = std::make_exception_ptr(
@@ -278,12 +270,13 @@ public:
           if (!advance.failure) std::rethrow_exception(failure);
           *advance.failure = failure;
         }
-        return;
+        return BatchExecStatus::kError;
       }
       for (const auto& advance : advances) {
         auto& st = dynamic_cast<LagunaTextRunnerState&>(advance.state.get());
         st.set_position(st.position() + 1);
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 

@@ -27,6 +27,7 @@
 #include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include "src/core/engine/moe_contract.hpp"
+#include "src/core/engine/runtime_config.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/cli/serve/text_generation_backend.hpp"
 #include "src/cli/serve/text_publication_wait.hpp"
@@ -508,15 +509,16 @@ class JointPrefillCapable {
 class BatchedDecodeCapable {
  public:
   virtual ~BatchedDecodeCapable() = default;
-  [[nodiscard]] virtual std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const = 0;
+  [[nodiscard]] virtual BatchExecStatus DecodeBatch(
+      std::span<const TextRunnerDecode> decodes,
+      std::vector<TextDecodeStep>* steps_out) const = 0;
   [[nodiscard]] virtual std::size_t MaxWidth() const noexcept { return 0; }
 };
 
 class BatchedAdvanceCapable {
  public:
   virtual ~BatchedAdvanceCapable() = default;
-  virtual void AdvanceBatch(
+  [[nodiscard]] virtual BatchExecStatus AdvanceBatch(
       std::span<const TextRunnerAdvance> advances) const = 0;
   [[nodiscard]] virtual std::size_t MaxWidth() const noexcept { return 0; }
 };
@@ -980,26 +982,17 @@ public:
     /// A planned checkpoint this close to the shared position is cheaper to
     /// use than capturing another one: followers prefill the gap themselves.
     static std::size_t SharedCheckpointSlack() {
-      // MBUFO_SHARED_CHECKPOINT_SLACK overrides (default 4, was 64).
-      static const std::size_t v = [] {
-        const char* e = std::getenv("MBUFO_SHARED_CHECKPOINT_SLACK");
-        const long n = e != nullptr ? std::atol(e) : 4;
-        return n >= 0 ? static_cast<std::size_t>(n) : std::size_t{4};
-      }();
-      return v;
+      // Configured via RuntimeConfig (MBUFO_SHARED_CHECKPOINT_SLACK, default 4).
+      return core::engine::ProcessRuntimeConfig()
+          .scheduler.shared_checkpoint_slack_tokens;
     }
     /// A shared prefix must add at least this many tokens to what a request
     /// can already restore before it waits for a peer or captures an extra
     /// checkpoint for later requests. Shorter gaps cost less to prefill again.
     static std::size_t SharedPrefixMinTokens() {
-      // MBUFO_SHARED_PREFIX_MIN overrides (default 64, was 512): short shared system prompts only pay off when the
-      // checkpoint is cheap, so engines with small state can lower it.
-      static const std::size_t v = [] {
-        const char* e = std::getenv("MBUFO_SHARED_PREFIX_MIN");
-        const long n = e != nullptr ? std::atol(e) : 64;
-        return n >= 1 ? static_cast<std::size_t>(n) : std::size_t{64};
-      }();
-      return v;
+      // Configured via RuntimeConfig (MBUFO_SHARED_PREFIX_MIN, default 64).
+      return core::engine::ProcessRuntimeConfig()
+          .scheduler.shared_prefix_min_tokens;
     }
 
     void PrepareBatchExecution();

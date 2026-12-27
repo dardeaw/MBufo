@@ -172,21 +172,22 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
 }
 
 /// KV options the requested model actually honors, in UI preference order.
-/// GPU chat models accept f16/q8 in their engines; q4/k8v4/k4v8 are
-/// process-global packed grids mapped to q8 by the serve loader, so they are
-/// offered only where that mapping applies. Laguna always stores F16 KV and
-/// DeepSeek's compressed KV is model-fixed; encoders/sidecars have no KV.
+/// DeepSeek V4 / V4.1 use model-fixed MLA compressed KV (only "f16" is accepted
+/// on the wire); Inkling keeps keys >= 8-bit; all other GPU chat engines accept
+/// all five modes. Encoders/sidecars have no KV.
 std::vector<std::string> CatalogKvOptions(const std::string& arch,
                                           bool is_chat_gpu) {
   if (!is_chat_gpu)
     return {};
-  if (arch == "laguna" || arch == "deepseek4" || arch == "deepseek4-dspark") {
+  if (arch == "deepseek4" || arch == "deepseek4-dspark" ||
+      arch == "deepseek41" || arch == "deepseek41-dspark" ||
+      arch == "hy_v4_flash") {
     return {"f16"};
   }
   if (arch == "inkling2") {
-    return {"q8", "k8v4", "k4v8", "f16"};
+    return {"k8v4", "q8", "f16"};
   }
-  return {"q4", "q8", "k8v4", "k4v8", "f16"};
+  return {"k8v4", "q8", "k4v8", "q4", "f16"};
 }
 
 // Strip multi-shard suffix "-00001-of-00004" when deriving a clean model ID.

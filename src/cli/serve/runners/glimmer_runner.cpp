@@ -8,6 +8,7 @@
 #include "src/cli/serve/runners/runner_common.hpp"
 #include "src/cli/serve/runners/glimmer_chat_v15.hpp"
 #include "src/core/crypto/sha256.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/core/image.hpp"
 #include "src/models/glimmer/vision.hpp"
 #include <list>
@@ -67,26 +68,22 @@
 #include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
-#include "src/models/gemma4/engine_adapter.hpp"
+#include "src/models/gemma4/contract_descriptors.hpp"
 #include "src/models/glimmer/draft_backend.hpp"
 #include "src/models/glimmer/engine.hpp"
-#include "src/models/glimmer/engine_adapter.hpp"
+#include "src/models/glimmer/contract_descriptors.hpp"
 #include "src/models/gptoss/engine.hpp"
-#include "src/models/gptoss/engine_adapter.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 #include "src/models/qwen38_flash_next/continuation_adapter.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
-#include "src/models/qwen38_flash_next/engine_adapter.hpp"
 #include "src/models/qwen_reranker/engine.hpp"
 #ifdef MBUFO_ENABLE_NPU
 #include "src/core/compute/npu/npu_graph_models.hpp"
@@ -996,18 +993,10 @@ public:
       glimmer.BeginFeatures(offset, next_position, state.prefill_marks());
       GlimmerSession::TapSink sink;
       sink.layers.assign(tap_ids.begin(), tap_ids.end());
-      // Stage tap rows through pinned memory: a synchronous hipMemcpy into
-      // pageable staging goes through the driver's tiny staging buffer with
-      // a fence per chunk and dominated long-prompt prefill (measured:
-      // spec-on 64K prefill >>10x the spec-off time).
-      struct PinnedGuard {
-        void* p{nullptr};
-        std::size_t elems{0};
-        ~PinnedGuard() {
-          if (p != nullptr)
-            (void)hipFreeHost(p);
-        }
-      } pinned;
+      // Stage tap rows through shared pinned memory copier (avoids driver
+      // pageable-page registration stalling GPU queues on long prefill).
+      hip::PinnedCopier pinned_copier(nullptr, std::size_t{16} << 20);
+      std::vector<float> tap_host;
       sink.fn = [&](std::uint32_t layer, const float* d_rows, std::uint32_t n,
                     std::uint32_t start) {
         glimmer.NoteFeatureStart(start);
@@ -1018,21 +1007,12 @@ public:
           if (sink.layers[slot] != layer)
             continue;
           const std::size_t elems = (hi - lo) * glimmer.hidden();
-          if (elems > pinned.elems) {
-            if (pinned.p != nullptr)
-              (void)hipFreeHost(pinned.p);
-            pinned.elems = elems;
-            pinned.p = nullptr;
-            if (hipHostMalloc(&pinned.p, elems * sizeof(float)) != hipSuccess)
-              throw std::runtime_error("Glimmer DFlash feature capture failed");
-          }
-          if (hipMemcpyAsync(pinned.p, d_rows + (lo - start) * glimmer.hidden(),
-                             elems * sizeof(float), hipMemcpyDeviceToHost,
-                             0) != hipSuccess ||
-              hipStreamSynchronize(0) != hipSuccess)
+          tap_host.resize(elems);
+          if (pinned_copier.ToHost(tap_host.data(),
+                                   d_rows + (lo - start) * glimmer.hidden(),
+                                   elems * sizeof(float)) != hipSuccess)
             throw std::runtime_error("Glimmer DFlash feature capture failed");
-          glimmer.StoreTapRows(slot, lo, hi - lo,
-                               static_cast<const float*>(pinned.p));
+          glimmer.StoreTapRows(slot, lo, hi - lo, tap_host.data());
         }
       };
       if (!glimmer.session().Sync(prefix, &error, &sink, &control)) {
@@ -1447,10 +1427,11 @@ public:
     const GlimmerTextRunner* owner;
     explicit BatchedDecodeImpl(const GlimmerTextRunner* o) : owner(o) {}
     [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 8u; }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (decodes.size() < 2) {
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       }
       // Several resident requests share one draft model, so drafting serializes
       // them (every switch re-primes the draft) and each round wastes a verify
@@ -1460,7 +1441,10 @@ public:
       // one weight read per step like the non-speculative runner.
       if (owner->shared_draft_ != nullptr) {
         std::vector<TextDecodeStep> spec_steps;
-        if (owner->TrySpeculativeBatch(decodes, spec_steps)) return spec_steps;
+        if (owner->TrySpeculativeBatch(decodes, spec_steps)) {
+          *steps_out = std::move(spec_steps);
+          return BatchExecStatus::kExecuted;
+        }
         owner->DemoteSpeculation(decodes);
       }
       std::vector<std::int32_t> pending;
@@ -1501,7 +1485,7 @@ public:
         }
         std::string error;
         if (!GlimmerSession::DecodeBatch(items, &error)) {
-          return SerialDecodeBatch(*owner, decodes);
+          return BatchExecStatus::kRefused;
         }
         for (std::size_t k = 0; k < active.size(); ++k) {
           const std::size_t lane = active[k];
@@ -1514,7 +1498,8 @@ public:
           });
         }
       }
-      return steps;
+      *steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -1526,12 +1511,11 @@ public:
   struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
     const GlimmerTextRunner* owner;
     explicit BatchedAdvanceImpl(const GlimmerTextRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (advances.size() < 2 || owner->shared_draft_ != nullptr ||
           advances.size() > kGlimmerMaxBatchLanes) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<std::int32_t> tokens(advances.size());
       std::vector<GlimmerSession::BatchItem> items;
@@ -1539,16 +1523,13 @@ public:
       for (std::size_t i = 0; i < advances.size(); ++i) {
         if (advances[i].token > static_cast<TextRunnerToken>(
                                     std::numeric_limits<std::int32_t>::max())) {
-          SerialAdvanceBatch(
-              *owner, advances);  // serial path reports the per-lane error
-          return;
+          return BatchExecStatus::kRefused;  // host serial path reports per-lane error
         }
         tokens[i] = static_cast<std::int32_t>(advances[i].token);
         auto& glimmer = RequireGlimmerState(advances[i].state.get());
         for (std::size_t j = 0; j < i; ++j) {
           if (&advances[j].state.get() == &advances[i].state.get()) {
-            SerialAdvanceBatch(*owner, advances);
-            return;
+            return BatchExecStatus::kRefused;
           }
         }
         items.push_back(
@@ -1556,13 +1537,13 @@ public:
       }
       std::string error;
       if (!GlimmerSession::StepBatchExact(items, &error)) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       for (const auto& advance : advances) {
         auto& glimmer = RequireGlimmerState(advance.state.get());
         glimmer.set_position(glimmer.position() + 1);
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 

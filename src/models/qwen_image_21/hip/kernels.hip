@@ -715,6 +715,7 @@ Runtime::Runtime(const Weights& weights)
   try {
     BlasCheck(hipblasCreate(&blas_));
     BlasCheck(hipblasSetStream(blas_, stream_));
+    staging_copier_.SetStream(stream_);
   } catch (...) {
     if (blas_)
       (void)hipblasDestroy(blas_);
@@ -725,12 +726,6 @@ Runtime::Runtime(const Weights& weights)
 
 Runtime::~Runtime() {
   (void)hipStreamSynchronize(stream_);
-  for (std::size_t i = 0; i < staging_.size(); ++i) {
-    if (staging_[i])
-      (void)hipHostFree(staging_[i]);
-    if (staging_done_[i])
-      (void)hipEventDestroy(staging_done_[i]);
-  }
   device_weights_.clear();
   packed_source_ = {};
   packed_input_ = {};
@@ -746,25 +741,7 @@ Runtime::~Runtime() {
 // pages for the transfer; when the host reclaims them, every invalidation
 // evicts this process's GPU queues, and a 64 GB host stalls indefinitely.
 void Runtime::UploadMapped(void* device, const void* host, std::size_t bytes) {
-  constexpr std::size_t kStagingBytes = 64ULL << 20;
-  for (std::size_t i = 0; i < staging_.size(); ++i) {
-    if (!staging_[i])
-      Check(hipHostMalloc(&staging_[i], kStagingBytes, hipHostMallocDefault));
-    if (!staging_done_[i])
-      Check(hipEventCreateWithFlags(&staging_done_[i], hipEventDisableTiming));
-  }
-  auto* target = static_cast<std::byte*>(device);
-  const auto* source = static_cast<const std::byte*>(host);
-  for (std::size_t offset = 0, slot = 0; offset < bytes;
-       offset += kStagingBytes, slot ^= 1U) {
-    const auto chunk = std::min(kStagingBytes, bytes - offset);
-    // The buffer is reused only after its previous copy has completed.
-    Check(hipEventSynchronize(staging_done_[slot]));
-    std::memcpy(staging_[slot], source + offset, chunk);
-    Check(hipMemcpyAsync(target + offset, staging_[slot], chunk,
-                         hipMemcpyHostToDevice, stream_));
-    Check(hipEventRecord(staging_done_[slot], stream_));
-  }
+  Check(staging_copier_.ToDeviceAsync(device, host, bytes));
 }
 
 Matrix Runtime::Raw(std::size_t bytes) {

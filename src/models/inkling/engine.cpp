@@ -27,6 +27,7 @@
 
 #include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/engine/attention_contract.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/parallel.hpp"
 #include "src/models/inkling/kernels/kernels.hpp"
@@ -1252,7 +1253,7 @@ Session::Session(std::shared_ptr<Model> model) : model_(std::move(model)) {}
 
 Session::~Session() {
   if (stream_ != nullptr) (void)hipStreamSynchronize(stream_);
-  if (snap_stage_ != nullptr) (void)hipHostFree(snap_stage_);
+  snap_copier_.reset();
   if (decode_graph_exec_ != nullptr) (void)hipGraphExecDestroy(decode_graph_exec_);
   if (decode_graph_ != nullptr) (void)hipGraphDestroy(decode_graph_);
   for (void* p : k_cache_) {
@@ -1345,7 +1346,9 @@ bool Session::Init(std::string* error_msg) {
     // per-model "q4"/"k8v4" (this model's kv_cache_quant) is the narrower
     // instruction and wins over it. The inkling-only switches below win over
     // both, which is how a pure Q8 run is forced with MBUFO_INKLING_KV_V4=0.
-    if (!kvq_q4) {
+    if (model_->KvValue4Bit().has_value()) {
+      v4 = *model_->KvValue4Bit();
+    } else if (!kvq_q4) {
       if (const char* e = std::getenv("MBUFO_KV_V4")) {
         v4 = (e[0] == '1');
       }
@@ -5040,29 +5043,15 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
       3ULL * std::max(kv_dim, h) * 3ULL * sizeof(float);
   const std::size_t needed_stage =
       std::max({max_plane_k, max_plane_v, max_sconv, std::size_t{4096}});
-  if (snap_stage_bytes_ < needed_stage) {
-    if (snap_stage_ != nullptr) {
-      (void)hipHostFree(snap_stage_);
-      snap_stage_ = nullptr;
-      snap_stage_bytes_ = 0;
-    }
-    if (!Check(hipHostMalloc(&snap_stage_, needed_stage, hipHostMallocDefault),
-               error_msg, "snap stage alloc")) {
-      return nullptr;
-    }
-    snap_stage_bytes_ = needed_stage;
+  if (snap_copier_ == nullptr) {
+    snap_copier_ = std::make_unique<mbufo::hip::PinnedCopier>(
+        stream_, std::min(needed_stage, std::size_t{16} << 20));
   }
   auto copy_d2h = [&](void* dst_vec_data, const void* src_dev, std::size_t bytes,
                       const char* what) -> bool {
     if (bytes == 0) return true;
-    if (!Check(hipMemcpyAsync(snap_stage_, src_dev, bytes,
-                              hipMemcpyDeviceToHost, stream_),
-               error_msg, what) ||
-        !Check(hipStreamSynchronize(stream_), error_msg, what)) {
-      return false;
-    }
-    std::memcpy(dst_vec_data, snap_stage_, bytes);
-    return true;
+    return Check(snap_copier_->ToHost(dst_vec_data, src_dev, bytes),
+                 error_msg, what);
   };
   auto copy_plane = [&](std::size_t plane_idx, std::size_t valid_rows) -> bool {
     const std::size_t kb = valid_rows * kv_row_stride_k_;

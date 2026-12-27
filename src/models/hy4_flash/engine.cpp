@@ -4,6 +4,7 @@
 #include <limits>
 
 #include "src/core/speculative/draft_plan.hpp"
+#include "src/core/speculative/draft_registry.hpp"
 
 namespace mbufo::models::hy4_flash {
 
@@ -326,6 +327,29 @@ std::vector<mbufo::speculative::DraftProposal> DflyDraftBackend::ProposeBatch(
   }
   return proposals;
 }
+
+namespace {
+
+bool RegisterHy4DflyDraftBackend() {
+  mbufo::speculative::RegisterDraftBackend(
+      mbufo::speculative::DraftBackendInfo{
+          .name = "hy4-dfly",
+          .description =
+              "Hy4-Flash DFly2/2.1 draft backend (zero extra KV; shares target "
+              "sparse MLA KV and indexer selections)",
+          .requires_target_model = false,
+          .requires_session = false,
+      },
+      [](const mbufo::speculative::DraftBackendRequest&,
+         std::string*) -> std::unique_ptr<mbufo::speculative::IDraftBackend> {
+        return std::make_unique<DflyDraftBackend>();
+      });
+  return true;
+}
+
+const bool kHy4DflyDraftRegistered = RegisterHy4DflyDraftBackend();
+
+}  // namespace
 
 
 bool EngramTable::LookupRows(std::uint32_t /*layer_id*/,

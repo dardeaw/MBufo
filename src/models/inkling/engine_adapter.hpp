@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "src/core/engine/attention_contract.hpp"
+#include "src/models/inkling/contract_descriptors.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include "src/core/engine/moe_contract.hpp"
 #include "src/models/inkling/engine.hpp"
@@ -72,11 +73,6 @@ class InklingEngineModel final : public core::engine::EngineModel,
   std::shared_ptr<Model> model_;
 };
 
-[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
-[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
-[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
-[[nodiscard]] core::engine::MoeGeometry DescribeMoeGeometry(const Model& model);
-[[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
 
 }  // namespace mbufo::models::inkling
 

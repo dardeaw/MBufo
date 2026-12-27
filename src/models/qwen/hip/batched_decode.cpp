@@ -844,18 +844,21 @@ QwenGpuExecutor::ForwardVerificationBatch(
             // item offset is the scalar base both kernels dereference.
             const std::uint32_t* d_item_pos =
                 scratch.decode.prompt_tokens.data() + offsets[index];
-            const std::size_t blocked_layer_bytes =
-                state_arena.BlockedKvLayerBytes();
             std::uint8_t* blocked_k = state_arena.d_attention_kv_blocked_k +
-                static_cast<std::size_t>(attention_layer) * blocked_layer_bytes;
+                static_cast<std::size_t>(attention_layer) *
+                    state_arena.BlockedKvLayerBytesK();
             std::uint8_t* blocked_v = state_arena.d_attention_kv_blocked_v +
-                static_cast<std::size_t>(attention_layer) * blocked_layer_bytes;
+                static_cast<std::size_t>(attention_layer) *
+                    state_arena.BlockedKvLayerBytesV();
             WriteQwenBlockedKv(
                 scratch.attention.k.data() + offset * kv_size,
                 scratch.attention.v.data() + offset * kv_size, blocked_k,
                 blocked_v, static_cast<std::uint32_t>(sequence_size),
                 config.num_key_value_heads, config.head_dim, d_item_pos,
-                arena_.stream);
+                arena_.stream, coordinator.policy_.KeyBlockBytes(),
+                coordinator.policy_.ValueBlockBytes(),
+                coordinator.policy_.KeyRange(),
+                coordinator.policy_.ValueRange());
             ReadQwenBlockedAttention(
                 scratch.attention.q.data() + offset * attention_size, blocked_k,
                 blocked_v, scratch.ssm.gate.data() + offset * attention_size,
@@ -868,7 +871,9 @@ QwenGpuExecutor::ForwardVerificationBatch(
                 blocked_splitk ? 8 * detail::DecodeAttentionScratchElements(
                                          config.num_attention_heads, config.head_dim) *
                                      sizeof(float)
-                               : 0);
+                               : 0,
+                coordinator.policy_.KeyBlockBytes(),
+                coordinator.policy_.ValueBlockBytes());
           } else {
             // Exact verification projections do not use weight dequantization
             // scratch. Reuse it for independent split-K rows without allocating

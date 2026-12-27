@@ -392,7 +392,11 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       const ChatRequest& request) const override {
     const bool has_images = std::ranges::any_of(
         request.messages, [](const auto& m) { return !m.images.empty(); });
-    if (!has_images) return std::nullopt;
+    if (!has_images) {
+      auto tokens = RenderAndTokenize(request);
+      if (!tokens) return std::nullopt;
+      return TextPreparedPrompt{std::move(*tokens), {}, 0};
+    }
     if (!model_->HasVision()) {
       throw std::invalid_argument(
           "image input requires mmproj-Hy4-flash-bf16.gguf");
@@ -538,13 +542,22 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         .max_tokens = max_tokens,
         .sampler = sampler,
     };
-    auto steps = batched_decode_.DecodeBatch({&req, 1});
+    std::vector<TextDecodeStep> steps;
+    const auto status = batched_decode_.DecodeBatch({&req, 1}, &steps);
+    if (status != core::engine::BatchExecStatus::kExecuted || steps.empty()) {
+      throw std::runtime_error("Hy4-Flash DecodeBatch failed");
+    }
     return std::move(steps.front());
   }
 
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireHy4State(state).position();
+  }
+
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
+      const override {
+    return sampling::JsonConstraint::ToolFormat::kJson;
   }
 
   [[nodiscard]] std::optional<core::engine::AttentionDeclaration>
@@ -581,10 +594,13 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return static_cast<std::size_t>(hy4::Model::kVecMax);
     }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
-      std::vector<TextDecodeStep> results(decodes.size());
-      if (decodes.empty()) return results;
+    [[nodiscard]] core::engine::BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
+      if (steps_out == nullptr) return core::engine::BatchExecStatus::kRefused;
+      steps_out->assign(decodes.size(), TextDecodeStep{});
+      auto& results = *steps_out;
+      if (decodes.empty()) return core::engine::BatchExecStatus::kExecuted;
       const std::size_t n = decodes.size();
       const TextExecutionPlan plan{
           .kind = n > 1 ? TextExecutionPlanKind::kBatched
@@ -602,7 +618,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
             results[i].selections.push_back(std::move(sel));
           }
         }
-        return results;
+        return core::engine::BatchExecStatus::kExecuted;
       }
 
       const std::uint32_t max_draft = owner_.model_->MaxDraftTokens();
@@ -738,7 +754,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         out.draft_accepted_tokens = n_acc;
         st.session().Keep(keep);
       }
-      return results;
+      return core::engine::BatchExecStatus::kExecuted;
     }
 
    private:
@@ -752,9 +768,9 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return static_cast<std::size_t>(hy4::Model::kVecMax);
     }
-    void AdvanceBatch(
+    [[nodiscard]] core::engine::BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
-      if (advances.empty()) return;
+      if (advances.empty()) return core::engine::BatchExecStatus::kExecuted;
       std::vector<hy4::Session*> sessions(advances.size());
       std::vector<std::int32_t> toks(advances.size());
       std::vector<std::span<const std::int32_t>> spans(advances.size());
@@ -766,13 +782,14 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       }
       std::string err;
       if (!hy4::Session::DecodeBatch(sessions, spans, &err)) {
-        throw std::runtime_error("Hy4-Flash AdvanceBatch failed: " + err);
+        return core::engine::BatchExecStatus::kError;
       }
       for (std::size_t i = 0; i < advances.size(); ++i) {
         auto& st = RequireHy4State(advances[i].state.get());
         st.set_position(st.position() + 1);
         st.clear_pending_anchor();
       }
+      return core::engine::BatchExecStatus::kExecuted;
     }
 
    private:

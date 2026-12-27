@@ -25,6 +25,10 @@
 #include "src/models/inkling/weights.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 
+namespace mbufo::hip {
+class PinnedCopier;
+}
+
 namespace mbufo::models::inkling {
 
 /// Shared decode-attention kernel for this engine (F16/Q8 split-K
@@ -40,6 +44,9 @@ struct ModelOptions {
   // field) rather than a mapped default. Lets the session tell "default
   // q8" apart from an explicit q4-family request that arrived as "q8".
   bool kv_cache_quant_supplied = false;
+  // Explicit 4-bit value grid selection (replaces process-global MBUFO_KV_V4
+  // propagation from ResolveArchKv; nullopt keeps standalone env fallback).
+  std::optional<bool> kv_value_4bit;
   std::string vision_model_path;
   std::string dspark_model_path;
 };
@@ -83,6 +90,9 @@ class Model final : public std::enable_shared_from_this<Model>,
   }
   [[nodiscard]] bool KvCacheQuantSupplied() const noexcept {
     return options_.kv_cache_quant_supplied;
+  }
+  [[nodiscard]] std::optional<bool> KvValue4Bit() const noexcept {
+    return options_.kv_value_4bit;
   }
   [[nodiscard]] std::string ModelName() const;
   [[nodiscard]] const ModelWeights& weights() const noexcept {
@@ -579,8 +589,7 @@ private:
   std::vector<void*> sconv_bk_v_;
   std::vector<void*> sconv_bk_pa_;
   std::vector<void*> sconv_bk_pm_;
-  mutable void* snap_stage_{nullptr};
-  mutable std::size_t snap_stage_bytes_{0};
+  mutable std::unique_ptr<mbufo::hip::PinnedCopier> snap_copier_;
 
   friend class Model;
 };

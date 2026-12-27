@@ -4,6 +4,7 @@
 #include <cstdint>
 #include "src/core/engine/device_memory_owner.hpp"
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -24,6 +25,9 @@ struct ModelOptions {
   // blocked_kv::QuantizeKvRows and served back through the shared
   // blocked_kv::DequantizeKvRows into the exact sink/window kernel).
   std::string kv_cache_quant = "f16";
+  // Explicit 4-bit key/value grid flags (replaces legacy env globals).
+  std::optional<bool> kv_key_4bit;
+  std::optional<bool> kv_value_4bit;
 };
 
 class Session;

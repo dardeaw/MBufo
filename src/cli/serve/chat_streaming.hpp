@@ -654,8 +654,10 @@ public:
       const auto arguments =
           call.partial_arguments.value_or(ArgumentsJson(call.arguments));
       const bool added = index == calls_.size();
-      if (added)
-        calls_.push_back({call.id, call.name, {}, false});
+      if (added) {
+        const std::string id = call.id.empty() ? RandomId("call_") : call.id;
+        calls_.push_back({id, call.name, {}, false});
+      }
       auto& previous = calls_[index];
       if (previous.name != call.name ||
           !arguments.starts_with(previous.arguments)) {

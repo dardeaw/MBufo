@@ -523,17 +523,19 @@ void QwenGpuExecutor::ForwardPromptRows(
           // here for later blocked decode reads. Both branches leave the final
           // rows in lane_k/d_v.
           if (policy_.UsesBlockedAttentionKv()) {
-            const std::size_t blocked_layer_bytes = kv.BlockedKvLayerBytes();
             WriteQwenBlockedKv(lane_k, lane_v,
                                kv.d_attention_kv_blocked_k +
                                    static_cast<std::size_t>(attn_layer_idx) *
-                                       blocked_layer_bytes,
+                                       kv.BlockedKvLayerBytesK(),
                                kv.d_attention_kv_blocked_v +
                                    static_cast<std::size_t>(attn_layer_idx) *
-                                       blocked_layer_bytes,
+                                       kv.BlockedKvLayerBytesV(),
                                static_cast<std::uint32_t>(batch_size),
                                config.num_key_value_heads, config.head_dim,
-                               kv.d_blocked_pos, arena_.stream);
+                               kv.d_blocked_pos, arena_.stream,
+                               policy_.KeyBlockBytes(),
+                               policy_.ValueBlockBytes(), policy_.KeyRange(),
+                               policy_.ValueRange());
           }
 
           const std::size_t visible_context =

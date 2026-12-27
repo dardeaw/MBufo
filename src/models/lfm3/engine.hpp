@@ -5,6 +5,7 @@
 
 #include "src/core/engine/device_memory_owner.hpp"
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -28,9 +29,11 @@ DecodeKernel();
 
 struct ModelOptions {
   std::uint32_t max_context = 8192;
-  /// KV cache format: "f16" (this runtime's only path; q8 KV lands with the
-  /// shared dispatcher wiring).
+  /// KV cache format: "f16" or "q8" (with optional 4-bit K/V overrides below).
   std::string kv_cache_quant = "f16";
+  /// Explicit per-side 4-bit KV grid switches (used when kv_cache_quant == "q8").
+  std::optional<bool> kv_key_4bit;
+  std::optional<bool> kv_value_4bit;
   /// Optional mmproj vision sidecar (GPU vision). Empty = text-only.
   std::string vision_model_path;
 };

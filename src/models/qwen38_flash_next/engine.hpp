@@ -66,6 +66,10 @@ struct ModelOptions {
   /// KV cache precision: "f16" (default) or "q8" (per-32-element block
   /// symmetric INT8).
   std::string kv_cache_quant = "f16";
+  /// Explicit 4-bit key/value grid selection (preferred over process-global
+  /// MBUFO_KV_Q4 / MBUFO_KV_V4 env vars; nullopt keeps standalone env fallback).
+  std::optional<bool> kv_key_4bit;
+  std::optional<bool> kv_value_4bit;
   /// Static YaRN scaling, derived by the caller (serve, bench) from the
   /// requested context via `RopeScalingForContext`. Empty leaves the
   /// artifact's own setting, which is always off: no GGUF metadata key sets

@@ -130,6 +130,9 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 
 core::engine::KvSupport DescribeKvSupport() {
   core::engine::KvSupport kv;
+  // Keys stay 8-bit minimum: post-RoPE outliers need 8-bit range and inkling's
+  // private StoreKvQ8ByPos / AttentionPrefillQ8 take BlockedKvQ8View.
+  // Explicit k4v8/q4 requests are rejected by ResolveArchKv().
   kv.native_modes = core::engine::kKvBaseline;
   kv.default_fallback = core::engine::KvMode::kK8V4;
   return kv;

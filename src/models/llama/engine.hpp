@@ -5,6 +5,7 @@
 #include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -23,6 +24,9 @@ struct ModelOptions {
   // INT8 layout, post-RoPE per-32-block scale, served by the shared
   // attention dispatcher: Split-K-128 decode, scalar prefill).
   std::string kv_cache_quant = "f16";
+  // Explicit 4-bit key/value grid flags (replaces legacy env globals).
+  std::optional<bool> kv_key_4bit;
+  std::optional<bool> kv_value_4bit;
 };
 
 class Session;

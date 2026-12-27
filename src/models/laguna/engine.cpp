@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "src/core/compute/attention/blocked_kv.hpp"
 #include "src/core/compute/attention/flash_sink.hpp"
 #include "src/core/compute/attention/flash_wmma_gqa.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
@@ -505,7 +506,12 @@ Session::~Session() {
   if (stream_ != nullptr) (void)hipStreamSynchronize(stream_);
   for (void* p : k_cache_) if (p != nullptr) (void)hipFree(p);
   for (void* p : v_cache_) if (p != nullptr) (void)hipFree(p);
+  for (std::uint8_t* p : k_bk_) if (p != nullptr) (void)hipFree(p);
+  for (std::uint8_t* p : v_bv_) if (p != nullptr) (void)hipFree(p);
   auto free_p = [](auto* p) { if (p != nullptr) (void)hipFree(p); };
+  free_p(stage_k_);
+  free_p(stage_v_);
+  free_p(d_pos_);
   free_p(d_tokens_);
   free_p(d_argmax_);
   free_p(d_hidden_);
@@ -549,15 +555,53 @@ bool Session::Init(std::string* error_msg) {
   }
   const auto& cfg = model_->weights_->config;
   const std::size_t ctx = model_->MaxContext();
-  const std::size_t kv_bytes =
-      ctx * cfg.num_kv_heads * cfg.head_dim * sizeof(__half);
+  const std::size_t kv_dim_sz = static_cast<std::size_t>(cfg.num_kv_heads) * cfg.head_dim;
+  const std::size_t kv_bytes = ctx * kv_dim_sz * sizeof(__half);
 
-  k_cache_.resize(cfg.num_layers, nullptr);
-  v_cache_.resize(cfg.num_layers, nullptr);
-  for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
-    if (!Check(hipMalloc(&k_cache_[l], kv_bytes), error_msg, "k_cache alloc") ||
-        !Check(hipMalloc(&v_cache_[l], kv_bytes), error_msg, "v_cache alloc")) {
+  kv_blocked_ = (model_->options_.kv_cache_quant == "q8");
+  kv_key_4bit_ = kv_blocked_ && model_->options_.kv_key_4bit.value_or(false);
+  kv_value_4bit_ = kv_blocked_ && model_->options_.kv_value_4bit.value_or(false);
+  k_bb_ = kv_key_4bit_ ? 18U : 34U;
+  v_bb_ = kv_value_4bit_ ? 18U : 34U;
+
+  if (kv_blocked_) {
+    if (cfg.head_dim % 32U != 0U) {
+      if (error_msg != nullptr) {
+        *error_msg = "laguna blocked KV requires head_dim to be a multiple of 32";
+      }
       return false;
+    }
+    const std::size_t rb_k = core::compute::blocked_kv::KvBlockedRowBytes(
+        static_cast<std::uint32_t>(kv_dim_sz), k_bb_);
+    const std::size_t rb_v = core::compute::blocked_kv::KvBlockedRowBytes(
+        static_cast<std::uint32_t>(kv_dim_sz), v_bb_);
+    k_bk_.resize(cfg.num_layers, nullptr);
+    v_bv_.resize(cfg.num_layers, nullptr);
+    for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+      if (!Check(hipMalloc(reinterpret_cast<void**>(&k_bk_[l]), ctx * rb_k),
+                 error_msg, "k_bk alloc") ||
+          !Check(hipMalloc(reinterpret_cast<void**>(&v_bv_[l]), ctx * rb_v),
+                 error_msg, "v_bv alloc")) {
+        return false;
+      }
+    }
+    if (!Check(hipMalloc(reinterpret_cast<void**>(&stage_k_), kv_bytes),
+               error_msg, "stage_k alloc") ||
+        !Check(hipMalloc(reinterpret_cast<void**>(&stage_v_), kv_bytes),
+               error_msg, "stage_v alloc") ||
+        !Check(hipMalloc(reinterpret_cast<void**>(&d_pos_),
+                         sizeof(std::uint32_t)),
+               error_msg, "d_pos alloc")) {
+      return false;
+    }
+  } else {
+    k_cache_.resize(cfg.num_layers, nullptr);
+    v_cache_.resize(cfg.num_layers, nullptr);
+    for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+      if (!Check(hipMalloc(&k_cache_[l], kv_bytes), error_msg, "k_cache alloc") ||
+          !Check(hipMalloc(&v_cache_[l], kv_bytes), error_msg, "v_cache alloc")) {
+        return false;
+      }
     }
   }
 
@@ -709,6 +753,13 @@ bool Session::EnqueueForward(std::span<const std::int32_t> tokens,
                     d_tokens_, d_hidden_, n, h, stream);
 
   const float attn_scale = 1.0F / std::sqrt(static_cast<float>(cfg.head_dim));
+  if (kv_blocked_) {
+    if (!Check(hipMemcpyAsync(d_pos_, &start_pos, sizeof(start_pos),
+                              hipMemcpyHostToDevice, stream),
+               error_msg, "copy d_pos")) {
+      return false;
+    }
+  }
 
   for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
     const auto& lw = w.layers[l];
@@ -738,10 +789,32 @@ bool Session::EnqueueForward(std::span<const std::int32_t> tokens,
                            cfg.yarn_beta_fast, cfg.yarn_beta_slow,
                            cfg.yarn_attn_factor, stream);
 
-    auto* kc = static_cast<__half*>(k_cache_[l]);
-    auto* vc = static_cast<__half*>(v_cache_[l]);
-    kernels::StoreKvF16(d_k_, d_v_, kc, vc, n, start_pos, cfg.num_kv_heads,
-                        cfg.head_dim, stream);
+    __half* kc = nullptr;
+    __half* vc = nullptr;
+    if (kv_blocked_) {
+      namespace blocked = core::compute::blocked_kv;
+      const float k_range = kv_key_4bit_ ? 7.0F : 127.0F;
+      const float v_range = kv_value_4bit_ ? 7.0F : 127.0F;
+      blocked::QuantizeKvRows(d_k_, kv_dim, cfg.head_dim, k_bk_[l], kv_dim,
+                              cfg.num_kv_heads, cfg.head_dim, n,
+                              blocked::KvCodec::kQ8, k_range, k_bb_, d_pos_,
+                              stream);
+      blocked::QuantizeKvRows(d_v_, kv_dim, cfg.head_dim, v_bv_[l], kv_dim,
+                              cfg.num_kv_heads, cfg.head_dim, n,
+                              blocked::KvCodec::kQ8, v_range, v_bb_, d_pos_,
+                              stream);
+      const std::uint32_t kv_len = start_pos + n;
+      (void)blocked::DequantizeKvRows(
+          k_bk_[l], stage_k_, v_bv_[l], stage_v_, kv_len * cfg.num_kv_heads,
+          cfg.head_dim, k_bb_, v_bb_, blocked::KvCodec::kQ8, stream);
+      kc = stage_k_;
+      vc = stage_v_;
+    } else {
+      kc = static_cast<__half*>(k_cache_[l]);
+      vc = static_cast<__half*>(v_cache_[l]);
+      kernels::StoreKvF16(d_k_, d_v_, kc, vc, n, start_pos, cfg.num_kv_heads,
+                          cfg.head_dim, stream);
+    }
 
     const std::uint32_t swa = lw.is_swa ? cfg.sliding_window : 0U;
     if (n == 1) {
@@ -1016,8 +1089,22 @@ struct SnapshotHeader {
 };
 static_assert(sizeof(SnapshotHeader) == 32);
 
-std::uint32_t KvRowBytes(const LagunaConfig& c) {
-  return static_cast<std::uint32_t>(c.num_kv_heads * c.head_dim * sizeof(__half));
+std::uint32_t SnapKvTag(const ModelOptions& opts) {
+  if (opts.kv_cache_quant != "q8") return 0u;
+  const bool k4 = opts.kv_key_4bit.value_or(false);
+  const bool v4 = opts.kv_value_4bit.value_or(false);
+  if (k4 && v4) return 4u;
+  if (k4) return 3u;
+  if (v4) return 2u;
+  return 1u;
+}
+
+std::uint32_t KvRowBytesSide(const LagunaConfig& c, bool blocked, bool is_4bit) {
+  const std::uint32_t kv_dim = c.num_kv_heads * c.head_dim;
+  return blocked
+             ? static_cast<std::uint32_t>(core::compute::blocked_kv::KvBlockedRowBytes(
+                   kv_dim, is_4bit ? 18U : 34U))
+             : static_cast<std::uint32_t>(kv_dim * sizeof(__half));
 }
 
 bool SnapFail(std::string* error_msg, const char* what) {
@@ -1031,8 +1118,10 @@ bool SnapFail(std::string* error_msg, const char* what) {
 std::size_t Session::SnapshotPayloadBytes() const noexcept {
   if (history_.empty() || host_logits_.empty()) return 0;
   const auto& c = model_->weights_->config;
+  const std::uint32_t rb_k = KvRowBytesSide(c, kv_blocked_, kv_key_4bit_);
+  const std::uint32_t rb_v = KvRowBytesSide(c, kv_blocked_, kv_value_4bit_);
   return sizeof(SnapshotHeader) + history_.size() * sizeof(std::int32_t) + host_logits_.size() * sizeof(float) +
-         static_cast<std::size_t>(c.num_layers) * 2 * history_.size() * KvRowBytes(c);
+         static_cast<std::size_t>(c.num_layers) * history_.size() * (rb_k + rb_v);
 }
 
 bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* error_msg) const {
@@ -1040,11 +1129,13 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   if (total == 0) return SnapFail(error_msg, "session has no computed state to snapshot");
   if (destination.size() != total) return SnapFail(error_msg, "snapshot destination has the wrong size");
   const auto& c = model_->weights_->config;
-  const std::uint32_t rb = KvRowBytes(c);
+  const std::uint32_t rb_k = KvRowBytesSide(c, kv_blocked_, kv_key_4bit_);
+  const std::uint32_t rb_v = KvRowBytesSide(c, kv_blocked_, kv_value_4bit_);
   const std::uint32_t length = static_cast<std::uint32_t>(history_.size());
   if (stream_ != nullptr && hipStreamSynchronize(stream_) != hipSuccess) return SnapFail(error_msg, "snapshot stream sync failed");
-  const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, length, c.num_layers, rb,
-                              static_cast<std::uint32_t>(host_logits_.size()), 0, 0};
+  const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, length, c.num_layers, rb_k,
+                              static_cast<std::uint32_t>(host_logits_.size()),
+                              SnapKvTag(model_->options_), rb_v};
   std::uint8_t* out = destination.data();
   std::memcpy(out, &header, sizeof(header));
   out += sizeof(header);
@@ -1052,33 +1143,41 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   out += history_.size() * sizeof(std::int32_t);
   std::memcpy(out, host_logits_.data(), host_logits_.size() * sizeof(float));
   out += host_logits_.size() * sizeof(float);
-  const std::size_t bytes = static_cast<std::size_t>(length) * rb;
+  const std::size_t bytes_k = static_cast<std::size_t>(length) * rb_k;
+  const std::size_t bytes_v = static_cast<std::size_t>(length) * rb_v;
   hip::PinnedCopier copier(stream_);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (copier.ToHost(out, k_cache_[il], bytes) != hipSuccess)
+    const void* k = kv_blocked_ ? static_cast<const void*>(k_bk_[il]) : k_cache_[il];
+    const void* v = kv_blocked_ ? static_cast<const void*>(v_bv_[il]) : v_cache_[il];
+    if (copier.ToHost(out, k, bytes_k) != hipSuccess)
       return SnapFail(error_msg, "snapshot K copy failed");
-    out += bytes;
-    if (copier.ToHost(out, v_cache_[il], bytes) != hipSuccess)
+    out += bytes_k;
+    if (copier.ToHost(out, v, bytes_v) != hipSuccess)
       return SnapFail(error_msg, "snapshot V copy failed");
-    out += bytes;
+    out += bytes_v;
   }
   return true;
 }
 
 bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::string* error_msg) {
   const auto& c = model_->weights_->config;
-  const std::uint32_t rb = KvRowBytes(c);
+  const std::uint32_t tag = SnapKvTag(model_->options_);
+  const std::uint32_t rb_k = KvRowBytesSide(c, kv_blocked_, kv_key_4bit_);
+  const std::uint32_t rb_v = KvRowBytesSide(c, kv_blocked_, kv_value_4bit_);
   SnapshotHeader h{};
   if (payload.size() < sizeof(h)) return SnapFail(error_msg, "snapshot payload is truncated");
   std::memcpy(&h, payload.data(), sizeof(h));
   if (h.magic != kSnapshotMagic || h.version != kSnapshotVersion) return SnapFail(error_msg, "snapshot has a bad header");
-  if (h.layers != c.num_layers || h.row_bytes != rb) return SnapFail(error_msg, "snapshot does not match this model");
+  if (h.layers != c.num_layers || h.row_bytes != rb_k || h.reserved0 != tag ||
+      (h.reserved1 != 0 && h.reserved1 != rb_v))
+    return SnapFail(error_msg, "snapshot does not match this model or KV format");
   if (h.length == 0 || h.length > model_->MaxContext() || h.vocab != c.vocab_size)
     return SnapFail(error_msg, "snapshot length or vocabulary is out of range");
-  const std::size_t bytes = static_cast<std::size_t>(h.length) * rb;
+  const std::size_t bytes_k = static_cast<std::size_t>(h.length) * rb_k;
+  const std::size_t bytes_v = static_cast<std::size_t>(h.length) * rb_v;
   const std::size_t expected = sizeof(h) + static_cast<std::size_t>(h.length) * sizeof(std::int32_t) +
                                static_cast<std::size_t>(h.vocab) * sizeof(float) +
-                               static_cast<std::size_t>(c.num_layers) * 2 * bytes;
+                               static_cast<std::size_t>(c.num_layers) * (bytes_k + bytes_v);
   if (payload.size() != expected) return SnapFail(error_msg, "snapshot payload has the wrong size");
   const std::uint8_t* in = payload.data() + sizeof(h);
   std::vector<std::int32_t> history(h.length);
@@ -1091,12 +1190,14 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   history_.clear();  // a failed copy must not leave a session that looks valid at its old length
   hip::PinnedCopier copier(stream_);
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
-    if (copier.ToDevice(k_cache_[il], in, bytes) != hipSuccess)
+    void* k = kv_blocked_ ? static_cast<void*>(k_bk_[il]) : k_cache_[il];
+    void* v = kv_blocked_ ? static_cast<void*>(v_bv_[il]) : v_cache_[il];
+    if (copier.ToDevice(k, in, bytes_k) != hipSuccess)
       return SnapFail(error_msg, "restore K copy failed");
-    in += bytes;
-    if (copier.ToDevice(v_cache_[il], in, bytes) != hipSuccess)
+    in += bytes_k;
+    if (copier.ToDevice(v, in, bytes_v) != hipSuccess)
       return SnapFail(error_msg, "restore V copy failed");
-    in += bytes;
+    in += bytes_v;
   }
   host_logits_ = std::move(logits);
   history_ = std::move(history);

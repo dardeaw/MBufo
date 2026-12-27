@@ -243,10 +243,11 @@ public:
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
     }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (!owner->spec_ || decodes.size() < 2)
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       const std::size_t n = decodes.size();
       std::vector<TextDecodeStep> steps(n);
       std::vector<sampling::SamplerState> working;
@@ -312,7 +313,8 @@ public:
       }
       for (std::size_t i = 0; i < n; ++i)
         decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
-      return steps;
+      *steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -378,12 +380,11 @@ public:
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
     }
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       constexpr auto kMax = static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
       if (advances.size() < 2 || advances.size() > kMax) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<NemoState*> states;
       std::vector<nc::Session*> sessions;
@@ -408,7 +409,7 @@ public:
           fail(a);
         }
       }
-      if (sessions.empty()) return;
+      if (sessions.empty()) return BatchExecStatus::kExecuted;
       try {
         const std::lock_guard lock(owner->owner_->mutex);
         auto& e = owner->owner_->engine();
@@ -420,9 +421,10 @@ public:
           if (failures[i] == nullptr) throw;
           *failures[i] = std::current_exception();
         }
-        return;
+        return BatchExecStatus::kError;
       }
       for (auto* st : states) st->has_logits = true;
+      return BatchExecStatus::kExecuted;
     }
   };
   struct CooperativeImpl final : public CooperativePrefillCapable {
@@ -537,7 +539,7 @@ public:
   }
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
-    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kUnknown);
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kNemoChonk);
   }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"", "", {}};
@@ -1166,10 +1168,17 @@ std::shared_ptr<TextModelRunner> MakeNemoChonkRunner(
     const std::string& model_path, std::uint32_t max_context,
     std::string* error, const std::string& mtp_model_path,
     std::uint32_t max_drafts, std::uint32_t min_drafts,
-    const std::string& vision_model_path) {
+    const std::string& vision_model_path, const std::string& kv_cache_quant,
+    bool kv_key_4bit, bool kv_value_4bit) {
   try {
     std::string why;
-    auto engine = nc::Engine::Load(model_path, max_context, &why, mtp_model_path);
+    nc::Engine::KvOptions kv_opts{
+        .mode = kv_cache_quant,
+        .key_4bit = kv_key_4bit,
+        .value_4bit = kv_value_4bit,
+    };
+    auto engine = nc::Engine::Load(model_path, max_context, &why,
+                                   mtp_model_path, {}, kv_opts);
     if (engine == nullptr) {
       SetError(error, "nemochonk: " + why);
       return nullptr;
@@ -1202,12 +1211,8 @@ std::shared_ptr<TextModelRunner> MakeNemoChonkRunner(
 
 core::engine::KvSupport DescribeNemoChonkKvSupport() {
   core::engine::KvSupport kv;
-  kv.native_modes = core::engine::KvMode::kF16;
-  kv.default_fallback = core::engine::KvMode::kF16;
-  kv.fallback_reason =
-      "nemochonk indexed sparse MQA KV cache currently supports F16 only";
-  kv.baseline_gap_reason =
-      "nemochonk sparse MQA/GDP currently supports F16 only (B-1 tiering TBD)";
+  kv.native_modes = core::engine::kKvAllFive;
+  kv.default_fallback = core::engine::KvMode::kK8V4;
   return kv;
 }
 

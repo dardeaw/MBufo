@@ -11,6 +11,7 @@
 #include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/models/inkling/dspark.hpp"
+#include "src/core/hip/pinned_copy.hpp"
 #include "src/models/inkling/kernels/kernels.hpp"
 #include "src/models/inkling/stream_wait.hpp"
 
@@ -1186,12 +1187,10 @@ struct DsparkSession::Impl {
   std::array<__half*, DsparkModel::kNumLayers> eagle_k_self{};
   std::array<__half*, DsparkModel::kNumLayers> eagle_v_self{};
 
-  void* snap_stage{nullptr};
-  std::size_t snap_stage_bytes{0};
+  std::unique_ptr<mbufo::hip::PinnedCopier> snap_copier;
 
   ~Impl() {
-    if (snap_stage != nullptr)
-      (void)hipHostFree(snap_stage);
+    snap_copier.reset();
     for (void* p : allocs) {
       if (p != nullptr)
         (void)hipFree(p);
@@ -2292,31 +2291,16 @@ bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
                                    : 0;
   const std::size_t mk_bytes = mk_elems * sizeof(float);
   const std::size_t max_bytes = std::max(kv_bytes, mk_bytes);
-  if (max_bytes > 0 && im.snap_stage_bytes < max_bytes) {
-    if (im.snap_stage != nullptr) {
-      (void)hipHostFree(im.snap_stage);
-      im.snap_stage = nullptr;
-      im.snap_stage_bytes = 0;
-    }
-    if (!CheckHip(
-            hipHostMalloc(&im.snap_stage, max_bytes, hipHostMallocDefault),
-            error_msg, "dspark snap stage")) {
-      return false;
-    }
-    im.snap_stage_bytes = max_bytes;
+  if (max_bytes > 0 && im.snap_copier == nullptr) {
+    im.snap_copier = std::make_unique<mbufo::hip::PinnedCopier>(
+        im.stream, std::min(max_bytes, std::size_t{16} << 20));
   }
   auto copy_d2h = [&](void* dst_vec_data, const void* src_dev,
                       std::size_t bytes, const char* what) -> bool {
     if (bytes == 0)
       return true;
-    if (!CheckHip(hipMemcpyAsync(im.snap_stage, src_dev, bytes,
-                                 hipMemcpyDeviceToHost, im.stream),
-                  error_msg, what) ||
-        !CheckHip(hipStreamSynchronize(im.stream), error_msg, what)) {
-      return false;
-    }
-    std::memcpy(dst_vec_data, im.snap_stage, bytes);
-    return true;
+    return CheckHip(im.snap_copier->ToHost(dst_vec_data, src_dev, bytes),
+                    error_msg, what);
   };
   for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
     out->k_ctx[i].resize(kv_elems);

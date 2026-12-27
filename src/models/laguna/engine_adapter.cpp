@@ -148,10 +148,8 @@ core::engine::AttentionKernelInfo DescribeAttentionKernels() {
 
 core::engine::KvSupport DescribeKvSupport() {
   core::engine::KvSupport kv;
-  kv.native_modes = core::engine::KvMode::kF16;
-  kv.default_fallback = core::engine::KvMode::kF16;
-  kv.fallback_reason = "laguna attention kernels currently support F16 KV only";
-  kv.baseline_gap_reason = "laguna supports F16 only; BlockedKvView Q8/K8V4 integration is tracked for B-1";
+  kv.native_modes = core::engine::kKvAllFive;
+  kv.default_fallback = core::engine::KvMode::kK8V4;
   return kv;
 }
 

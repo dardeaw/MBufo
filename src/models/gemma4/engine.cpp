@@ -37,6 +37,8 @@ namespace {
 [[nodiscard]] bool KvKey4Bit(const ModelOptions& options) noexcept {
   if (options.kv_cache_quant != "q8")
     return false;
+  if (options.kv_key_4bit.has_value())
+    return *options.kv_key_4bit;
   const char* value = std::getenv("MBUFO_KV_Q4");
   return value != nullptr && *value != '\0' && *value != '0';
 }
@@ -47,6 +49,8 @@ namespace {
 [[nodiscard]] bool KvValue4Bit(const ModelOptions& options) noexcept {
   if (options.kv_cache_quant != "q8")
     return false;
+  if (options.kv_value_4bit.has_value())
+    return *options.kv_value_4bit;
   const char* value = std::getenv("MBUFO_KV_V4");
   return value != nullptr && *value != '\0' && *value != '0';
 }

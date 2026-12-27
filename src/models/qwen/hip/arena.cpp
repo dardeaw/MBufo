@@ -478,12 +478,14 @@ QwenGpuMemoryUsage QwenGpuArena::EstimateMemoryUsage(
   if (policy.UsesBlockedAttentionKv()) {
     const std::size_t head_blocks =
         (static_cast<std::size_t>(config.head_dim) + 31) / 32;
-    const std::size_t row_bytes =
-        CheckedMultiply(config.num_key_value_heads, head_blocks * 34);
+    const std::size_t row_bytes_k = CheckedMultiply(
+        config.num_key_value_heads, head_blocks * policy.KeyBlockBytes());
+    const std::size_t row_bytes_v = CheckedMultiply(
+        config.num_key_value_heads, head_blocks * policy.ValueBlockBytes());
     AddAllocation(
         CheckedMultiply(CheckedMultiply(config.FullAttentionLayerCount(),
                                         context),
-                        row_bytes * 2),
+                        row_bytes_k + row_bytes_v),
         1, &state);
     AddAllocation(1, sizeof(std::uint32_t), &state);
   }
@@ -909,10 +911,12 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     // canonical, which keeps prefill, snapshots and continuations on the
     // untouched legacy path.
     if (policy_.UsesBlockedAttentionKv()) {
-      const std::size_t blocked_layer_bytes =
-          CheckedMultiply(config_.FullAttentionLayerCount(), BlockedKvLayerBytes());
-      HIP_CHECK(hipMalloc(&d_attention_kv_blocked_k, blocked_layer_bytes));
-      HIP_CHECK(hipMalloc(&d_attention_kv_blocked_v, blocked_layer_bytes));
+      const std::size_t blocked_bytes_k = CheckedMultiply(
+          config_.FullAttentionLayerCount(), BlockedKvLayerBytesK());
+      const std::size_t blocked_bytes_v = CheckedMultiply(
+          config_.FullAttentionLayerCount(), BlockedKvLayerBytesV());
+      HIP_CHECK(hipMalloc(&d_attention_kv_blocked_k, blocked_bytes_k));
+      HIP_CHECK(hipMalloc(&d_attention_kv_blocked_v, blocked_bytes_v));
       HIP_CHECK(hipMalloc(&d_blocked_pos, sizeof(std::uint32_t)));
       HIP_CHECK(hipMemset(d_blocked_pos, 0, sizeof(std::uint32_t)));
     }

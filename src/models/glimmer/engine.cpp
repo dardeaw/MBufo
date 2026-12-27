@@ -773,30 +773,32 @@ std::unique_ptr<Session> Model::CreateSession(std::string* error_msg) {
   impl.buffers.kv_row_bytes_v.assign(w.config.num_layers, 0);
   const std::uint32_t kvdim =
       w.config.num_kv_heads * w.config.head_dim;
-  // Shared blocked grid: (d/32) blocks of 34 bytes per KV head, packed per
-  // row (llama q8 convention: one row_bytes stride for every layer).
-  const std::uint32_t row_bytes =
-      (w.config.head_dim / 32) * 34 * w.config.num_kv_heads;
+  const std::uint32_t row_bytes_k =
+      (w.config.head_dim / 32) * (options_.kv_key_4bit.value_or(false) ? 18U : 34U) *
+      w.config.num_kv_heads;
+  const std::uint32_t row_bytes_v =
+      (w.config.head_dim / 32) * (options_.kv_value_4bit.value_or(false) ? 18U : 34U) *
+      w.config.num_kv_heads;
   for (std::uint32_t il = 0; il < w.config.num_layers; ++il) {
     if (use_blocked) {
-      // Post-RoPE rows quantize straight into the shared blocked layout
-      // (per-32-block f16 scale, 34 bytes per head-block for Q8).
-      const std::size_t bytes =
-          static_cast<std::size_t>(options_.max_context) * row_bytes;
-      auto* kb = impl.buffers.Alloc<std::uint8_t>(bytes, &error);
-      auto* vb = impl.buffers.Alloc<std::uint8_t>(bytes, &error);
+      const std::size_t bytes_k =
+          static_cast<std::size_t>(options_.max_context) * row_bytes_k;
+      const std::size_t bytes_v =
+          static_cast<std::size_t>(options_.max_context) * row_bytes_v;
+      auto* kb = impl.buffers.Alloc<std::uint8_t>(bytes_k, &error);
+      auto* vb = impl.buffers.Alloc<std::uint8_t>(bytes_v, &error);
       if (kb == nullptr || vb == nullptr) {
         if (error_msg != nullptr)
           *error_msg = "blocked KV cache allocation failed (layer " +
                        std::to_string(il) + ")";
         return nullptr;
       }
-      (void)hipMemset(kb, 0, bytes);
-      (void)hipMemset(vb, 0, bytes);
+      (void)hipMemset(kb, 0, bytes_k);
+      (void)hipMemset(vb, 0, bytes_v);
       impl.buffers.kv_bk[il] = kb;
       impl.buffers.kv_bv[il] = vb;
-      impl.buffers.kv_row_bytes_k[il] = row_bytes;
-      impl.buffers.kv_row_bytes_v[il] = row_bytes;
+      impl.buffers.kv_row_bytes_k[il] = row_bytes_k;
+      impl.buffers.kv_row_bytes_v[il] = row_bytes_v;
       continue;
     }
     const std::size_t elems =
@@ -871,17 +873,17 @@ void Session::ForwardLayerPre(Session& s, std::uint32_t il, std::uint32_t n,
                         static_cast<const float*>(l.attn_k_norm.device), n,
                         c.num_kv_heads, start_pos, c.rms_eps, theta, stream);
   if (use_blocked) {
-    // Post-RoPE rows quantize straight into the shared blocked layout
-    // (per-32-block f16 scale, 34 bytes per head-block for Q8), exactly
-    // like the llama q8 path; d_pos (uploaded by the caller) selects the
-    // destination rows [pos, pos+n).
     namespace blocked = core::compute::blocked_kv;
+    const bool k4 = s.model_->options_.kv_key_4bit.value_or(false);
+    const bool v4 = s.model_->options_.kv_value_4bit.value_or(false);
     (void)blocked::QuantizeKvRows(
         impl.kbuf, kvdim, d, impl.buffers.kv_bk[il], kvdim, c.num_kv_heads,
-        d, n, blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+        d, n, blocked::KvCodec::kQ8, k4 ? 7.0F : 127.0F, k4 ? 18U : 34U,
+        impl.d_pos, stream);
     (void)blocked::QuantizeKvRows(
         impl.vbuf, kvdim, d, impl.buffers.kv_bv[il], kvdim, c.num_kv_heads,
-        d, n, blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+        d, n, blocked::KvCodec::kQ8, v4 ? 7.0F : 127.0F, v4 ? 18U : 34U,
+        impl.d_pos, stream);
     return;
   }
   // F16 KV store (v1 dense planes).
@@ -955,6 +957,10 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
   const bool use_blocked = s.model_->options_.kv_cache_quant == "q8";
 
   if (use_blocked) {
+    const bool k4 = s.model_->options_.kv_key_4bit.value_or(false);
+    const bool v4 = s.model_->options_.kv_value_4bit.value_or(false);
+    const std::uint32_t k_bb = k4 ? 18U : 34U;
+    const std::uint32_t v_bb = v4 ? 18U : 34U;
     // WMMA flash prefill: dequantize the visible range into the F16 staging planes and run the shared kernel
     // (the blocked scalar read below is ~5 TFLOPS; the WMMA kernel is the tensor-core path).
     if (n >= 16 && impl.buffers.stage_k != nullptr && std::getenv("GLIMMER_NO_WMMA_PREFILL") == nullptr &&
@@ -967,16 +973,16 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
               impl.buffers.kv_bk[il] + static_cast<std::size_t>(lo) * impl.buffers.kv_row_bytes_k[il],
               impl.buffers.stage_k + static_cast<std::size_t>(lo) * kvd,
               impl.buffers.kv_bv[il] + static_cast<std::size_t>(lo) * impl.buffers.kv_row_bytes_v[il],
-              impl.buffers.stage_v + static_cast<std::size_t>(lo) * kvd, (kv_len - lo) * c.num_kv_heads, d, 34, 34,
+              impl.buffers.stage_v + static_cast<std::size_t>(lo) * kvd, (kv_len - lo) * c.num_kv_heads, d, k_bb, v_bb,
               core::compute::blocked_kv::KvCodec::kQ8, stream) &&
           core::compute::flash_wmma_gqa::FlashWmmaPrefill(impl.qbuf, impl.buffers.stage_k, impl.buffers.stage_v, /*sinks=*/nullptr, impl.attn_out, n, start_pos, c.num_heads,
               c.num_kv_heads, d, window, score_scale, stream)) {
         return;
       }
     }
-    // Blocked-Q8 path (codec branch; MQB cannot consume blocked KV): the
+    // Blocked path (codec branch; MQB cannot consume blocked KV): the
     // unified mixed-batch launcher runs first, with the legacy dispatcher
-    // cores below as backup (Q8 semantics unchanged).
+    // cores below as backup.
     const std::uint8_t* k2 = impl.buffers.kv_bk[il];
     const std::uint8_t* v2 = impl.buffers.kv_bv[il];
     const std::uint32_t* sp = impl.d_pos;
@@ -991,8 +997,8 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
     din.head_dim = d;
     din.heads = c.num_heads;
     din.kv_heads = c.num_kv_heads;
-    din.k_codec = attn_disp::DispatchCodec::kQ8;
-    din.v_codec = attn_disp::DispatchCodec::kQ8;
+    din.k_codec = k4 ? attn_disp::DispatchCodec::kQ4 : attn_disp::DispatchCodec::kQ8;
+    din.v_codec = v4 ? attn_disp::DispatchCodec::kQ4 : attn_disp::DispatchCodec::kQ8;
     din.window = 0;
     din.is_verify = false;
     bool attn_unified_ran = false;
@@ -1007,8 +1013,8 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
       blk.kv_len = base + n;
       blk.q_pos_base = base;
       blk.n_rows = n;
-      blk.k_codec = mb::MixedKvCodec::kQ8;
-      blk.v_codec = mb::MixedKvCodec::kQ8;
+      blk.k_codec = k4 ? mb::MixedKvCodec::kQ4 : mb::MixedKvCodec::kQ8;
+      blk.v_codec = v4 ? mb::MixedKvCodec::kQ4 : mb::MixedKvCodec::kQ8;
       blk.head_dim = d;
       blk.heads = c.num_heads;
       blk.kv_heads = c.num_kv_heads;
@@ -1021,8 +1027,8 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
       blk.gate_stride = 0;
       blk.out_stride = 0;
       blk.window = 0;  // SWA already pre-shifted above; dense-causal from here
-      blk.key_block_bytes = 34;
-      blk.value_block_bytes = 34;
+      blk.key_block_bytes = k_bb;
+      blk.value_block_bytes = v_bb;
       std::string scratch_error;
       if (s.model_->EnsureMixedScratch(mb::MixedBatchScratchBytes(1),
                                        &scratch_error)) {
@@ -1040,7 +1046,7 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
         ran = core::compute::blocked_splitk::AttentionBlockedSplitK<
             core::compute::blocked_splitk::KvCodecQ8, 128>(
             impl.qbuf, k2, v2, impl.attn_out, n, sp, base + n, c.num_heads,
-            c.num_kv_heads, d, stream, score_scale, 34, 34,
+            c.num_kv_heads, d, stream, score_scale, k_bb, v_bb,
             impl.splitk_partials,
             core::compute::blocked_splitk::
                 AttentionBlockedSplitKScratchBytes());
@@ -1049,7 +1055,7 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
         core::compute::blocked_kv::AttentionKv(
             impl.qbuf, k2, v2, /*mask=*/nullptr, /*mask_words=*/0,
             impl.attn_out, /*partials=*/nullptr, /*splits=*/1, n, sp,
-            c.num_heads, c.num_kv_heads, d, /*ratio=*/1, 34, 34,
+            c.num_heads, c.num_kv_heads, d, /*ratio=*/1, k_bb, v_bb,
             core::compute::blocked_kv::KvCodec::kQ8, stream, score_scale);
       }
     }
@@ -1555,13 +1561,17 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
                       c.rope_theta_swa, stream);
       }
       if (use_blocked) {
+        const bool k4 = model->options_.kv_key_4bit.value_or(false);
+        const bool v4 = model->options_.kv_value_4bit.value_or(false);
         (void)blocked::QuantizeKvRows(krow, kvdim, d, impl.buffers.kv_bk[il],
                                       kvdim, c.num_kv_heads, d, 1,
-                                      blocked::KvCodec::kQ8, 127.0F, 34,
+                                      blocked::KvCodec::kQ8,
+                                      k4 ? 7.0F : 127.0F, k4 ? 18U : 34U,
                                       impl.d_pos, stream);
         (void)blocked::QuantizeKvRows(vrow, kvdim, d, impl.buffers.kv_bv[il],
                                       kvdim, c.num_kv_heads, d, 1,
-                                      blocked::KvCodec::kQ8, 127.0F, 34,
+                                      blocked::KvCodec::kQ8,
+                                      v4 ? 7.0F : 127.0F, v4 ? 18U : 34U,
                                       impl.d_pos, stream);
       } else {
         kernels::StoreKvF16(krow, impl.buffers.kv_k[il], 1, kvdim, impl.length,
@@ -1573,6 +1583,8 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
     for (std::size_t i = 0; i < items.size(); ++i) {
       Session* s = items[i].session;
       auto& impl = *s->impl_;
+      const bool k4 = model->options_.kv_key_4bit.value_or(false);
+      const bool v4 = model->options_.kv_value_4bit.value_or(false);
       mb::MixedBlk& b = blks[i];
       b.q = i0.qbuf + i * qdim;
       b.gate = nullptr;
@@ -1588,8 +1600,8 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
       b.v_head_stride = 0;
       b.gate_stride = 0;
       b.out_stride = 0;
-      b.key_block_bytes = 34;
-      b.value_block_bytes = 34;
+      b.key_block_bytes = k4 ? 18U : 34U;
+      b.value_block_bytes = v4 ? 18U : 34U;
       if (!use_blocked) {
         b.k = impl.buffers.kv_k[il];
         b.v = impl.buffers.kv_v[il];
@@ -1608,8 +1620,8 @@ bool Session::DecodeBatchJoint(std::span<BatchItem> items) {
         (void)sp;
         b.k = k2;
         b.v = v2;
-        b.k_codec = mb::MixedKvCodec::kQ8;
-        b.v_codec = mb::MixedKvCodec::kQ8;
+        b.k_codec = k4 ? mb::MixedKvCodec::kQ4 : mb::MixedKvCodec::kQ8;
+        b.v_codec = v4 ? mb::MixedKvCodec::kQ4 : mb::MixedKvCodec::kQ8;
         b.window = 0;
         b.kv_len = rebased + 1;
         b.q_pos_base = rebased;
@@ -1771,8 +1783,8 @@ bool Session::DecodeBatchImpl(std::span<BatchItem> items, bool exact,
         b.v_head_stride = 0;
         b.gate_stride = 0;
         b.out_stride = 0;
-        b.key_block_bytes = 34;
-        b.value_block_bytes = 34;
+        b.key_block_bytes = model->options_.kv_key_4bit.value_or(false) ? 18U : 34U;
+        b.value_block_bytes = model->options_.kv_value_4bit.value_or(false) ? 18U : 34U;
         if (!use_blocked) {
           b.k = impl.buffers.kv_k[il];
           b.v = impl.buffers.kv_v[il];
@@ -1794,8 +1806,8 @@ bool Session::DecodeBatchImpl(std::span<BatchItem> items, bool exact,
           (void)sp;
           b.k = k2;
           b.v = v2;
-          b.k_codec = mb::MixedKvCodec::kQ8;
-          b.v_codec = mb::MixedKvCodec::kQ8;
+          b.k_codec = model->options_.kv_key_4bit.value_or(false) ? mb::MixedKvCodec::kQ4 : mb::MixedKvCodec::kQ8;
+          b.v_codec = model->options_.kv_value_4bit.value_or(false) ? mb::MixedKvCodec::kQ4 : mb::MixedKvCodec::kQ8;
           b.window = 0;
           b.kv_len = rebased + rows[i];
           b.q_pos_base = rebased;
@@ -1983,10 +1995,12 @@ core::engine::BatchExecStatus Session::PrefillBatch(
         kernels::Rope(krow, rows[i], c.num_kv_heads, d, impl.length, c.rope_theta_swa, stream);
       }
       if (use_blocked) {
+        const bool k4 = model->options_.kv_key_4bit.value_or(false);
+        const bool v4 = model->options_.kv_value_4bit.value_or(false);
         (void)blocked::QuantizeKvRows(krow, kvdim, d, impl.buffers.kv_bk[il], kvdim, c.num_kv_heads, d, rows[i],
-                                      blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+                                      blocked::KvCodec::kQ8, k4 ? 7.0F : 127.0F, k4 ? 18U : 34U, impl.d_pos, stream);
         (void)blocked::QuantizeKvRows(vrow, kvdim, d, impl.buffers.kv_bv[il], kvdim, c.num_kv_heads, d, rows[i],
-                                      blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+                                      blocked::KvCodec::kQ8, v4 ? 7.0F : 127.0F, v4 ? 18U : 34U, impl.d_pos, stream);
       } else {
         kernels::StoreKvF16(krow, impl.buffers.kv_k[il], rows[i], kvdim, impl.length, stream);
         kernels::StoreKvF16(vrow, impl.buffers.kv_v[il], rows[i], kvdim, impl.length, stream);
@@ -2575,10 +2589,12 @@ bool Session::VerifyBatch(std::span<VerifyItem> items, std::vector<std::vector<s
         kernels::Rope(krow, n, c.num_kv_heads, d, impl.length, c.rope_theta_swa, stream);
       }
       if (use_blocked) {
+        const bool k4 = model->options_.kv_key_4bit.value_or(false);
+        const bool v4 = model->options_.kv_value_4bit.value_or(false);
         (void)blocked::QuantizeKvRows(krow, kvdim, d, impl.buffers.kv_bk[il], kvdim, c.num_kv_heads, d, n,
-                                      blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+                                      blocked::KvCodec::kQ8, k4 ? 7.0F : 127.0F, k4 ? 18U : 34U, impl.d_pos, stream);
         (void)blocked::QuantizeKvRows(vrow, kvdim, d, impl.buffers.kv_bv[il], kvdim, c.num_kv_heads, d, n,
-                                      blocked::KvCodec::kQ8, 127.0F, 34, impl.d_pos, stream);
+                                      blocked::KvCodec::kQ8, v4 ? 7.0F : 127.0F, v4 ? 18U : 34U, impl.d_pos, stream);
       } else {
         kernels::StoreKvF16(krow, impl.buffers.kv_k[il], n, kvdim, impl.length, stream);
         kernels::StoreKvF16(vrow, impl.buffers.kv_v[il], n, kvdim, impl.length, stream);
@@ -2587,6 +2603,8 @@ bool Session::VerifyBatch(std::span<VerifyItem> items, std::vector<std::vector<s
     for (std::uint32_t i = 0; i < count; ++i) {
       Session* s = items[i].session;
       auto& impl = *s->impl_;
+      const bool k4 = model->options_.kv_key_4bit.value_or(false);
+      const bool v4 = model->options_.kv_value_4bit.value_or(false);
       const auto n = static_cast<std::uint32_t>(items[i].tokens.size());
       mb::MixedBlk& b = blks[i];
       b.q = i0.qbuf + static_cast<std::size_t>(row_offset[i]) * qdim;
@@ -2603,8 +2621,8 @@ bool Session::VerifyBatch(std::span<VerifyItem> items, std::vector<std::vector<s
       b.v_head_stride = 0;
       b.gate_stride = 0;
       b.out_stride = 0;
-      b.key_block_bytes = 34;
-      b.value_block_bytes = 34;
+      b.key_block_bytes = k4 ? 18U : 34U;
+      b.value_block_bytes = v4 ? 18U : 34U;
       if (!use_blocked) {
         b.k = impl.buffers.kv_k[il];
         b.v = impl.buffers.kv_v[il];
@@ -2623,8 +2641,8 @@ bool Session::VerifyBatch(std::span<VerifyItem> items, std::vector<std::vector<s
         (void)sp;
         b.k = k2;
         b.v = v2;
-        b.k_codec = mb::MixedKvCodec::kQ8;
-        b.v_codec = mb::MixedKvCodec::kQ8;
+        b.k_codec = k4 ? mb::MixedKvCodec::kQ4 : mb::MixedKvCodec::kQ8;
+        b.v_codec = v4 ? mb::MixedKvCodec::kQ4 : mb::MixedKvCodec::kQ8;
         b.window = 0;
         b.kv_len = rebased + n;
         b.q_pos_base = rebased;
@@ -3132,8 +3150,18 @@ struct SnapshotHeader {
 };
 static_assert(sizeof(SnapshotHeader) == 32);
 
-std::uint32_t SnapKvRowBytes(const Config& c, bool blocked) {
-  return blocked ? (c.head_dim / 32) * 34 * c.num_kv_heads
+std::uint32_t SnapKvTag(const ModelOptions& opts) {
+  if (opts.kv_cache_quant != "q8") return 0u;
+  const bool k4 = opts.kv_key_4bit.value_or(false);
+  const bool v4 = opts.kv_value_4bit.value_or(false);
+  if (k4 && v4) return 4u;
+  if (k4) return 3u;
+  if (v4) return 2u;
+  return 1u;
+}
+
+std::uint32_t SnapKvRowBytesSide(const Config& c, bool blocked, bool is_4bit) {
+  return blocked ? (c.head_dim / 32) * (is_4bit ? 18U : 34U) * c.num_kv_heads
                  : static_cast<std::uint32_t>(c.num_kv_heads * c.head_dim * sizeof(__half));
 }
 
@@ -3147,10 +3175,11 @@ bool SnapFail(std::string* error_msg, const char* what) {
 std::size_t Session::SnapshotBytesFor(std::size_t length) const noexcept {
   const auto& c = model_->weights_->config;
   const bool blocked = model_->options_.kv_cache_quant == "q8";
+  const std::uint32_t rb_k = SnapKvRowBytesSide(c, blocked, model_->options_.kv_key_4bit.value_or(false));
+  const std::uint32_t rb_v = SnapKvRowBytesSide(c, blocked, model_->options_.kv_value_4bit.value_or(false));
   return sizeof(SnapshotHeader) + length * sizeof(std::int32_t) +
          impl_->host_logits.size() * sizeof(float) +
-         static_cast<std::size_t>(c.num_layers) * 2 * length *
-             SnapKvRowBytes(c, blocked);
+         static_cast<std::size_t>(c.num_layers) * length * (rb_k + rb_v);
 }
 
 std::size_t Session::SnapshotPayloadBytes(std::uint32_t length) const noexcept {
@@ -3177,13 +3206,14 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination,
   const std::vector<float>& logits = *impl.LogitsAt(length);
   const auto& c = model_->weights_->config;
   const bool blocked = model_->options_.kv_cache_quant == "q8";
-  const std::uint32_t rb = SnapKvRowBytes(c, blocked);
+  const std::uint32_t rb_k = SnapKvRowBytesSide(c, blocked, model_->options_.kv_key_4bit.value_or(false));
+  const std::uint32_t rb_v = SnapKvRowBytesSide(c, blocked, model_->options_.kv_value_4bit.value_or(false));
   const SnapshotHeader header{kSnapshotMagic,
                               kSnapshotVersion,
                               length,
-                              blocked ? 1u : 0u,
+                              SnapKvTag(model_->options_),
                               c.num_layers,
-                              rb,
+                              rb_k,
                               static_cast<std::uint32_t>(logits.size()),
                               length};
   std::uint8_t* out = destination.data();
@@ -3193,17 +3223,18 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination,
   out += length * sizeof(std::int32_t);
   std::memcpy(out, logits.data(), logits.size() * sizeof(float));
   out += logits.size() * sizeof(float);
-  const std::size_t bytes = static_cast<std::size_t>(length) * rb;
+  const std::size_t bytes_k = static_cast<std::size_t>(length) * rb_k;
+  const std::size_t bytes_v = static_cast<std::size_t>(length) * rb_v;
   hip::PinnedCopier copier;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     const void* k = blocked ? static_cast<const void*>(impl.buffers.kv_bk[il]) : static_cast<const void*>(impl.buffers.kv_k[il]);
     const void* v = blocked ? static_cast<const void*>(impl.buffers.kv_bv[il]) : static_cast<const void*>(impl.buffers.kv_v[il]);
-    if (copier.ToHost(out, k, bytes) != hipSuccess)
+    if (copier.ToHost(out, k, bytes_k) != hipSuccess)
       return SnapFail(error_msg, "glimmer snapshot K copy failed");
-    out += bytes;
-    if (copier.ToHost(out, v, bytes) != hipSuccess)
+    out += bytes_k;
+    if (copier.ToHost(out, v, bytes_v) != hipSuccess)
       return SnapFail(error_msg, "glimmer snapshot V copy failed");
-    out += bytes;
+    out += bytes_v;
   }
   return true;
 }
@@ -3212,19 +3243,22 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   auto& impl = *impl_;
   const auto& c = model_->weights_->config;
   const bool blocked = model_->options_.kv_cache_quant == "q8";
-  const std::uint32_t rb = SnapKvRowBytes(c, blocked);
+  const std::uint32_t tag = SnapKvTag(model_->options_);
+  const std::uint32_t rb_k = SnapKvRowBytesSide(c, blocked, model_->options_.kv_key_4bit.value_or(false));
+  const std::uint32_t rb_v = SnapKvRowBytesSide(c, blocked, model_->options_.kv_value_4bit.value_or(false));
   SnapshotHeader h{};
   if (payload.size() < sizeof(h)) return SnapFail(error_msg, "glimmer snapshot payload is truncated");
   std::memcpy(&h, payload.data(), sizeof(h));
   if (h.magic != kSnapshotMagic || h.version != kSnapshotVersion) return SnapFail(error_msg, "glimmer snapshot has a bad header");
-  if (h.blocked != (blocked ? 1u : 0u) || h.layers != c.num_layers || h.row_bytes != rb)
+  if (h.blocked != tag || h.layers != c.num_layers || h.row_bytes != rb_k)
     return SnapFail(error_msg, "glimmer snapshot does not match this model or KV format");
   if (h.length == 0 || h.length > model_->options_.max_context || h.vocab != c.vocab_size || h.synced != h.length)
     return SnapFail(error_msg, "glimmer snapshot length or vocabulary is out of range");
-  const std::size_t bytes = static_cast<std::size_t>(h.length) * rb;
+  const std::size_t bytes_k = static_cast<std::size_t>(h.length) * rb_k;
+  const std::size_t bytes_v = static_cast<std::size_t>(h.length) * rb_v;
   const std::size_t expected = sizeof(h) + static_cast<std::size_t>(h.synced) * sizeof(std::int32_t) +
                                static_cast<std::size_t>(h.vocab) * sizeof(float) +
-                               static_cast<std::size_t>(c.num_layers) * 2 * bytes;
+                               static_cast<std::size_t>(c.num_layers) * (bytes_k + bytes_v);
   if (payload.size() != expected) return SnapFail(error_msg, "glimmer snapshot payload has the wrong size");
   const std::uint8_t* in = payload.data() + sizeof(h);
   std::vector<std::int32_t> synced(h.synced);
@@ -3240,12 +3274,12 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     void* k = blocked ? static_cast<void*>(impl.buffers.kv_bk[il]) : static_cast<void*>(impl.buffers.kv_k[il]);
     void* v = blocked ? static_cast<void*>(impl.buffers.kv_bv[il]) : static_cast<void*>(impl.buffers.kv_v[il]);
-    if (copier.ToDevice(k, in, bytes) != hipSuccess)
+    if (copier.ToDevice(k, in, bytes_k) != hipSuccess)
       return SnapFail(error_msg, "glimmer restore K copy failed");
-    in += bytes;
-    if (copier.ToDevice(v, in, bytes) != hipSuccess)
+    in += bytes_k;
+    if (copier.ToDevice(v, in, bytes_v) != hipSuccess)
       return SnapFail(error_msg, "glimmer restore V copy failed");
-    in += bytes;
+    in += bytes_v;
   }
   // SampleGreedy reads the device logits; Logits() reads the host copy. Restore both.
   if (copier.ToDevice(impl.logits, logits.data(),

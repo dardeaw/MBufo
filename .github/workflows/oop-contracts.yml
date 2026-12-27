@@ -1,0 +1,30 @@
+name: OOP Contracts Guard
+
+on:
+  push:
+    branches: [ main, 'feat/**' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: oop-contracts-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  oop-contracts:
+    name: OOP contracts, docs, and verification suite checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate OOP interface contracts, docs, and verification gate
+        run: |
+          python3 tools/ci/check-docs.py --root .
+          python3 tools/ci/check-kv-codec.py --repo .
+          python3 tools/ci/contract_audit.py --repo . --format summary --check
+          python3 -m unittest -v tests/tools/check_docs_test.py tests/tools/check_dependencies_test.py tests/tools/check_kv_codec_test.py tests/tools/contract_audit_test.py tests/tools/verify_live_gate_test.py
+          python3 -m unittest discover -s tests/functional -p test_impact.py
+          python3 -m unittest discover -s tests/functional -p test_report.py

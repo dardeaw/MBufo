@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -33,6 +34,10 @@ struct ModelOptions {
   // KV cache format: "f16" (default, legacy path) or "q8" (shared blocked
   // INT8 layout on SWA d == 256 layers; full d == 512 layers stay F16).
   std::string kv_cache_quant = "f16";
+  // Explicit 4-bit key/value grid selection (preferred over process-global
+  // MBUFO_KV_Q4 / MBUFO_KV_V4 env vars; nullopt keeps standalone env fallback).
+  std::optional<bool> kv_key_4bit;
+  std::optional<bool> kv_value_4bit;
   // Optional unified-vision projector (mmproj-*.gguf). Empty = text-only.
   std::string vision_model_path;
 };

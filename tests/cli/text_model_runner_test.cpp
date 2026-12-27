@@ -315,7 +315,7 @@ public:
   struct BatchedAdvanceImpl final : public mbufo::server::BatchedAdvanceCapable {
     const FakeRunner* owner;
     explicit BatchedAdvanceImpl(const FakeRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] mbufo::core::engine::BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       std::vector<TextRunnerToken> tokens;
       tokens.reserve(advances.size());
@@ -326,6 +326,7 @@ public:
       for (const auto& advance : advances) {
         owner->Advance(advance.state.get(), advance.token);
       }
+      return mbufo::core::engine::BatchExecStatus::kExecuted;
     }
   };
   BatchedAdvanceImpl batched_advance_;

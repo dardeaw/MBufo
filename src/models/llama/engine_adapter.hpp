@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "src/core/engine/attention_contract.hpp"
+#include "src/models/llama/contract_descriptors.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include "src/models/llama/engine.hpp"
 
@@ -96,9 +97,6 @@ class LlamaEngineModel final : public core::engine::EngineModel, public core::en
   std::shared_ptr<Model> model_;
 };
 
-[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
-[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
-[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
 
 }  // namespace mbufo::models::llama
 

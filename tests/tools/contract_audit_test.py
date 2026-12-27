@@ -23,6 +23,12 @@ class ContractAuditTest(unittest.TestCase):
         self.assertEqual(len(report["llm_matrix"]), 14)
         self.assertEqual(report["a2_attention"]["engine_count"], 14)
         self.assertEqual(report["a2_attention"]["serve_early_kv_rewrites"], 0)
+        self.assertEqual(report["a2_attention"]["baseline_ok"], 11)
+        self.assertEqual(report["a2_attention"]["exempt_count"], 3)
+        self.assertEqual(report["a2_attention"]["unexempt_baseline_gaps"], [])
+        self.assertEqual(report["a2_attention"]["mapping_kv_drift"], [])
+        self.assertEqual(report["a2_attention"]["bare_json_openers"], [])
+        self.assertEqual(report["a2_attention"]["kv_grid_env_mutations"], 0)
         self.assertGreaterEqual(report["a2_attention"]["resolve_arch_kv_calls"], 12)
         self.assertEqual(report["a2_attention"]["uncovered_llm_loaders"], [])
         self.assertGreaterEqual(report["a2_attention"]["llm_loader_count"], 18)
@@ -94,6 +100,7 @@ class ContractAuditTest(unittest.TestCase):
             runner.write_text(
                 "class FakeRunner : public HipTextModelRunner {\n"
                 "  const MixedBatchCapable* MixedBatchOps() const override { return nullptr; }\n"
+                "  void Bad() { SerialAdvanceBatch(*this, {}); }\n"
                 "  TextRunnerDescriptor Descriptor() const override {\n"
                 "    return {.capabilities = {.mixed_prefill_decode = false, .shared_prefill_chunks = true}};\n"
                 "  }\n"
@@ -113,8 +120,10 @@ class ContractAuditTest(unittest.TestCase):
             self.assertEqual(oop["runner_count"], 1)
             joined = "\n".join(oop["violations"])
             self.assertIn("reasoning_capability()", joined)
+            self.assertIn("ToolFormat()", joined)
             self.assertIn("MixedBatchOps()", joined)
             self.assertIn("JointPrefillOps()", joined)
+            self.assertIn("SerialAdvanceBatch()", joined)
             self.assertEqual(len(oop["empty_reason_hits"]), 2)
 
     def test_regression_caps_fail_check_invariants(self):
@@ -124,6 +133,36 @@ class ContractAuditTest(unittest.TestCase):
         errors = AUDIT.check_invariants(report)
         self.assertTrue(any("behavioral MBUFO_* getenv" in e for e in errors), errors)
         self.assertTrue(any("kv_codec grandfathered" in e for e in errors), errors)
+
+    def test_kv_baseline_unexempt_gap_fails_invariants(self):
+        report = AUDIT.generate_audit(ROOT)
+        report["a2_attention"]["unexempt_baseline_gaps"] = ["fake_engine"]
+        report["a2_attention"]["mapping_kv_drift"] = ["fake(fake): ['f16'] != ['f16', 'q8']"]
+        report["a2_attention"]["bare_json_openers"] = ["bare prefix '<tool_call' in kJsonOpeners"]
+        errors = AUDIT.check_invariants(report)
+        self.assertTrue(
+            any("failing KV baseline without formal exemption" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(any("model_mapping.json kv_cache drifted" in e for e in errors), errors)
+        self.assertTrue(any("kJsonOpeners regression" in e for e in errors), errors)
+
+    def test_backdoor_registry_catches_regressions(self):
+        report = AUDIT.generate_audit(ROOT)
+        bd = report["backdoor_registry"]
+        self.assertEqual(bd["tool_format_mismatches"], [])
+        self.assertEqual(bd["text_model_runner_hpp_getenv_hits"], [])
+        self.assertTrue(bd["b15_sidecar_known_table"])
+        self.assertTrue(bd["b15_warmup_switch_exhaustive"])
+        report["backdoor_registry"]["tool_format_mismatches"] = ["fake: unknown ToolFormat::kBad"]
+        report["backdoor_registry"]["private_tool_scanner_files"].append("src/models/fake/tool_calls.cpp")
+        report["backdoor_registry"]["text_model_runner_hpp_getenv_hits"] = ["MBUFO_BAD"]
+        report["backdoor_registry"]["b15_warmup_switch_exhaustive"] = False
+        errors = AUDIT.check_invariants(report)
+        self.assertTrue(any("ToolFormat() <-> IChatDialect" in e for e in errors), errors)
+        self.assertTrue(any("private tool_calls.cpp" in e for e in errors), errors)
+        self.assertTrue(any("text_model_runner.hpp" in e for e in errors), errors)
+        self.assertTrue(any("B15 sidecar" in e for e in errors), errors)
 
 
 if __name__ == "__main__":
