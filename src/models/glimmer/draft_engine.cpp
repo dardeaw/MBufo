@@ -191,7 +191,8 @@ struct DraftSession::Impl {
     argmax_scratch = buffers.Alloc<core::compute::gemm::ArgmaxCandidate>(
         core::compute::gemm::kArgmaxParts, error);
     argmax_out = buffers.Alloc<std::int32_t>(1, error);
-    preq_bytes = core::compute::gemm::NarrowQ80PrequantBytes(1, hidden_dim);
+    preq_bytes =
+        core::compute::gemm::NarrowQ80PrequantBytes(kMaxScoreRows, hidden_dim);
     preq = buffers.Alloc<std::uint8_t>(preq_bytes, error);
     host_logits.assign(vocab, 0.0f);
     const std::size_t proj = std::max<std::size_t>(c.conv_projected(), 1);
@@ -851,8 +852,8 @@ bool DraftSession::ScoreRows(std::uint32_t first, std::uint32_t count, std::vect
                    static_cast<const float*>(w.output_norm.device), impl.normed, count, hidden, w.config.rms_eps, stream);
   const void* dev = head.output.device != nullptr ? head.output.device : head.output.data;
   const int type = static_cast<int>(head.output.type);
-  if (core::compute::gemm::GemvDecode(dev, type, impl.normed, impl.score_logits, count, vocab, hidden, nullptr, 0,
-                                      stream) != core::quant::Status::kOk) {
+  if (core::compute::gemm::GemvDecode(dev, type, impl.normed, impl.score_logits, count, vocab, hidden, impl.preq,
+                                      impl.preq_bytes, stream) != core::quant::Status::kOk) {
     // Heads without a multi-token kernel (e.g. Q8_0 above 8 rows): one single-row GEMV per row.
     for (std::uint32_t r = 0; r < count; ++r) {
       core::compute::gemm::GemvBatched(dev, type, head.output.RowBytes(), hidden,
@@ -903,7 +904,7 @@ bool DraftSession::ScoreLattices(std::span<BlockLane> lanes,
     }
     if (core::compute::gemm::GemvDecode(
             dev, type, impl.normed, impl.score_logits, count, vocab, hidden,
-            nullptr, 0, stream) != core::quant::Status::kOk) {
+            impl.preq, impl.preq_bytes, stream) != core::quant::Status::kOk) {
       for (std::uint32_t r = 0; r < count; ++r)
         core::compute::gemm::GemvBatched(
             dev, type, head.output.RowBytes(), hidden,

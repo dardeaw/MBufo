@@ -44,6 +44,9 @@ class Model;
 namespace mbufo::models::lfm3 {
 class Model;
 }
+namespace mbufo::models::flint {
+class Model;
+}
 namespace mbufo::models::laguna {
 class Model;
 }
@@ -243,6 +246,14 @@ public:
   /// retained prefix and exposes no continuation snapshots, so the
   /// persistent disk cache is rejected and only the process-local RAM
   /// pool is used.
+  bool load(std::shared_ptr<models::flint::Model> model,
+            std::string* error, std::uint32_t max_context = 0,
+            std::size_t session_count = 1,
+            TextPrefillPolicy prefill_policy = {},
+            TextSchedulerPolicy scheduler_policy = {},
+            TextSpeculativeConfig speculative_config = {},
+            TextDiskCacheConfig disk_cache_config = {},
+            TextRunnerRamCacheOptions ram_cache_config = {});
   bool load(std::shared_ptr<models::laguna::Model> model,
             std::string* error, std::uint32_t max_context = 0,
             std::size_t session_count = 1,

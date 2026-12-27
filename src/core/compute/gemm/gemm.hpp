@@ -430,6 +430,16 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
                    const float* swiglu_gate, float* out, __half* out_half,
                    std::size_t m, std::size_t k, hipStream_t stream,
                    const std::uint32_t* d_n_tiles = nullptr);
+/// Fused routed gate+up+SwiGLU GEMM writing F16 activations directly
+/// (kPair=true in routed_moe.hip, Q4_K with tile_rows in {16, 48}, m % 64 == 0).
+bool RoutedF16PairGemm(const void* w_gate, const void* w_up, WeightType type,
+                       const __half* x, const std::int32_t* tiles,
+                       std::uint32_t n_tiles, std::uint32_t tile_rows,
+                       const std::int32_t* pad_bounds,
+                       const std::int32_t* rows_in,
+                       const std::int32_t* rows_out, __half* out_half,
+                       std::size_t m, std::size_t k, hipStream_t stream,
+                       const std::uint32_t* d_n_tiles = nullptr);
 /// Softmax + top-k routing.
 void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                 float* weights, std::uint32_t n_tokens, std::uint32_t n_experts,

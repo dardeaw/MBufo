@@ -98,6 +98,7 @@ enum class ReasoningFamily : std::uint8_t {
   kGemma4,
   kLfm3,
   kHy4Flash,
+  kFlint,
   kNemoChonk,
 };
 
@@ -205,6 +206,12 @@ inline ReasoningCapability CapabilityForFamily(ReasoningFamily family) {
       cap.supports_budget = true;
       cap.native_efforts = {ReasoningEffort::kHigh};
       cap.default_effort = ReasoningEffort::kHigh;
+      return cap;
+    case ReasoningFamily::kFlint:
+      // Flint v1.1 uses <think>/<\/think> blocks (no effort steps).
+      cap.support = ThinkingSupport::kNative;
+      cap.can_disable = true;
+      cap.supports_budget = true;
       return cap;
     case ReasoningFamily::kNemoChonk:
       // NemoChonk template accepts low/high/max (default high); budget tags

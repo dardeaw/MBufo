@@ -237,9 +237,15 @@ std::optional<DraftModelWeights> DraftModelWeights::Bind(
     }
     // Q4_K and Q6_K matrices stay packed (the Q6_K ones through the multi-token WMMA kernel: 0.82 byte/weight instead of
     // the 2 of an F16 copy); other matrices go to F16; vectors stay F32.
-    const bool packed_q6k = info->type == core::GgmlType::kQ6_K && rows % 16 == 0 &&
+    const bool force_f16 =
+        name == "selector_predecessor.weight" ||
+        name == "selector_successor.weight";
+    const bool packed_q6k = !force_f16 && info->type == core::GgmlType::kQ6_K &&
+                            rows % 16 == 0 &&
                             std::getenv("MBUFO_DRAFT_NO_PACKED_Q6K") == nullptr;  // env: A/B against the F16 copy
-    const bool keep_packed = (info->type == core::GgmlType::kQ4_K || packed_q6k) && rows > 1 && cols % 256 == 0;
+    const bool keep_packed =
+        !force_f16 && (info->type == core::GgmlType::kQ4_K || packed_q6k) &&
+        rows > 1 && cols % 256 == 0;
     std::vector<float> host;
     std::vector<__half> half;
     const void* src = nullptr;

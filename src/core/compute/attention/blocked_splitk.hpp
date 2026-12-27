@@ -132,7 +132,8 @@ template <typename Codec, std::uint32_t kHeadDim>
 bool AttentionBlockedSinkRowChunk(const float* q, const std::uint8_t* k_cache, const std::uint8_t* v_cache, const float* sinks,
                                   float* out, std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t heads,
                                   std::uint32_t kv_heads, std::uint32_t d, std::uint32_t window, hipStream_t stream,
-                                  float score_scale, float* partials, std::size_t partials_bytes, std::uint32_t chunk_base);
+                                  float score_scale, float* partials, std::size_t partials_bytes, std::uint32_t chunk_base,
+                                  std::uint32_t key_block_bytes = 34, std::uint32_t value_block_bytes = 34);
 
 }  // namespace mbufo::core::compute::blocked_splitk
 

@@ -3,6 +3,24 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## Unreleased
+
+### New features
+
+- **Flint v1.1 engine (`flint`)** (`src/models/flint/`, `src/cli/serve/runners/flint_runner.cpp`, `src/cli/serve/inference_backend.{hpp,cpp}`, `src/cli/serve/chat_generation.cpp`, `src/core/reasoning.hpp`, `model_mapping.json`):
+  - Adds hybrid MoE serving (2 dense + 47 sigmoid-routed MoE layers, 256 experts top-6 + shared, 35 SWA-513/RoPE + 14 Full/NoPE GQA layers with learned per-head attention sinks) across all 5 KV modes (`f16`, `q8`, `k8v4`, `k4v8`, `q4`).
+  - Wires OOP contract declarations (`AttentionDeclaration`, `ContractDeclarations`, `ReasoningFamily::kFlint`), component prompt caching (`snapshot`, `prefix_reuse`, `fork`), XML tool-call parsing (`ParseFlintCalls`), and `kArchLoaders[]` registration.
+  - Adds optimized `gfx1151` decode kernels (`Q80DecodeTriple16B`, `Q80DecodeAdd16B`, `Q80DecodeGated16B`, `F16RouterFused256Kernel`, `MoeDecodeGateUpQ4K2048Kernel`, `MoeDecodeDownQ5K512Kernel`).
+  - Adds **DFlash2** speculative decoding (`--speculative dflash2 --dflash-model <path>`) reusing `mbufo::models::glimmer::draft`, with unique-expert `Q4_K`/`Q5_K` verify kernels, `F16AttentionSinkVerify128Kernel`, batched `FlashSinkDecode`, and 2-stage `ArgmaxBatch`.
+  - Adds model cards and catalog listings (`docs/models/flint-v1.1/{README,BENCHMARKS,QUALITY}.md`, `README*.md`, `docs/models/README.md`, `docs/MODEL_CATALOG*.md`).
+- **DFlash2 shared drafter fixes** (`src/models/glimmer/draft_engine.cpp`, `src/models/glimmer/draft_model.cpp`):
+  - Forces `selector_predecessor.weight` and `selector_successor.weight` to F16 so packed `Q4_K_M` DFlash2 drafts do not fault in `Dflash2LatticeKernel`.
+  - Sizes `preq_bytes` for `kMaxScoreRows` and passes prequant scratch into `GemvDecode` during lattice scoring.
+
+### Fixes
+
+- Fixes `FlintTextRunner::DecodeSpeculativeImpl` EOS truncation off-by-one (`visible = L + 1U + result.selections.size()`) and hardens `ReconcileComponentState` for `speculative_pending_`.
+
 ## v1.9.3 (2026-12-27) - hy4_flash prompt cache (13/13 LLM runners) and CI contract gate
 
 Patch release since v1.9.2. Wires `hy4_flash` onto the component prompt cache

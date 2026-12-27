@@ -37,6 +37,7 @@ Model weights are downloaded separately and are not part of the runtime package.
 | Agent-Venus-125BA6B | `qwen4exp` Q4_K_M GGUF + the base model's MTP; text/images | [Usage](venus-125b-a6b/README.md) | — |
 | Agent-Venus-35BA3B | `qwen4exp` Q4_K_M GGUF + the base model's MTP; text/images | [Usage](venus-35b-a3b/README.md) | — |
 | Inkling-2-Mini | Loop-MoE GGUF; text/images | [Usage](inkling-2-mini/README.md) | [BENCHMARKS](inkling-2-mini/BENCHMARKS.md) |
+| Flint v1.1 | Hybrid SWA-513 / NoPE GQA + MoE GGUF + DFlash2; text | [Usage](flint-v1.1/README.md) | [BENCHMARKS](flint-v1.1/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | Q4_0 GGUF + MTP; text | — | [BENCHMARKS](gemma-4-26b/BENCHMARKS.md) |
 | Gemma 4 12B | Q4_K_M GGUF + MTP; text, image and audio input | — | [BENCHMARKS](gemma-4-12b/BENCHMARKS.md) |
 | GPT-OSS 20B | GGUF; text, harmony tool calls | — | [BENCHMARKS](gpt-oss-20b/BENCHMARKS.md) |

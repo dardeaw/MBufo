@@ -84,6 +84,13 @@ LLM_ENGINES = [
         "moe_expected": True,
     },
     {
+        "engine": "flint",
+        "arch": "flint",
+        "adapter": None,
+        "runner": "src/cli/serve/runners/flint_runner.cpp",
+        "moe_expected": True,
+    },
+    {
         "engine": "laguna",
         "arch": "laguna",
         "adapter": "src/models/laguna/engine_adapter.hpp",
@@ -587,10 +594,16 @@ def build_engine_matrix(repo: Path, kv_grandfathered: set[str]) -> list[dict]:
         has_cont = "ContinuationCapable" in adapter_text or "Continuation(" in adapter_text
         has_runner_decl = "ContractDeclarations()" in runner_text
         has_attn_decl = "AttentionDeclaration()" in runner_text
-        has_kv_support = bool(
-            re.search(r"\bDescribe\w*KvSupport\b", adapter_text + "\n" + runner_text)
+        desc_cpp_path = repo / f"src/models/{spec['engine']}/contract_descriptors.cpp"
+        desc_cpp_text = (
+            desc_cpp_path.read_text(encoding="utf-8", errors="replace")
+            if desc_cpp_path.is_file()
+            else ""
         )
-        has_split_k = "SplitKOrigin::" in (adapter_cpp_text + "\n" + runner_text)
+        has_kv_support = bool(
+            re.search(r"\bDescribe\w*KvSupport\b", adapter_text + "\n" + desc_cpp_text + "\n" + runner_text)
+        )
+        has_split_k = "SplitKOrigin::" in (adapter_cpp_text + "\n" + desc_cpp_text + "\n" + runner_text)
         macros = re.findall(r"\b(MBUFO_RUNNER_[A-Z0-9_]+)\b", runner_text)
         has_rb_override = "ReasoningBudgetTags()" in runner_text
 
@@ -1092,8 +1105,8 @@ def check_invariants(report: dict) -> list[str]:
             errors.append(
                 f"header #ifdef data member (B18): {h['file']}:{h['line']} ({h['declaration']})"
             )
-    if len(report["llm_matrix"]) != 14:
-        errors.append(f"expected 14 LLM engines in matrix, got {len(report['llm_matrix'])}")
+    if len(report["llm_matrix"]) != 15:
+        errors.append(f"expected 15 LLM engines in matrix, got {len(report['llm_matrix'])}")
     for row in report["llm_matrix"]:
         if not row["runner_contract_declarations"]:
             errors.append(f"runner missing ContractDeclarations() (A1): {row['engine']} ({row['runner_file']})")
@@ -1104,8 +1117,8 @@ def check_invariants(report: dict) -> list[str]:
         if not row["split_k_origin"]:
             errors.append(f"engine missing SplitKOrigin declaration (A2): {row['engine']}")
     a2 = report.get("a2_attention", {})
-    if not a2.get("present") or a2.get("engine_count") != 14:
-        errors.append(f"attention_golden.json missing or incomplete (got {a2.get('engine_count', 0)}/14)")
+    if not a2.get("present") or a2.get("engine_count") != 15:
+        errors.append(f"attention_golden.json missing or incomplete (got {a2.get('engine_count', 0)}/15)")
     else:
         expected_names = sorted(e["engine"] for e in LLM_ENGINES)
         actual_names = sorted(a2.get("engine_names", []))
@@ -1253,7 +1266,7 @@ def format_summary(report: dict) -> str:
         f"B18 header #ifdef data members: {len(hdrs)}",
         f"OOP runners={oop.get('runner_count', 0)}, unregistered={len(oop.get('unregistered_runner_files', []))}, violations={len(oop.get('violations', []))}, empty_reasons={len(oop.get('empty_reason_hits', []))}, adapters_hip_coupled={len(oop.get('adapter_hip_coupled', []))}",
         f"A1  LLM runner ContractDeclarations: {decl_ok}/{len(report['llm_matrix'])}; ValidateRunnerContracts sites: {len(b1['validate_runner_contracts_calls'])}; PublishLoadedTextRunner calls: {len(b1['publish_loaded_text_runner_calls'])}",
-        f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/14 (baseline_ok={a2.get('baseline_ok', 0)}, exempt={a2.get('exempt_count', 0)}, unexempt_gap={len(a2.get('unexempt_baseline_gaps', []))}); llm_kv_loaders={a2.get('llm_loader_count', 0)} (uncovered={len(a2.get('uncovered_llm_loaders', []))}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
+        f"A2  AttentionDeclaration: {attn_ok}/{len(report['llm_matrix'])}; KvSupport: {kv_ok}/{len(report['llm_matrix'])}; SplitKOrigin: {sk_ok}/{len(report['llm_matrix'])}; golden: {a2.get('engine_count', 0)}/{len(report['llm_matrix'])} (baseline_ok={a2.get('baseline_ok', 0)}, exempt={a2.get('exempt_count', 0)}, unexempt_gap={len(a2.get('unexempt_baseline_gaps', []))}); llm_kv_loaders={a2.get('llm_loader_count', 0)} (uncovered={len(a2.get('uncovered_llm_loaders', []))}); B5 early_rewrites={a2.get('serve_early_kv_rewrites', -1)}",
         f"A3  B-interfaces: {len(a3.get('b_interfaces', []))}/5; ProbeRunner={a3.get('probe_runner_defined', False)}; ops(mixed={cov.get('MixedBatchOps', 0)},joint={cov.get('JointPrefillOps', 0)},decode={cov.get('BatchedDecodeOps', 0)},adv={cov.get('BatchedAdvanceOps', 0)},coop={cov.get('CooperativePrefillOps', 0)})",
         f"P0-1 MixedBatchRefused: {p0e['mixed_batch_refused_total']} sites ({p0e['mixed_batch_refused_throw_catch']} throw/catch), *refused out-params: {p0e['refused_out_param_total']} across {len(p0e['refused_out_param_files'])} files, MBUFO_RUNNER_* macros: {p0e['runner_macro_total']}",
         f"P0-2 MBUFO_* getenv: {p0v['unique_count']} unique ({p0v['behavioral_count']} behavioral, {p0v['diagnostic_count']} diagnostic), {p0v['total_calls']} calls",

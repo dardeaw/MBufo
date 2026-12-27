@@ -3151,20 +3151,31 @@ namespace mbufo::server::chat_internal {
 // </tool_calls:opensource>
 // Also tolerates missing `</arg_key:opensource>` before `<arg_value:opensource>`
 // and (when !partial) missing trailing closing tags.
-void ParseHy4Calls(
+struct XmlArgCallTags {
+  std::string_view calls_open;
+  std::string_view calls_close;
+  std::string_view call_open;
+  std::string_view call_close;
+  std::string_view key_open;
+  std::string_view key_close;
+  std::string_view val_open;
+  std::string_view val_close;
+};
+
+void ParseXmlArgCalls(
     std::string_view text_from_marker,
     std::span<const tokenization::ChatTool> tools,
     std::vector<chat_internal::ParsedToolCall>* out,
     std::vector<std::pair<std::size_t, std::size_t>>* spans,
-    bool partial) {
-  constexpr std::string_view kCallsOpen = "<tool_calls:opensource>";
-  constexpr std::string_view kCallsClose = "</tool_calls:opensource>";
-  constexpr std::string_view kCallOpen = "<tool_call:opensource>";
-  constexpr std::string_view kCallClose = "</tool_call:opensource>";
-  constexpr std::string_view kKeyOpen = "<arg_key:opensource>";
-  constexpr std::string_view kKeyClose = "</arg_key:opensource>";
-  constexpr std::string_view kValOpen = "<arg_value:opensource>";
-  constexpr std::string_view kValClose = "</arg_value:opensource>";
+    bool partial, const XmlArgCallTags& tags) {
+  const auto kCallsOpen = tags.calls_open;
+  const auto kCallsClose = tags.calls_close;
+  const auto kCallOpen = tags.call_open;
+  const auto kCallClose = tags.call_close;
+  const auto kKeyOpen = tags.key_open;
+  const auto kKeyClose = tags.key_close;
+  const auto kValOpen = tags.val_open;
+  const auto kValClose = tags.val_close;
 
   auto trim = [](std::string_view v) -> std::string_view {
     while (!v.empty() && (v.front() == ' ' || v.front() == '\t' ||
@@ -3179,7 +3190,9 @@ void ParseHy4Calls(
   std::size_t pos = 0;
   while (pos < text_from_marker.size()) {
     const std::size_t next_call = text_from_marker.find(kCallOpen, pos);
-    const std::size_t next_calls = text_from_marker.find(kCallsOpen, pos);
+    const std::size_t next_calls =
+        kCallsOpen.empty() ? std::string_view::npos
+                           : text_from_marker.find(kCallsOpen, pos);
     if (next_call == std::string_view::npos) break;
 
     const std::size_t span_begin =
@@ -3195,7 +3208,6 @@ void ParseHy4Calls(
     const std::string_view body =
         text_from_marker.substr(body_pos, body_end - body_pos);
 
-    // Function name runs up to first <arg_key:opensource> or end of body.
     const std::size_t first_key = body.find(kKeyOpen);
     const std::string_view name =
         trim(first_key == std::string_view::npos ? body
@@ -3225,7 +3237,6 @@ void ParseHy4Calls(
         }
         const std::string_view val_raw = body.substr(vstart, vend - vstart);
         if (!key.empty()) {
-          // Check parameter schema if available; default to string value.
           bool as_string = true;
           for (const auto& tool : tools) {
             if (tool.name == name) {
@@ -3259,21 +3270,48 @@ void ParseHy4Calls(
                        vclose != std::string_view::npos ? vclose + kValClose.size()
                                                         : vend);
       }
-      // arguments already populated in call.arguments
       out->push_back(std::move(call));
     }
 
     std::size_t span_end = closed ? (call_end + kCallClose.size()) : body_end;
-    const std::size_t calls_close = text_from_marker.find(kCallsClose, span_end);
-    if (calls_close != std::string_view::npos &&
-        trim(text_from_marker.substr(span_end, calls_close - span_end)).empty()) {
-      span_end = calls_close + kCallsClose.size();
+    if (!kCallsClose.empty()) {
+      const std::size_t calls_close = text_from_marker.find(kCallsClose, span_end);
+      if (calls_close != std::string_view::npos &&
+          trim(text_from_marker.substr(span_end, calls_close - span_end)).empty()) {
+        span_end = calls_close + kCallsClose.size();
+      }
     }
     if (spans != nullptr) {
       spans->emplace_back(span_begin, span_end);
     }
     pos = span_end;
   }
+}
+
+void ParseHy4Calls(
+    std::string_view text_from_marker,
+    std::span<const tokenization::ChatTool> tools,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans,
+    bool partial) {
+  ParseXmlArgCalls(text_from_marker, tools, out, spans, partial,
+                   {"<tool_calls:opensource>", "</tool_calls:opensource>",
+                    "<tool_call:opensource>", "</tool_call:opensource>",
+                    "<arg_key:opensource>", "</arg_key:opensource>",
+                    "<arg_value:opensource>", "</arg_value:opensource>"});
+}
+
+void ParseFlintCalls(
+    std::string_view text_from_marker,
+    std::span<const tokenization::ChatTool> tools,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans,
+    bool partial) {
+  ParseXmlArgCalls(text_from_marker, tools, out, spans, partial,
+                   {"", "",
+                    "<tool_call>", "</tool_call>",
+                    "<arg_key>", "</arg_key>",
+                    "<arg_value>", "</arg_value>"});
 }
 
 const IChatDialect& SelectToolDialect(ToolMarkerSet markers,
@@ -3484,6 +3522,13 @@ ParsedGeneration ParseGeneration(
         ctx.record_spans = true;
         ParseHy4Calls(text_from_tools, tools, &parsed.tool_calls, &spans,
                       partial);
+      } else if (text_from_tools.find("<tool_call>") !=
+                     std::string_view::npos &&
+                 text_from_tools.find("<arg_key>") !=
+                     std::string_view::npos) {
+        ctx.record_spans = true;
+        ParseFlintCalls(text_from_tools, tools, &parsed.tool_calls, &spans,
+                        partial);
       } else {
         const IChatDialect& dialect =
             SelectToolDialect(markers, text_from_tools, false);
