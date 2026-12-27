@@ -3141,6 +3141,140 @@ namespace mbufo::server::chat_internal {
 // by path: unconstrained recovery parses the DSML envelope, while the
 // structured path already delegated non-Qwen envelopes to ParseGeneration
 // and reaches here only for the Qwen-envelope form.
+
+// Hy4-Flash / Hy4.1-Flash native `:opensource` XML tool-call parser:
+// <tool_calls:opensource>
+//   <tool_call:opensource>NAME
+//     <arg_key:opensource>KEY</arg_key:opensource>
+//     <arg_value:opensource>VAL</arg_value:opensource>
+//   </tool_call:opensource>
+// </tool_calls:opensource>
+// Also tolerates missing `</arg_key:opensource>` before `<arg_value:opensource>`
+// and (when !partial) missing trailing closing tags.
+void ParseHy4Calls(
+    std::string_view text_from_marker,
+    std::span<const tokenization::ChatTool> tools,
+    std::vector<chat_internal::ParsedToolCall>* out,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans,
+    bool partial) {
+  constexpr std::string_view kCallsOpen = "<tool_calls:opensource>";
+  constexpr std::string_view kCallsClose = "</tool_calls:opensource>";
+  constexpr std::string_view kCallOpen = "<tool_call:opensource>";
+  constexpr std::string_view kCallClose = "</tool_call:opensource>";
+  constexpr std::string_view kKeyOpen = "<arg_key:opensource>";
+  constexpr std::string_view kKeyClose = "</arg_key:opensource>";
+  constexpr std::string_view kValOpen = "<arg_value:opensource>";
+  constexpr std::string_view kValClose = "</arg_value:opensource>";
+
+  auto trim = [](std::string_view v) -> std::string_view {
+    while (!v.empty() && (v.front() == ' ' || v.front() == '\t' ||
+                          v.front() == '\r' || v.front() == '\n'))
+      v.remove_prefix(1);
+    while (!v.empty() && (v.back() == ' ' || v.back() == '\t' ||
+                          v.back() == '\r' || v.back() == '\n'))
+      v.remove_suffix(1);
+    return v;
+  };
+
+  std::size_t pos = 0;
+  while (pos < text_from_marker.size()) {
+    const std::size_t next_call = text_from_marker.find(kCallOpen, pos);
+    const std::size_t next_calls = text_from_marker.find(kCallsOpen, pos);
+    if (next_call == std::string_view::npos) break;
+
+    const std::size_t span_begin =
+        (next_calls != std::string_view::npos && next_calls < next_call)
+            ? next_calls
+            : next_call;
+    std::size_t body_pos = next_call + kCallOpen.size();
+    std::size_t call_end = text_from_marker.find(kCallClose, body_pos);
+    const bool closed = call_end != std::string_view::npos;
+    if (!closed && partial) break;
+    const std::size_t body_end =
+        closed ? call_end : text_from_marker.size();
+    const std::string_view body =
+        text_from_marker.substr(body_pos, body_end - body_pos);
+
+    // Function name runs up to first <arg_key:opensource> or end of body.
+    const std::size_t first_key = body.find(kKeyOpen);
+    const std::string_view name =
+        trim(first_key == std::string_view::npos ? body
+                                                 : body.substr(0, first_key));
+    if (!name.empty()) {
+      chat_internal::ParsedToolCall call;
+      call.name = std::string(name);
+      std::size_t kp = first_key;
+      while (kp != std::string_view::npos) {
+        const std::size_t kstart = kp + kKeyOpen.size();
+        const std::size_t vopen = body.find(kValOpen, kstart);
+        if (vopen == std::string_view::npos) break;
+        const std::size_t kclose = body.find(kKeyClose, kstart);
+        const std::size_t kend =
+            (kclose != std::string_view::npos && kclose < vopen) ? kclose
+                                                                 : vopen;
+        const std::string_view key = trim(body.substr(kstart, kend - kstart));
+        const std::size_t vstart = vopen + kValOpen.size();
+        const std::size_t vclose = body.find(kValClose, vstart);
+        const std::size_t next_k = body.find(kKeyOpen, vstart);
+        std::size_t vend = body.size();
+        if (vclose != std::string_view::npos) {
+          vend = vclose;
+        } else if (next_k != std::string_view::npos) {
+          vend = next_k;
+        }
+        const std::string_view val_raw = body.substr(vstart, vend - vstart);
+        if (!key.empty()) {
+          // Check parameter schema if available; default to string value.
+          bool as_string = true;
+          for (const auto& tool : tools) {
+            if (tool.name == name) {
+              if (const auto schema = chat_internal::TryParseJson(tool.parameters_json);
+                  schema && schema->is_object()) {
+                if (const auto* props = schema->find("properties");
+                    props && props->is_object()) {
+                  if (const auto* ps = props->find(std::string(key));
+                      ps && ps->is_object()) {
+                    if (const auto* ty = ps->find("type");
+                        ty && ty->is_string() && ty->str() != "string") {
+                      as_string = false;
+                    }
+                  }
+                }
+              }
+              break;
+            }
+          }
+          if (!as_string) {
+            if (const auto parsed = chat_internal::TryParseJson(trim(val_raw))) {
+              call.arguments.push_back({std::string(key), parsed->dump()});
+            } else {
+              call.arguments.push_back({std::string(key), std::string(val_raw)});
+            }
+          } else {
+            call.arguments.push_back({std::string(key), std::string(val_raw)});
+          }
+        }
+        kp = body.find(kKeyOpen,
+                       vclose != std::string_view::npos ? vclose + kValClose.size()
+                                                        : vend);
+      }
+      // arguments already populated in call.arguments
+      out->push_back(std::move(call));
+    }
+
+    std::size_t span_end = closed ? (call_end + kCallClose.size()) : body_end;
+    const std::size_t calls_close = text_from_marker.find(kCallsClose, span_end);
+    if (calls_close != std::string_view::npos &&
+        trim(text_from_marker.substr(span_end, calls_close - span_end)).empty()) {
+      span_end = calls_close + kCallsClose.size();
+    }
+    if (spans != nullptr) {
+      spans->emplace_back(span_begin, span_end);
+    }
+    pos = span_end;
+  }
+}
+
 const IChatDialect& SelectToolDialect(ToolMarkerSet markers,
                                       std::string_view text_from_tools,
                                       bool structured) {
@@ -3342,11 +3476,20 @@ ParsedGeneration ParseGeneration(
       ctx.marker_in_quote = quotes.UnclosedAt(marker);
       ctx.markers = markers;
       ctx.text_from_marker = text_from_tools;
-      const IChatDialect& dialect =
-          SelectToolDialect(markers, text_from_tools, false);
-      ctx.record_spans = &dialect == &DeepSeekDialectInstance();
-      dialect.ParseCalls(parsed.text, ctx, &parsed.tool_calls,
-                         ctx.record_spans ? &spans : nullptr);
+      if (text_from_tools.find("<tool_call:opensource>") !=
+              std::string_view::npos ||
+          text_from_tools.find("<tool_calls:opensource>") !=
+              std::string_view::npos) {
+        ctx.record_spans = true;
+        ParseHy4Calls(text_from_tools, tools, &parsed.tool_calls, &spans,
+                      partial);
+      } else {
+        const IChatDialect& dialect =
+            SelectToolDialect(markers, text_from_tools, false);
+        ctx.record_spans = &dialect == &DeepSeekDialectInstance();
+        dialect.ParseCalls(parsed.text, ctx, &parsed.tool_calls,
+                           ctx.record_spans ? &spans : nullptr);
+      }
     }
     std::erase_if(parsed.tool_calls, [&](const auto& call) {
       return std::ranges::none_of(
