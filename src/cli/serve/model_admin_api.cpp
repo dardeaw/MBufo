@@ -355,6 +355,8 @@ std::size_t GgufSsdPleBytes(const std::filesystem::path& shard) {
           return static_cast<std::size_t>((elems / 32) * 34);
         case 20:
           return static_cast<std::size_t>((elems / 32) * 18);
+        case 43:  // F8_E4M3 (1 byte/elem)
+          return static_cast<std::size_t>(elems);
         case 134:
           return static_cast<std::size_t>((elems / 32) * 14);
         default:
