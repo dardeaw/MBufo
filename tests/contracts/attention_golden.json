@@ -14,6 +14,8 @@
       "kv_native_modes": ["f16"],
       "kv_default_fallback": "f16",
       "meets_kv_baseline": false,
+      "baseline_exempt": true,
+      "exemption_expiry": "2027-06-30",
       "baseline_gap_reason": "MLA compressed latent KV has no blocked Q8 or K8V4 layout yet"
     },
     {
@@ -26,6 +28,8 @@
       "kv_native_modes": ["f16"],
       "kv_default_fallback": "f16",
       "meets_kv_baseline": false,
+      "baseline_exempt": true,
+      "exemption_expiry": "2027-06-30",
       "baseline_gap_reason": "deepseek41flash uses compressed MLA/FP4 KV; blocked Q8/K8V4 N/A unless tiered (B-1)"
     },
     {
@@ -70,7 +74,8 @@
       "split_k_origin": "model-private",
       "kv_native_modes": ["f16", "q8", "k8v4"],
       "kv_default_fallback": "k8v4",
-      "meets_kv_baseline": true
+      "meets_kv_baseline": true,
+      "note": "Keys intentionally stay >= 8-bit (post-RoPE outliers; private StoreKvQ8ByPos/AttentionPrefillQ8 take BlockedKvQ8View); k4v8/q4 remain rejected at load"
     },
     {
       "engine": "laguna",
@@ -115,6 +120,8 @@
       "kv_native_modes": ["f16"],
       "kv_default_fallback": "f16",
       "meets_kv_baseline": false,
+      "baseline_exempt": true,
+      "exemption_expiry": "2027-06-30",
       "baseline_gap_reason": "nemochonk sparse MQA/GDP currently supports F16 only (B-1 tiering TBD)"
     },
     {
