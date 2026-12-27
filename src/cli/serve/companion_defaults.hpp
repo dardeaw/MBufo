@@ -24,6 +24,7 @@ struct CompanionDefaults {
   std::string speculative;       // "dflash2", "mtp", "dspark" or empty (off)
   std::string draft_model_path;  // companion draft, when speculative is set
   std::string vision_model_path; // mmproj projector, empty = no vision
+  std::uint32_t default_draft_tokens{0};  // 0 = caller/global default
 };
 
 namespace detail {
@@ -214,7 +215,9 @@ namespace detail {
     // Prefer an explicit draft file over a same-family backbone GGUF
     // (e.g. neutrino-2-draft.gguf next to neutrino-2-packed.gguf).
     out.draft_model_path = detail::Pick(eagle, "draft");
-    if (out.draft_model_path.empty()) {
+    if (!out.draft_model_path.empty()) {
+      out.default_draft_tokens = 4;
+    } else {
       out.draft_model_path =
           detail::Pick(detail::GgufWithPrefix(dir, "dspark-"), "bf16");
     }
