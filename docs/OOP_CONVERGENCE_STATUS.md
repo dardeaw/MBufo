@@ -37,9 +37,10 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
 - **Explicit KV 4-bit Options & `RuntimeConfig`**: `ResolveArchKv()` passes
   explicit `ModelOptions::kv_key_4bit`/`kv_value_4bit`
   (`kv_grid_env_mutations = 0`). `src/core/engine/runtime_config.hpp` defines
-  `RuntimeConfig` and `ProcessRuntimeConfig()`; `text_model_runner.hpp` now has
-  **0** direct `std::getenv(MBUFO_*)` calls (`SharedCheckpointSlack` /
-  `SharedPrefixMinTokens` delegated centrally).
+  `RuntimeConfig` and `ProcessRuntimeConfig()`; both `text_model_runner.hpp`
+  (`SharedCheckpointSlack`, `SharedPrefixMinTokens`) and
+  `text_generation_scheduler.cpp` (`PeerPrefillTokens`, `mixed_mtp`,
+  `mixed_batch`) now have **0** direct behavioral `std::getenv(MBUFO_*)` calls.
 - **Backdoor Registry Hard Caps (`contract_audit.py`)**:
   - **L0 Adapters (`A4-1`/`A4-4`)**: capped at `11/11` `engine_adapter.hpp`
     files (`hy4_flash` included; `0` production `EngineRegistry::Create()` calls).
@@ -68,6 +69,6 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
 | --- | --- | --- |
 | B-3 (`mmq/` 4-way fork) | Formally exempted | See [MMQ_FORK_AUDIT.md](MMQ_FORK_AUDIT.md): 0/45 byte-identical files, 16 diverged, 29 unique. |
 | A4-4/5 (L0 `engine_adapter.*` / `EngineRegistry` retirement) | Deferred (capped `11/11`) | `EngineRegistry::Create()` has **0** production callers; adapters remain only for 7 `registry_pilot_test` targets and `continuation_contract_test`. |
-| B-2 (remaining 167 behavioral `MBUFO_*` env vars) | Capped | Locked against growth (`MAX_BEHAVIORAL_ENV_VARS = 167`); `text_model_runner.hpp` migrated into `ProcessRuntimeConfig()`. Migrate remaining subsystems batch by batch. |
-| B-4 (`B8`/`B9`/`B10`/`B11` private internals) | Capped & audited | Regression-locked in `contract_audit.py` backdoor registry; `B13` verified (`deepseek41` uses `<think>`/`</think>` matching `kDeepSeek`, note `nemochonk` still declares `ReasoningFamily::kUnknown`); `B15` exhaustive contract verified. |
+| B-2 (remaining 167 behavioral `MBUFO_*` env vars) | Capped | Locked against growth (`MAX_BEHAVIORAL_ENV_VARS = 167`); `text_model_runner.hpp` and `text_generation_scheduler.cpp` migrated into `ProcessRuntimeConfig()`. Migrate remaining subsystems batch by batch. |
+| B-4 (`B8`/`B9`/`B10`/`B11` private internals) | Capped & audited | Regression-locked in `contract_audit.py` backdoor registry; `B13` closed (`deepseek41` matches `kDeepSeek`, `nemochonk` now declares `ReasoningFamily::kNemoChonk` matching `low`/`high`/`max`); `B15` exhaustive contract verified. |
 | Live GPU parity matrix | Partial | `nemochonk` `k8v4` verified live (Chinese, code, MTP, snapshot); remaining newly enabled 5-mode engines (`glimmer`, `gptoss`, `llama`, `qwen`/`qwen35moe`, `laguna`, `lfm3`) and `hy4_flash` `<tool_call:opensource>` await an idle GPU window for `verify_live_gate.py`. |

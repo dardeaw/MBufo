@@ -98,6 +98,7 @@ enum class ReasoningFamily : std::uint8_t {
   kGemma4,
   kLfm3,
   kHy4Flash,
+  kNemoChonk,
 };
 
 inline std::optional<ReasoningEffort> TryParseReasoningEffort(
@@ -203,6 +204,17 @@ inline ReasoningCapability CapabilityForFamily(ReasoningFamily family) {
       cap.can_select_effort = true;
       cap.supports_budget = true;
       cap.native_efforts = {ReasoningEffort::kHigh};
+      cap.default_effort = ReasoningEffort::kHigh;
+      return cap;
+    case ReasoningFamily::kNemoChonk:
+      // NemoChonk template accepts low/high/max (default high); budget tags
+      // are empty so token budgets are not enforced.
+      cap.support = ThinkingSupport::kNative;
+      cap.can_disable = false;
+      cap.can_select_effort = true;
+      cap.supports_budget = false;
+      cap.native_efforts = {ReasoningEffort::kLow, ReasoningEffort::kHigh,
+                            ReasoningEffort::kMax};
       cap.default_effort = ReasoningEffort::kHigh;
       return cap;
     case ReasoningFamily::kLlama:

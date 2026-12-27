@@ -30,6 +30,7 @@
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
 #include "src/cli/serve/trace.hpp"
+#include "src/core/engine/runtime_config.hpp"
 
 namespace mbufo::server {
 
@@ -48,14 +49,9 @@ namespace {
 constexpr std::size_t kDecodeProgressInterval = 50;
 constexpr std::size_t kNoSession = std::numeric_limits<std::size_t>::max();
 
-// Prefill step size when only other prefills are waiting (no decoder is runnable). Env MBUFO_PEER_PREFILL_TOKENS.
+// Prefill step size when only other prefills are waiting (no decoder is runnable). Configured via RuntimeConfig (MBUFO_PEER_PREFILL_TOKENS).
 inline std::size_t PeerPrefillTokens() {
-  static const std::size_t v = [] {
-    const char* e = std::getenv("MBUFO_PEER_PREFILL_TOKENS");
-    const long n = e != nullptr ? std::atol(e) : 2048;
-    return n > 0 ? static_cast<std::size_t>(n) : std::size_t{2048};
-  }();
-  return v;
+  return core::engine::ProcessRuntimeConfig().scheduler.peer_prefill_tokens;
 }
 
 struct OutputBudget {
@@ -2171,10 +2167,8 @@ struct TextGenerationScheduler::Impl {
       std::deque<std::shared_ptr<ScheduledRequest>>& prefilling,
       std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
       std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
-    static const bool enabled = [] {
-      const char* e = std::getenv("MBUFO_MIXED_MTP");
-      return e == nullptr || e[0] == '\0' || e[0] != '0';
-    }();
+    const bool enabled =
+        core::engine::ProcessRuntimeConfig().scheduler.mixed_mtp;
     if (!enabled || prefilling.empty() || decoding.empty())
       return false;
     // Same service order as the unmerged path: a prefill that finishes in
@@ -2478,10 +2472,8 @@ struct TextGenerationScheduler::Impl {
       std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
     if (!mixed_prefill_decode_supported || runner_plan.mixed == nullptr)
       return false;
-    static const bool mixed_batches = [] {
-      const char* e = std::getenv("MBUFO_MIXED_BATCH");
-      return e == nullptr || e[0] != '0';
-    }();
+    const bool mixed_batches =
+        core::engine::ProcessRuntimeConfig().scheduler.mixed_batch;
     if (!mixed_batches)
       return false;
     auto& prefill_req = prefilling.front();

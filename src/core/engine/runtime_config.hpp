@@ -22,6 +22,9 @@ struct KvRuntimeConfig {
 struct SchedulerRuntimeConfig {
   std::size_t shared_prefix_min_tokens = 64;
   std::size_t shared_checkpoint_slack_tokens = 4;
+  std::size_t peer_prefill_tokens = 2048;
+  bool mixed_mtp = true;
+  bool mixed_batch = true;
 };
 
 /// Canonical typed runtime configuration surface for progressive B-2 env
@@ -45,6 +48,16 @@ struct RuntimeConfig {
     if (const char* e = std::getenv("MBUFO_SHARED_PREFIX_MIN")) {
       const long n = std::atol(e);
       if (n >= 1) out.scheduler.shared_prefix_min_tokens = static_cast<std::size_t>(n);
+    }
+    if (const char* e = std::getenv("MBUFO_PEER_PREFILL_TOKENS")) {
+      const long n = std::atol(e);
+      if (n > 0) out.scheduler.peer_prefill_tokens = static_cast<std::size_t>(n);
+    }
+    if (const char* e = std::getenv("MBUFO_MIXED_MTP")) {
+      out.scheduler.mixed_mtp = (e[0] == '\0' || e[0] != '0');
+    }
+    if (const char* e = std::getenv("MBUFO_MIXED_BATCH")) {
+      out.scheduler.mixed_batch = (e[0] != '0');
     }
     return out;
   }();

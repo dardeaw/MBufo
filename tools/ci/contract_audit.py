@@ -932,6 +932,15 @@ def scan_backdoor_registry(repo: Path) -> dict:
         for m in re.finditer(r"std::getenv\s*\(\s*\"(MBUFO_[^\"]+)\"\s*\)", rh):
             runner_hdr_getenv_hits.append(m.group(1))
 
+    sched_cpp = repo / "src/cli/serve/text_generation_scheduler.cpp"
+    sched_beh_getenv_hits = []
+    if sched_cpp.is_file():
+        sh = _strip_cpp_comments(sched_cpp.read_text(encoding="utf-8", errors="replace"))
+        for m in re.finditer(r"std::getenv\s*\(\s*\"(MBUFO_[^\"]+)\"\s*\)", sh):
+            name = m.group(1)
+            if not DIAGNOSTIC_ENV_RE.search(name):
+                sched_beh_getenv_hits.append(name)
+
     return {
         "tool_format_mismatches": tool_format_mismatches,
         "l0_engine_adapters": l0_adapters,
@@ -943,6 +952,7 @@ def scan_backdoor_registry(repo: Path) -> dict:
         "b15_sidecar_known_table": sidecar_has_known,
         "b15_warmup_switch_exhaustive": warmup_exhaustive,
         "text_model_runner_hpp_getenv_hits": runner_hdr_getenv_hits,
+        "scheduler_behavioral_getenv_hits": sched_beh_getenv_hits,
     }
 
 
@@ -1141,6 +1151,11 @@ def check_invariants(report: dict) -> list[str]:
         errors.append(
             f"direct std::getenv(MBUFO_*) returned in text_model_runner.hpp (B-2): "
             f"{bd['text_model_runner_hpp_getenv_hits']}"
+        )
+    if bd.get("scheduler_behavioral_getenv_hits"):
+        errors.append(
+            f"behavioral std::getenv(MBUFO_*) returned in text_generation_scheduler.cpp (B-2): "
+            f"{bd['scheduler_behavioral_getenv_hits']}"
         )
     return errors
 

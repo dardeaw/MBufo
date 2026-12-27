@@ -539,7 +539,7 @@ public:
   }
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
-    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kUnknown);
+    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kNemoChonk);
   }
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
     return {"", "", {}};
