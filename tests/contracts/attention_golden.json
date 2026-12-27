@@ -113,11 +113,12 @@
       "kv_native_modes": [
         "f16",
         "q8",
-        "k8v4"
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
       "kv_default_fallback": "k8v4",
-      "meets_kv_baseline": true,
-      "note": "Keys intentionally stay >= 8-bit (post-RoPE outliers; private StoreKvQ8ByPos/AttentionPrefillQ8 take BlockedKvQ8View); k4v8/q4 remain rejected at load"
+      "meets_kv_baseline": true
     },
     {
       "engine": "laguna",
@@ -266,13 +267,14 @@
       "prefill_origin": "model-private",
       "split_k_origin": "none",
       "kv_native_modes": [
-        "f16"
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
       ],
-      "kv_default_fallback": "f16",
-      "meets_kv_baseline": false,
-      "baseline_exempt": true,
-      "exemption_expiry": "2027-06-30",
-      "baseline_gap_reason": "hy4_flash uses hybrid sparse MLA and SWA ring buffers; blocked Q8/K8V4 are not yet enabled on this engine"
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     }
   ]
 }

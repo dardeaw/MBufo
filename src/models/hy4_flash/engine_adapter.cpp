@@ -36,7 +36,7 @@ std::shared_ptr<ServingModel> ServingModel::Load(
   const std::uint32_t requested_ctx =
       options.max_context > 0 ? options.max_context : 131072u;
 
-  impl->target = Model::Load(model_path, error, requested_ctx);
+  impl->target = Model::Load(model_path, error, requested_ctx, options.kv_mode);
   if (!impl->target) return nullptr;
 
   core::GgufOpenOptions gguf_opts;
@@ -226,14 +226,8 @@ core::engine::AttentionKernelInfo DescribeHy4FlashAttentionKernels() {
 
 core::engine::KvSupport DescribeHy4FlashKvSupport() {
   core::engine::KvSupport kv;
-  kv.native_modes = core::engine::KvMode::kF16;
-  kv.default_fallback = core::engine::KvMode::kF16;
-  kv.fallback_reason =
-      "hy4_flash sparse MLA + pooled indexer + SWA rings currently use fixed "
-      "F16/latent layout";
-  kv.baseline_gap_reason =
-      "hy4_flash uses hybrid sparse MLA and SWA ring buffers; blocked Q8/K8V4 "
-      "are not yet enabled on this engine";
+  kv.native_modes = core::engine::kKvAllFive;
+  kv.default_fallback = core::engine::KvMode::kK8V4;
   return kv;
 }
 

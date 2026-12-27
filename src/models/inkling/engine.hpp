@@ -44,8 +44,10 @@ struct ModelOptions {
   // field) rather than a mapped default. Lets the session tell "default
   // q8" apart from an explicit q4-family request that arrived as "q8".
   bool kv_cache_quant_supplied = false;
-  // Explicit 4-bit value grid selection (replaces process-global MBUFO_KV_V4
-  // propagation from ResolveArchKv; nullopt keeps standalone env fallback).
+  // Explicit 4-bit key/value grid selection (replaces process-global
+  // MBUFO_KV_Q4/MBUFO_KV_V4 propagation from ResolveArchKv; nullopt keeps
+  // standalone env fallback).
+  std::optional<bool> kv_key_4bit;
   std::optional<bool> kv_value_4bit;
   std::string vision_model_path;
   std::string dspark_model_path;
@@ -90,6 +92,9 @@ class Model final : public std::enable_shared_from_this<Model>,
   }
   [[nodiscard]] bool KvCacheQuantSupplied() const noexcept {
     return options_.kv_cache_quant_supplied;
+  }
+  [[nodiscard]] std::optional<bool> KvKey4Bit() const noexcept {
+    return options_.kv_key_4bit;
   }
   [[nodiscard]] std::optional<bool> KvValue4Bit() const noexcept {
     return options_.kv_value_4bit;
@@ -552,7 +557,7 @@ private:
   // blocked_kv format (see blocked_kv_codec.hpp); keys always stay 8-bit
   // (post-RoPE outliers need the range), values may pack to 4-bit.
   // Attention fused-dequantizes on read through the trait codec.
-  enum class KvMode : std::uint8_t { kF16, kQ8, kK8V4 };
+  enum class KvMode : std::uint8_t { kF16, kQ8, kK8V4, kK4V8, kQ4 };
   KvMode kv_mode_ = KvMode::kF16;
   std::uint32_t kv_row_stride_k_ = 0;  // per-token K row bytes
   std::uint32_t kv_row_stride_v_ = 0;  // per-token V row bytes

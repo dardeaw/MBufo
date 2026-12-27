@@ -980,10 +980,10 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
       const float* qfull = b.qfull + std::size_t{s} * B * kHeads * kLatent;
       const float* kva = b.kva + std::size_t{s} * B * kLatent;
       float* att = b.att + std::size_t{s} * B * kHeads * kKvLora;
-      HY4_CHECK(hy4_dfly_attention(
-          qfull, session.KvRows(tl), session.KvRing(tl), sel, sel_count,
-          frontier, kva, l.sinks.f32(), scale, att, B, kHeads, kLatent, kKvLora,
-          b.attn_work, b.attn_work_floats, st));
+      HY4_CHECK(hy4_dfly_attention_kv(
+          qfull, session.KvRows(tl), session.KvRing(tl), session.KvMode(), sel,
+          sel_count, frontier, kva, l.sinks.f32(), scale, att, B, kHeads,
+          kLatent, kKvLora, b.attn_work, b.attn_work_floats, st));
     }
     HY4_CHECK(hy4_gemv_q8_0_grouped(l.wv_b.data, b.att, b.attv, kHeadV, kKvLora, kHeads, n,
                                     std::uint64_t{kHeads} * kKvLora, kKvLora, std::uint64_t{kHeads} * kHeadV, kHeadV,
@@ -1217,10 +1217,11 @@ bool Drafter::DraftBatch(std::span<const Session* const> sessions,
         }
         const float* qfull_j = b.qfull + std::size_t{j} * kHeads * kLatent;
         float* att_j = b.att + std::size_t{j} * kHeads * kKvLora;
-        HY4_CHECK(hy4_dfly_attention(
-            qfull_j, session.KvRows(ac_tl), session.KvRing(ac_tl), sel,
-            sel_count, frontier, nullptr, ac_sinks_.f32(), scale, att_j, 1,
-            kHeads, kLatent, kKvLora, b.attn_work, b.attn_work_floats, st));
+        HY4_CHECK(hy4_dfly_attention_kv(
+            qfull_j, session.KvRows(ac_tl), session.KvRing(ac_tl),
+            session.KvMode(), sel, sel_count, frontier, nullptr,
+            ac_sinks_.f32(), scale, att_j, 1, kHeads, kLatent, kKvLora,
+            b.attn_work, b.attn_work_floats, st));
         HY4_CHECK(hy4_dfly_block_gated_attn(
             qfull_j, b.ac_block_kv + std::size_t{s} * B * kLatent,
             ac_block_rel_bias_.f32(), ac_block_sink_.f32(),

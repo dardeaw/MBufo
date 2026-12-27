@@ -173,19 +173,15 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
 
 /// KV options the requested model actually honors, in UI preference order.
 /// DeepSeek V4 / V4.1 use model-fixed MLA compressed KV (only "f16" is accepted
-/// on the wire); Inkling keeps keys >= 8-bit; all other GPU chat engines accept
-/// all five modes. Encoders/sidecars have no KV.
+/// on the wire); all other GPU chat engines (including inkling2/neutrino-2 and
+/// hy_v4_flash) accept all five modes. Encoders/sidecars have no KV.
 std::vector<std::string> CatalogKvOptions(const std::string& arch,
                                           bool is_chat_gpu) {
   if (!is_chat_gpu)
     return {};
   if (arch == "deepseek4" || arch == "deepseek4-dspark" ||
-      arch == "deepseek41" || arch == "deepseek41-dspark" ||
-      arch == "hy_v4_flash") {
+      arch == "deepseek41" || arch == "deepseek41-dspark") {
     return {"f16"};
-  }
-  if (arch == "inkling2") {
-    return {"k8v4", "q8", "f16"};
   }
   return {"k8v4", "q8", "k4v8", "q4", "f16"};
 }
@@ -523,7 +519,8 @@ GgufRole ClassifyGguf(const std::filesystem::path& p) {
   if (lower_name.find("dflash") != std::string::npos) {
     return GgufRole::kDraftDFlash;
   }
-  if (lower_name.find("dspark") != std::string::npos) {
+  if (lower_name.find("dspark") != std::string::npos ||
+      lower_name.find("dfly") != std::string::npos) {
     return GgufRole::kDraftDSpark;
   }
   return GgufRole::kMainModel;
@@ -594,8 +591,9 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
   const bool is_qwen38 = hay.find("qwen3.8") != std::string::npos ||
                          hay.find("qwen4") != std::string::npos;
   const bool is_inkling = hay.find("inkling") != std::string::npos;
+  const bool is_neutrino = hay.find("neutrino") != std::string::npos;
 
-  if (has_mmproj || is_glimmer || is_qwen38 || is_inkling ||
+  if (has_mmproj || is_glimmer || is_qwen38 || (is_inkling && !is_neutrino) ||
                      hay.find("-vl") != std::string::npos ||
                      hay.find("vision") != std::string::npos) {
     prof.has_vision = true;
@@ -1310,6 +1308,10 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
                             id_lower.find("lfm3") != std::string::npos;
     const bool is_inkling = fam_lower.find("inkling") != std::string::npos ||
                             id_lower.find("inkling") != std::string::npos;
+    const bool is_neutrino = fam_lower.find("neutrino") != std::string::npos ||
+                             id_lower.find("neutrino") != std::string::npos;
+    const bool is_hy4_flash = fam_lower.find("hy4") != std::string::npos ||
+                              id_lower.find("hy4") != std::string::npos;
     if (is_inkling && id_lower.find("q4_k_xl") != std::string::npos) {
       continue;
     }
@@ -1328,8 +1330,12 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       supported_spec.push_back("mtp");
     } else if (is_qwen38_27b || is_glimmer) {
       supported_spec.push_back("dflash2");
-    } else if (is_deepseek_v4 || is_inkling) {
+    } else if (is_deepseek_v4 || is_hy4_flash) {
       supported_spec.push_back("dspark");
+    } else if (is_inkling || is_neutrino) {
+      supported_spec.push_back("dspark");
+      supported_spec.push_back("dflash2");
+      supported_spec.push_back("mtp");
     }
 
     auto family_matches = [&](const std::string& cand_family) {
@@ -1414,8 +1420,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     // the loader), and LFM3-VL. Prefer BF16 (matching mbufo.service).
     const bool arch_supports_mmproj =
         is_qwen38_flash_next || is_qwen38_27b || is_qwen35_35b_or_ornith ||
-        is_inkling || is_qwen35_dense || is_lfm3_vl || is_gemma4_26b ||
-        is_nemochonk || is_glimmer ||
+        (is_inkling && !is_neutrino) || is_hy4_flash || is_qwen35_dense ||
+        is_lfm3_vl || is_gemma4_26b || is_nemochonk || is_glimmer ||
         id_lower.find("gemma-4") != std::string::npos;
     std::vector<std::pair<int, std::string>> mm_cands;
     if (arch_supports_mmproj) {

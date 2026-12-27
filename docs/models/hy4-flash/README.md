@@ -56,8 +56,8 @@ Place all four files side-by-side inside `hy4-flash/`. Keep the Engram shard
 
 | Layer Group | Layers | Layout | Modes |
 | --- | ---: | --- | --- |
-| Sparse MLA (`deepseek_sparse_attention`) | 11 | Latent KV (`512 + 64`) + compressed indexer (`128`) | `f16`, `q8` (blocked 34 B), `k8v4` |
-| Sliding-Window (`sliding_attention`) | 31 | Fixed 512-token ring buffer + learnable sink (constant per session) | `f16`, `q8` (blocked 34 B), `k8v4` |
+| Sparse MLA (`deepseek_sparse_attention`) | 11 | Latent KV (`512 + 64`) + compressed indexer (`128`) | `f16` (1152 B), `q8` (612 B), `k8v4` (900 B), `k4v8` (868 B), `q4` (324 B) |
+| Sliding-Window (`sliding_attention`) | 31 | Fixed 512-token ring buffer + learnable sink (constant per session) | `f16` (1152 B), `q8` (612 B), `k8v4` (900 B), `k4v8` (868 B), `q4` (324 B) |
 | DFly2 / DFly2.1 Drafter | — | **KV Share + Index Share** referencing target sparse KV | Zero extra KV VRAM |
 
 ## Mixed-Batch & Joint Prefill

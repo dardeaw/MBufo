@@ -63,12 +63,27 @@ std::string Model::Exl3Identity() const {
 
 std::unique_ptr<Model> Model::Load(const std::string& trunk_path,
                                    std::string* error,
-                                   std::uint32_t max_context) {
+                                   std::uint32_t max_context, int kv_mode) {
   std::error_code ec;
   if (std::filesystem::is_directory(trunk_path, ec)) {
-    return LoadExl3(trunk_path, error, max_context);
+    auto exl3_model = LoadExl3(trunk_path, error, max_context);
+    if (exl3_model) exl3_model->kv_mode_ = kv_mode;
+    return exl3_model;
   }
   std::unique_ptr<Model> m(new Model());
+  m->kv_mode_ = kv_mode;
+  {
+    const char* kv_label = "f16";
+    switch (kv_mode) {
+      case HY4_KV_Q8: kv_label = "q8"; break;
+      case HY4_KV_K8V4: kv_label = "k8v4"; break;
+      case HY4_KV_K4V8: kv_label = "k4v8"; break;
+      case HY4_KV_Q4: kv_label = "q4"; break;
+      default: break;
+    }
+    std::fprintf(stderr, "[hy4] kv_cache=%s row_bytes=%u\n", kv_label,
+                 hy4_kv_row_bytes(576u, 512u, kv_mode));
+  }
   m->max_chunk_ = mem::DemandMapped()
                       ? (max_context != 0 && max_context <= kWideContext
                              ? kMaxChunk

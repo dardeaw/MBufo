@@ -211,7 +211,13 @@ namespace detail {
     // DSpark/DFlash2 drafts on this arch, so it is the default when a
     // matching file sits beside the model; DSpark remains the fallback.
     auto eagle = detail::GgufContaining(dir, "eagle");
-    if (eagle.empty()) eagle = detail::GgufContaining(dir, "neutrino");
+    if (eagle.empty()) {
+      eagle = detail::GgufContaining(dir, "neutrino");
+      std::erase_if(eagle, [](const std::filesystem::path& p) {
+        return detail::LowerAscii(p.filename().string()).find("draft") ==
+               std::string::npos;
+      });
+    }
     // Prefer an explicit draft file over a same-family backbone GGUF
     // (e.g. neutrino-2-draft.gguf next to neutrino-2-packed.gguf).
     out.draft_model_path = detail::Pick(eagle, "draft");
@@ -221,6 +227,14 @@ namespace detail {
       out.draft_model_path =
           detail::Pick(detail::GgufWithPrefix(dir, "dspark-"), "bf16");
     }
+    if (!out.draft_model_path.empty())
+      out.speculative = "dspark";
+  } else if (arch == "hy_v4_flash") {
+    auto mm = detail::GgufWithPrefix(dir, "mmproj");
+    out.vision_model_path = detail::Pick(mm, "bf16");
+    auto dfly = detail::GgufContaining(dir, "dfly");
+    if (dfly.empty()) dfly = detail::GgufContaining(dir / "draft", "dfly");
+    out.draft_model_path = detail::Pick(dfly, "q8_0");
     if (!out.draft_model_path.empty())
       out.speculative = "dspark";
   } else if (arch.starts_with("deepseek4")) {

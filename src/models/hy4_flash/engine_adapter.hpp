@@ -21,6 +21,7 @@ class VisionEncoder;
 
 struct ServingOptions {
   std::uint32_t max_context{0};
+  int kv_mode{0};
   std::string dfly_model_path;
   std::string vision_model_path;
   std::uint32_t max_draft_tokens{0};

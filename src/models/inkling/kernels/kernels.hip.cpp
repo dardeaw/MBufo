@@ -3365,10 +3365,30 @@ __device__ __forceinline__ float4 BlockedDequant4(
 // non-captured path instead calls shared blocked_kv::QuantizeKvRows (engine).
 // One block per (kv-head, 32-elem block); 32 threads cooperatively quantize
 // with per-side amax scales.
-template <typename VCodec>
+template <typename Codec>
+__device__ __forceinline__ void StoreBlockedBlock(
+    std::uint8_t* __restrict__ blk, float val, float scale,
+    std::uint32_t lane, bool live) {
+  if (lane == 0) {
+    bkv::StoreScaleF16(blk + Codec::kBlockBytes - 2, scale);
+  }
+  if constexpr (std::is_same_v<Codec, bkv::KvCodecQ4>) {
+    const std::uint32_t nib = bkv::KvCodecQ4::EncodeNibble(val / scale);
+    const std::uint32_t s0 = (lane * 2U) & 31U;
+    const std::uint32_t lo = __shfl_sync(0xFFFFFFFFFFFFFFFFull, nib, s0);
+    const std::uint32_t hi = __shfl_sync(0xFFFFFFFFFFFFFFFFull, nib, s0 + 1U);
+    if (live && lane < 16U) {
+      blk[lane] = static_cast<std::uint8_t>(lo | (hi << 4));
+    }
+  } else if (live) {
+    blk[lane] = Codec::Encode(val / scale);
+  }
+}
+
+template <typename KCodec, typename VCodec>
 __global__ void StoreKvQ8ByPosKernel(const float* __restrict__ k_in,
                                      const float* __restrict__ v_in,
-                                     BlockedKvQ8View k_cache,
+                                     bkv::BlockedKvView<KCodec> k_cache,
                                      bkv::BlockedKvView<VCodec> v_cache,
                                      const std::uint32_t* __restrict__ d_pos,
                                      std::uint32_t head_dim,
@@ -3391,42 +3411,23 @@ __global__ void StoreKvQ8ByPosKernel(const float* __restrict__ k_in,
     ak = fmaxf(ak, __shfl_xor(ak, off));
     av = fmaxf(av, __shfl_xor(av, off));
   }
-  const float sk = bkv::ScaleFromAmax(ak, bkv::KvCodecQ8::kRange);
+  const float sk = bkv::ScaleFromAmax(ak, KCodec::kRange);
   const float sv = bkv::ScaleFromAmax(av, VCodec::kRange);
   std::uint8_t* kb =
       k_cache.data + static_cast<std::size_t>(slot) * k_cache.row_stride +
       static_cast<std::size_t>(head) * k_cache.head_stride +
-      static_cast<std::size_t>(blk) * bkv::KvCodecQ8::kBlockBytes;
+      static_cast<std::size_t>(blk) * KCodec::kBlockBytes;
   std::uint8_t* vb =
       v_cache.data + static_cast<std::size_t>(slot) * v_cache.row_stride +
       static_cast<std::size_t>(head) * v_cache.head_stride +
       static_cast<std::size_t>(blk) * VCodec::kBlockBytes;
-  if (lane == 0) {
-    bkv::StoreScaleF16(kb + bkv::KvCodecQ8::kBlockBytes - 2, sk);
-    bkv::StoreScaleF16(vb + VCodec::kBlockBytes - 2, sv);
-  }
-  if (live) {
-    kb[lane] = bkv::KvCodecQ8::Encode(kv / sk);
-  }
-  if constexpr (std::is_same_v<VCodec, bkv::KvCodecQ4>) {
-    // Pack two nibbles per byte. Warp-uniform shuffles: byte j of the
-    // payload takes element 2j in the low nibble and 2j+1 in the high one,
-    // matching BlockedDequant4's bit layout.
-    const std::uint32_t nib = bkv::KvCodecQ4::EncodeNibble(vv / sv);
-    const std::uint32_t s0 = (lane * 2U) & 31U;
-    const std::uint32_t lo = __shfl_sync(0xFFFFFFFFFFFFFFFFull, nib, s0);
-    const std::uint32_t hi = __shfl_sync(0xFFFFFFFFFFFFFFFFull, nib, s0 + 1U);
-    if (live && lane < 16U) {
-      vb[lane] = static_cast<std::uint8_t>(lo | (hi << 4));
-    }
-  } else if (live) {
-    vb[lane] = VCodec::Encode(vv / sv);
-  }
+  StoreBlockedBlock<KCodec>(kb, kv, sk, lane, live);
+  StoreBlockedBlock<VCodec>(vb, vv, sv, lane, live);
 }
 
-template <std::uint32_t kQpg, typename VCodec>
+template <std::uint32_t kQpg, typename KCodec, typename VCodec>
 __global__ void __launch_bounds__(256) InklingAttnSplitKGqaQ8Kernel(
-    const float* __restrict__ q, BlockedKvQ8View k_cache,
+    const float* __restrict__ q, bkv::BlockedKvView<KCodec> k_cache,
     bkv::BlockedKvView<VCodec> v_cache, const float* __restrict__ sinks,
     const float* __restrict__ rel, const float* __restrict__ rel_bank,
     float* __restrict__ split_buf, std::uint32_t start_pos,
@@ -3487,7 +3488,7 @@ __global__ void __launch_bounds__(256) InklingAttnSplitKGqaQ8Kernel(
           k_cache.data + static_cast<std::size_t>(KvSlot(window, p + static_cast<std::uint32_t>(u) * 8U)) * k_cache.row_stride + k_head_bytes;
       const std::uint8_t* v_row =
           v_cache.data + static_cast<std::size_t>(KvSlot(window, p + static_cast<std::uint32_t>(u) * 8U)) * v_cache.row_stride + v_head_bytes;
-      k4[u] = BlockedDequant4<bkv::KvCodecQ8>(k_row, lane);
+      k4[u] = BlockedDequant4<KCodec>(k_row, lane);
       v4[u] = BlockedDequant4<VCodec>(v_row, lane);
     }
 #pragma unroll
@@ -3531,7 +3532,7 @@ __global__ void __launch_bounds__(256) InklingAttnSplitKGqaQ8Kernel(
         k_cache.data + static_cast<std::size_t>(KvSlot(window, p)) * k_cache.row_stride + k_head_bytes;
     const std::uint8_t* v_row =
         v_cache.data + static_cast<std::size_t>(KvSlot(window, p)) * v_cache.row_stride + v_head_bytes;
-    const float4 k4 = BlockedDequant4<bkv::KvCodecQ8>(k_row, lane);
+    const float4 k4 = BlockedDequant4<KCodec>(k_row, lane);
     const float4 v4 = BlockedDequant4<VCodec>(v_row, lane);
 
     float bank_val = 0.0F;
@@ -3613,9 +3614,9 @@ __global__ void __launch_bounds__(256) InklingAttnSplitKGqaQ8Kernel(
 
 // Q8 twin of InklingAttnWave32Kernel (generic tok-grid fallback + debug
 // cross-check against the split-K path).
-template <typename VCodec>
+template <typename KCodec, typename VCodec>
 __global__ void __launch_bounds__(256) InklingAttnWave32Q8Kernel(
-    const float* __restrict__ q, BlockedKvQ8View k_cache,
+    const float* __restrict__ q, bkv::BlockedKvView<KCodec> k_cache,
     bkv::BlockedKvView<VCodec> v_cache, const float* __restrict__ sinks,
     const float* __restrict__ rel, const float* __restrict__ rel_bank,
     float* __restrict__ out, std::uint32_t start_pos,
@@ -3657,7 +3658,7 @@ __global__ void __launch_bounds__(256) InklingAttnWave32Q8Kernel(
         k_cache.data + static_cast<std::size_t>(KvSlot(window, p)) * k_cache.row_stride + k_head_bytes;
     const std::uint8_t* v_row =
         v_cache.data + static_cast<std::size_t>(KvSlot(window, p)) * v_cache.row_stride + v_head_bytes;
-    const float4 k4 = BlockedDequant4<bkv::KvCodecQ8>(k_row, lane);
+    const float4 k4 = BlockedDequant4<KCodec>(k_row, lane);
     float dot = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
     for (int off = 16; off > 0; off /= 2) {
       dot += __shfl_xor(dot, off);
@@ -3723,9 +3724,9 @@ __global__ void __launch_bounds__(256) InklingAttnWave32Q8Kernel(
 }
 
 // Q8 twin of InklingAttnWave32ByPosKernel (graph-capture fallback).
-template <typename VCodec>
+template <typename KCodec, typename VCodec>
 __global__ void __launch_bounds__(256) InklingAttnWave32Q8ByPosKernel(
-    const float* __restrict__ q, BlockedKvQ8View k_cache,
+    const float* __restrict__ q, bkv::BlockedKvView<KCodec> k_cache,
     bkv::BlockedKvView<VCodec> v_cache, const float* __restrict__ sinks,
     const float* __restrict__ rel, const float* __restrict__ rel_bank,
     float* __restrict__ out, const std::uint32_t* __restrict__ d_pos,
@@ -3760,7 +3761,7 @@ __global__ void __launch_bounds__(256) InklingAttnWave32Q8ByPosKernel(
         k_cache.data + static_cast<std::size_t>(KvSlot(window, p)) * k_cache.row_stride + kv_head_bytes;
     const std::uint8_t* v_row =
         v_cache.data + static_cast<std::size_t>(KvSlot(window, p)) * v_cache.row_stride + v_kv_head_bytes;
-    const float4 k4 = BlockedDequant4<bkv::KvCodecQ8>(k_row, lane);
+    const float4 k4 = BlockedDequant4<KCodec>(k_row, lane);
     float dot = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
     for (int off = 16; off > 0; off /= 2) dot += __shfl_xor(dot, off);
     float score = dot * scale;
@@ -3837,9 +3838,9 @@ __global__ void CopyKvSlotQ8ByPosKernel(std::uint8_t* __restrict__ cache,
   }
 }
 
-template <typename VCodec>
+template <typename KCodec, typename VCodec>
 static void StoreKvQ8ByPosImpl(const float* k_in, const float* v_in,
-                               const BlockedKvQ8View& k_cache,
+                               const bkv::BlockedKvView<KCodec>& k_cache,
                                const bkv::BlockedKvView<VCodec>& v_cache,
                                const std::uint32_t* d_pos,
                                std::uint32_t n_kv_heads, std::uint32_t head_dim,
@@ -3847,7 +3848,7 @@ static void StoreKvQ8ByPosImpl(const float* k_in, const float* v_in,
   if (k_in == nullptr || v_in == nullptr) return;
   if (k_cache.data == nullptr || v_cache.data == nullptr) return;
   const std::uint32_t head_blocks = (head_dim + 31U) / 32U;
-  hipLaunchKernelGGL((StoreKvQ8ByPosKernel<VCodec>),
+  hipLaunchKernelGGL((StoreKvQ8ByPosKernel<KCodec, VCodec>),
                      dim3(n_kv_heads, head_blocks), dim3(32), 0, stream, k_in,
                      v_in, k_cache, v_cache, d_pos, head_dim, wrap);
 }
@@ -3858,8 +3859,8 @@ void StoreKvQ8ByPos(const float* k_in, const float* v_in,
                     const std::uint32_t* d_pos, std::uint32_t n_kv_heads,
                     std::uint32_t head_dim, hipStream_t stream,
                     std::uint32_t wrap) {
-  StoreKvQ8ByPosImpl<bkv::KvCodecQ8>(k_in, v_in, k_cache, v_cache, d_pos,
-                                     n_kv_heads, head_dim, stream, wrap);
+  StoreKvQ8ByPosImpl<bkv::KvCodecQ8, bkv::KvCodecQ8>(
+      k_in, v_in, k_cache, v_cache, d_pos, n_kv_heads, head_dim, stream, wrap);
 }
 
 void StoreKvQ8ByPos(const float* k_in, const float* v_in,
@@ -3868,13 +3869,33 @@ void StoreKvQ8ByPos(const float* k_in, const float* v_in,
                     const std::uint32_t* d_pos, std::uint32_t n_kv_heads,
                     std::uint32_t head_dim, hipStream_t stream,
                     std::uint32_t wrap) {
-  StoreKvQ8ByPosImpl<bkv::KvCodecQ4>(k_in, v_in, k_cache, v_cache, d_pos,
-                                     n_kv_heads, head_dim, stream, wrap);
+  StoreKvQ8ByPosImpl<bkv::KvCodecQ8, bkv::KvCodecQ4>(
+      k_in, v_in, k_cache, v_cache, d_pos, n_kv_heads, head_dim, stream, wrap);
 }
 
-template <typename VCodec>
+void StoreKvQ8ByPos(const float* k_in, const float* v_in,
+                    const BlockedKvQ4View& k_cache,
+                    const BlockedKvQ8View& v_cache,
+                    const std::uint32_t* d_pos, std::uint32_t n_kv_heads,
+                    std::uint32_t head_dim, hipStream_t stream,
+                    std::uint32_t wrap) {
+  StoreKvQ8ByPosImpl<bkv::KvCodecQ4, bkv::KvCodecQ8>(
+      k_in, v_in, k_cache, v_cache, d_pos, n_kv_heads, head_dim, stream, wrap);
+}
+
+void StoreKvQ8ByPos(const float* k_in, const float* v_in,
+                    const BlockedKvQ4View& k_cache,
+                    const BlockedKvQ4View& v_cache,
+                    const std::uint32_t* d_pos, std::uint32_t n_kv_heads,
+                    std::uint32_t head_dim, hipStream_t stream,
+                    std::uint32_t wrap) {
+  StoreKvQ8ByPosImpl<bkv::KvCodecQ4, bkv::KvCodecQ4>(
+      k_in, v_in, k_cache, v_cache, d_pos, n_kv_heads, head_dim, stream, wrap);
+}
+
+template <typename KCodec, typename VCodec>
 static void AttentionDecodeQ8Impl(
-    const float* q, const BlockedKvQ8View& k_cache,
+    const float* q, const bkv::BlockedKvView<KCodec>& k_cache,
     const bkv::BlockedKvView<VCodec>& v_cache, const float* sinks,
     const float* rel, const float* rel_bank, float* out,
     std::uint32_t start_pos, std::uint32_t window, std::uint32_t n_heads,
@@ -3884,7 +3905,7 @@ static void AttentionDecodeQ8Impl(
   if (head_dim != 128U || splitk_scratch == nullptr) return;
   if (n_heads != n_kv_heads * 3U) return;
   const std::uint32_t n_splits = (window > 0U && window <= 2048U) ? 8U : 32U;
-  hipLaunchKernelGGL((InklingAttnSplitKGqaQ8Kernel<3U, VCodec>),
+  hipLaunchKernelGGL((InklingAttnSplitKGqaQ8Kernel<3U, KCodec, VCodec>),
                      dim3(1U, n_kv_heads, n_splits), dim3(256), 0, stream,
                      q, k_cache, v_cache, sinks, rel, rel_bank,
                      splitk_scratch, start_pos, nullptr, window, n_heads,
@@ -3902,7 +3923,7 @@ void AttentionDecodeQ8(const float* q, const BlockedKvQ8View& k_cache,
                        std::uint32_t head_dim, std::uint32_t rel_extent,
                        float scale, hipStream_t stream,
                        float* splitk_scratch) {
-  AttentionDecodeQ8Impl<bkv::KvCodecQ8>(
+  AttentionDecodeQ8Impl<bkv::KvCodecQ8, bkv::KvCodecQ8>(
       q, k_cache, v_cache, sinks, rel, rel_bank, out, start_pos, window,
       n_heads, n_kv_heads, head_dim, rel_extent, scale, stream, splitk_scratch);
 }
@@ -3915,7 +3936,33 @@ void AttentionDecodeQ8(const float* q, const BlockedKvQ8View& k_cache,
                        std::uint32_t head_dim, std::uint32_t rel_extent,
                        float scale, hipStream_t stream,
                        float* splitk_scratch) {
-  AttentionDecodeQ8Impl<bkv::KvCodecQ4>(
+  AttentionDecodeQ8Impl<bkv::KvCodecQ8, bkv::KvCodecQ4>(
+      q, k_cache, v_cache, sinks, rel, rel_bank, out, start_pos, window,
+      n_heads, n_kv_heads, head_dim, rel_extent, scale, stream, splitk_scratch);
+}
+
+void AttentionDecodeQ8(const float* q, const BlockedKvQ4View& k_cache,
+                       const BlockedKvQ8View& v_cache, const float* sinks,
+                       const float* rel, const float* rel_bank, float* out,
+                       std::uint32_t start_pos, std::uint32_t window,
+                       std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                       std::uint32_t head_dim, std::uint32_t rel_extent,
+                       float scale, hipStream_t stream,
+                       float* splitk_scratch) {
+  AttentionDecodeQ8Impl<bkv::KvCodecQ4, bkv::KvCodecQ8>(
+      q, k_cache, v_cache, sinks, rel, rel_bank, out, start_pos, window,
+      n_heads, n_kv_heads, head_dim, rel_extent, scale, stream, splitk_scratch);
+}
+
+void AttentionDecodeQ8(const float* q, const BlockedKvQ4View& k_cache,
+                       const BlockedKvQ4View& v_cache, const float* sinks,
+                       const float* rel, const float* rel_bank, float* out,
+                       std::uint32_t start_pos, std::uint32_t window,
+                       std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                       std::uint32_t head_dim, std::uint32_t rel_extent,
+                       float scale, hipStream_t stream,
+                       float* splitk_scratch) {
+  AttentionDecodeQ8Impl<bkv::KvCodecQ4, bkv::KvCodecQ4>(
       q, k_cache, v_cache, sinks, rel, rel_bank, out, start_pos, window,
       n_heads, n_kv_heads, head_dim, rel_extent, scale, stream, splitk_scratch);
 }
@@ -3929,9 +3976,9 @@ void AttentionWave32Q8(const float* q, const std::uint8_t* k_cache,
                        std::uint32_t n_kv_heads, std::uint32_t rel_extent,
                        float scale, hipStream_t stream,
                        std::uint32_t row_stride);
-template <typename VCodec>
+template <typename KCodec, typename VCodec>
 static void AttentionPrefillQ8Impl(
-    const float* q, const BlockedKvQ8View& k_cache,
+    const float* q, const bkv::BlockedKvView<KCodec>& k_cache,
     const bkv::BlockedKvView<VCodec>& v_cache, const float* sinks,
     const float* rel, const float* rel_bank, float* out,
     std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t window,
@@ -3951,7 +3998,7 @@ static void AttentionPrefillQ8Impl(
     return;
   }
   const std::uint32_t n_splits = (window > 0U && window <= 2048U) ? 8U : 32U;
-  hipLaunchKernelGGL((InklingAttnSplitKGqaQ8Kernel<3U, VCodec>),
+  hipLaunchKernelGGL((InklingAttnSplitKGqaQ8Kernel<3U, KCodec, VCodec>),
                      dim3(n_tokens, n_kv_heads, n_splits), dim3(256), 0,
                      stream, q, k_cache, v_cache, sinks, rel, rel_bank,
                      splitk_scratch, start_pos, nullptr, window, n_heads,
@@ -3969,7 +4016,7 @@ void AttentionPrefillQ8(const float* q, const BlockedKvQ8View& k_cache,
                         std::uint32_t n_kv_heads, std::uint32_t head_dim,
                         std::uint32_t rel_extent, float scale,
                         hipStream_t stream, float* splitk_scratch) {
-  AttentionPrefillQ8Impl<bkv::KvCodecQ8>(
+  AttentionPrefillQ8Impl<bkv::KvCodecQ8, bkv::KvCodecQ8>(
       q, k_cache, v_cache, sinks, rel, rel_bank, out, n_tokens, start_pos,
       window, n_heads, n_kv_heads, head_dim, rel_extent, scale, stream,
       splitk_scratch);
@@ -3983,15 +4030,43 @@ void AttentionPrefillQ8(const float* q, const BlockedKvQ8View& k_cache,
                         std::uint32_t n_kv_heads, std::uint32_t head_dim,
                         std::uint32_t rel_extent, float scale,
                         hipStream_t stream, float* splitk_scratch) {
-  AttentionPrefillQ8Impl<bkv::KvCodecQ4>(
+  AttentionPrefillQ8Impl<bkv::KvCodecQ8, bkv::KvCodecQ4>(
       q, k_cache, v_cache, sinks, rel, rel_bank, out, n_tokens, start_pos,
       window, n_heads, n_kv_heads, head_dim, rel_extent, scale, stream,
       splitk_scratch);
 }
 
-template <typename VCodec>
+void AttentionPrefillQ8(const float* q, const BlockedKvQ4View& k_cache,
+                        const BlockedKvQ8View& v_cache, const float* sinks,
+                        const float* rel, const float* rel_bank, float* out,
+                        std::uint32_t n_tokens, std::uint32_t start_pos,
+                        std::uint32_t window, std::uint32_t n_heads,
+                        std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                        std::uint32_t rel_extent, float scale,
+                        hipStream_t stream, float* splitk_scratch) {
+  AttentionPrefillQ8Impl<bkv::KvCodecQ4, bkv::KvCodecQ8>(
+      q, k_cache, v_cache, sinks, rel, rel_bank, out, n_tokens, start_pos,
+      window, n_heads, n_kv_heads, head_dim, rel_extent, scale, stream,
+      splitk_scratch);
+}
+
+void AttentionPrefillQ8(const float* q, const BlockedKvQ4View& k_cache,
+                        const BlockedKvQ4View& v_cache, const float* sinks,
+                        const float* rel, const float* rel_bank, float* out,
+                        std::uint32_t n_tokens, std::uint32_t start_pos,
+                        std::uint32_t window, std::uint32_t n_heads,
+                        std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                        std::uint32_t rel_extent, float scale,
+                        hipStream_t stream, float* splitk_scratch) {
+  AttentionPrefillQ8Impl<bkv::KvCodecQ4, bkv::KvCodecQ4>(
+      q, k_cache, v_cache, sinks, rel, rel_bank, out, n_tokens, start_pos,
+      window, n_heads, n_kv_heads, head_dim, rel_extent, scale, stream,
+      splitk_scratch);
+}
+
+template <typename KCodec, typename VCodec>
 static void AttentionDecodeQ8ByPosImpl(
-    const float* q, const BlockedKvQ8View& k_cache,
+    const float* q, const bkv::BlockedKvView<KCodec>& k_cache,
     const bkv::BlockedKvView<VCodec>& v_cache, const float* sinks,
     const float* rel, const float* rel_bank, float* out,
     const std::uint32_t* d_pos, std::uint32_t window, std::uint32_t n_heads,
@@ -4001,7 +4076,7 @@ static void AttentionDecodeQ8ByPosImpl(
   if (head_dim == 128U && splitk_scratch != nullptr &&
       n_heads == n_kv_heads * 3U && n_heads <= 32U) {
     const std::uint32_t n_splits = (window > 0U && window <= 2048U) ? 8U : 32U;
-    hipLaunchKernelGGL((InklingAttnSplitKGqaQ8Kernel<3U, VCodec>),
+    hipLaunchKernelGGL((InklingAttnSplitKGqaQ8Kernel<3U, KCodec, VCodec>),
                        dim3(1U, n_kv_heads, n_splits), dim3(256), 0, stream,
                        q, k_cache, v_cache, sinks, rel, rel_bank,
                        splitk_scratch, 0U, d_pos, window, n_heads, n_kv_heads,
@@ -4011,7 +4086,7 @@ static void AttentionDecodeQ8ByPosImpl(
                        n_splits);
     return;
   }
-  hipLaunchKernelGGL((InklingAttnWave32Q8ByPosKernel<VCodec>),
+  hipLaunchKernelGGL((InklingAttnWave32Q8ByPosKernel<KCodec, VCodec>),
                      dim3(1, n_heads), dim3(256), 0, stream, q, k_cache,
                      v_cache, sinks, rel, rel_bank, out, d_pos, window,
                      n_heads, n_kv_heads, rel_extent, scale);
@@ -4025,7 +4100,7 @@ void AttentionDecodeQ8ByPos(const float* q, const BlockedKvQ8View& k_cache,
                             std::uint32_t n_kv_heads, std::uint32_t head_dim,
                             std::uint32_t rel_extent, float scale,
                             hipStream_t stream, float* splitk_scratch) {
-  AttentionDecodeQ8ByPosImpl<bkv::KvCodecQ8>(
+  AttentionDecodeQ8ByPosImpl<bkv::KvCodecQ8, bkv::KvCodecQ8>(
       q, k_cache, v_cache, sinks, rel, rel_bank, out, d_pos, window, n_heads,
       n_kv_heads, head_dim, rel_extent, scale, stream, splitk_scratch);
 }
@@ -4038,21 +4113,47 @@ void AttentionDecodeQ8ByPos(const float* q, const BlockedKvQ8View& k_cache,
                             std::uint32_t n_kv_heads, std::uint32_t head_dim,
                             std::uint32_t rel_extent, float scale,
                             hipStream_t stream, float* splitk_scratch) {
-  AttentionDecodeQ8ByPosImpl<bkv::KvCodecQ4>(
+  AttentionDecodeQ8ByPosImpl<bkv::KvCodecQ8, bkv::KvCodecQ4>(
       q, k_cache, v_cache, sinks, rel, rel_bank, out, d_pos, window, n_heads,
       n_kv_heads, head_dim, rel_extent, scale, stream, splitk_scratch);
 }
 
-template <typename VCodec>
+void AttentionDecodeQ8ByPos(const float* q, const BlockedKvQ4View& k_cache,
+                            const BlockedKvQ8View& v_cache, const float* sinks,
+                            const float* rel, const float* rel_bank,
+                            float* out, const std::uint32_t* d_pos,
+                            std::uint32_t window, std::uint32_t n_heads,
+                            std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                            std::uint32_t rel_extent, float scale,
+                            hipStream_t stream, float* splitk_scratch) {
+  AttentionDecodeQ8ByPosImpl<bkv::KvCodecQ4, bkv::KvCodecQ8>(
+      q, k_cache, v_cache, sinks, rel, rel_bank, out, d_pos, window, n_heads,
+      n_kv_heads, head_dim, rel_extent, scale, stream, splitk_scratch);
+}
+
+void AttentionDecodeQ8ByPos(const float* q, const BlockedKvQ4View& k_cache,
+                            const BlockedKvQ4View& v_cache, const float* sinks,
+                            const float* rel, const float* rel_bank,
+                            float* out, const std::uint32_t* d_pos,
+                            std::uint32_t window, std::uint32_t n_heads,
+                            std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                            std::uint32_t rel_extent, float scale,
+                            hipStream_t stream, float* splitk_scratch) {
+  AttentionDecodeQ8ByPosImpl<bkv::KvCodecQ4, bkv::KvCodecQ4>(
+      q, k_cache, v_cache, sinks, rel, rel_bank, out, d_pos, window, n_heads,
+      n_kv_heads, head_dim, rel_extent, scale, stream, splitk_scratch);
+}
+
+template <typename KCodec, typename VCodec>
 static void AttentionWave32Q8Impl(
-    const float* q, const BlockedKvQ8View& k_cache,
+    const float* q, const bkv::BlockedKvView<KCodec>& k_cache,
     const bkv::BlockedKvView<VCodec>& v_cache, const float* sinks,
     const float* rel, const float* rel_bank, float* out,
     std::uint32_t start_pos, std::uint32_t window, std::uint32_t n_tokens,
     std::uint32_t n_q_heads, std::uint32_t n_kv_heads,
     std::uint32_t rel_extent, float scale, hipStream_t stream) {
   if (n_tokens == 0) return;
-  hipLaunchKernelGGL((InklingAttnWave32Q8Kernel<VCodec>),
+  hipLaunchKernelGGL((InklingAttnWave32Q8Kernel<KCodec, VCodec>),
                      dim3(n_tokens, n_q_heads), dim3(256), 0, stream, q,
                      k_cache, v_cache, sinks, rel, rel_bank, out, start_pos,
                      0, window, n_q_heads, n_kv_heads, rel_extent, scale);
@@ -4065,7 +4166,7 @@ void AttentionWave32Q8(const float* q, const BlockedKvQ8View& k_cache,
                        std::uint32_t n_tokens, std::uint32_t n_q_heads,
                        std::uint32_t n_kv_heads, std::uint32_t rel_extent,
                        float scale, hipStream_t stream) {
-  AttentionWave32Q8Impl<bkv::KvCodecQ8>(
+  AttentionWave32Q8Impl<bkv::KvCodecQ8, bkv::KvCodecQ8>(
       q, k_cache, v_cache, sinks, rel, rel_bank, out, start_pos, window,
       n_tokens, n_q_heads, n_kv_heads, rel_extent, scale, stream);
 }
@@ -4077,7 +4178,31 @@ void AttentionWave32Q8(const float* q, const BlockedKvQ8View& k_cache,
                        std::uint32_t n_tokens, std::uint32_t n_q_heads,
                        std::uint32_t n_kv_heads, std::uint32_t rel_extent,
                        float scale, hipStream_t stream) {
-  AttentionWave32Q8Impl<bkv::KvCodecQ4>(
+  AttentionWave32Q8Impl<bkv::KvCodecQ8, bkv::KvCodecQ4>(
+      q, k_cache, v_cache, sinks, rel, rel_bank, out, start_pos, window,
+      n_tokens, n_q_heads, n_kv_heads, rel_extent, scale, stream);
+}
+
+void AttentionWave32Q8(const float* q, const BlockedKvQ4View& k_cache,
+                       const BlockedKvQ8View& v_cache, const float* sinks,
+                       const float* rel, const float* rel_bank, float* out,
+                       std::uint32_t start_pos, std::uint32_t window,
+                       std::uint32_t n_tokens, std::uint32_t n_q_heads,
+                       std::uint32_t n_kv_heads, std::uint32_t rel_extent,
+                       float scale, hipStream_t stream) {
+  AttentionWave32Q8Impl<bkv::KvCodecQ4, bkv::KvCodecQ8>(
+      q, k_cache, v_cache, sinks, rel, rel_bank, out, start_pos, window,
+      n_tokens, n_q_heads, n_kv_heads, rel_extent, scale, stream);
+}
+
+void AttentionWave32Q8(const float* q, const BlockedKvQ4View& k_cache,
+                       const BlockedKvQ4View& v_cache, const float* sinks,
+                       const float* rel, const float* rel_bank, float* out,
+                       std::uint32_t start_pos, std::uint32_t window,
+                       std::uint32_t n_tokens, std::uint32_t n_q_heads,
+                       std::uint32_t n_kv_heads, std::uint32_t rel_extent,
+                       float scale, hipStream_t stream) {
+  AttentionWave32Q8Impl<bkv::KvCodecQ4, bkv::KvCodecQ4>(
       q, k_cache, v_cache, sinks, rel, rel_bank, out, start_pos, window,
       n_tokens, n_q_heads, n_kv_heads, rel_extent, scale, stream);
 }

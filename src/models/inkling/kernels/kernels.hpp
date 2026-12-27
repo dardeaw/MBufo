@@ -340,6 +340,82 @@ void CopyKvSlotQ8ByPos(const BlockedKvQ4View& cache,
                        bool to_backup, hipStream_t stream,
                        std::uint32_t wrap = 0);
 
+// --- K4V8 and Q4 overloads (keys use the 18B nibble codec).
+void StoreKvQ8ByPos(const float* k_in, const float* v_in,
+                    const BlockedKvQ4View& k_cache,
+                    const BlockedKvQ8View& v_cache,
+                    const std::uint32_t* d_pos, std::uint32_t n_kv_heads,
+                    std::uint32_t head_dim, hipStream_t stream,
+                    std::uint32_t wrap = 0);
+void StoreKvQ8ByPos(const float* k_in, const float* v_in,
+                    const BlockedKvQ4View& k_cache,
+                    const BlockedKvQ4View& v_cache,
+                    const std::uint32_t* d_pos, std::uint32_t n_kv_heads,
+                    std::uint32_t head_dim, hipStream_t stream,
+                    std::uint32_t wrap = 0);
+void AttentionDecodeQ8(const float* q, const BlockedKvQ4View& k_cache,
+                       const BlockedKvQ8View& v_cache, const float* sinks,
+                       const float* rel, const float* rel_bank, float* out,
+                       std::uint32_t start_pos, std::uint32_t window,
+                       std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                       std::uint32_t head_dim, std::uint32_t rel_extent,
+                       float scale, hipStream_t stream,
+                       float* splitk_scratch);
+void AttentionDecodeQ8(const float* q, const BlockedKvQ4View& k_cache,
+                       const BlockedKvQ4View& v_cache, const float* sinks,
+                       const float* rel, const float* rel_bank, float* out,
+                       std::uint32_t start_pos, std::uint32_t window,
+                       std::uint32_t n_heads, std::uint32_t n_kv_heads,
+                       std::uint32_t head_dim, std::uint32_t rel_extent,
+                       float scale, hipStream_t stream,
+                       float* splitk_scratch);
+void AttentionPrefillQ8(const float* q, const BlockedKvQ4View& k_cache,
+                        const BlockedKvQ8View& v_cache, const float* sinks,
+                        const float* rel, const float* rel_bank, float* out,
+                        std::uint32_t n_tokens, std::uint32_t start_pos,
+                        std::uint32_t window, std::uint32_t n_heads,
+                        std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                        std::uint32_t rel_extent, float scale,
+                        hipStream_t stream, float* splitk_scratch);
+void AttentionPrefillQ8(const float* q, const BlockedKvQ4View& k_cache,
+                        const BlockedKvQ4View& v_cache, const float* sinks,
+                        const float* rel, const float* rel_bank, float* out,
+                        std::uint32_t n_tokens, std::uint32_t start_pos,
+                        std::uint32_t window, std::uint32_t n_heads,
+                        std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                        std::uint32_t rel_extent, float scale,
+                        hipStream_t stream, float* splitk_scratch);
+void AttentionDecodeQ8ByPos(const float* q, const BlockedKvQ4View& k_cache,
+                            const BlockedKvQ8View& v_cache, const float* sinks,
+                            const float* rel, const float* rel_bank,
+                            float* out, const std::uint32_t* d_pos,
+                            std::uint32_t window, std::uint32_t n_heads,
+                            std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                            std::uint32_t rel_extent, float scale,
+                            hipStream_t stream, float* splitk_scratch);
+void AttentionDecodeQ8ByPos(const float* q, const BlockedKvQ4View& k_cache,
+                            const BlockedKvQ4View& v_cache, const float* sinks,
+                            const float* rel, const float* rel_bank,
+                            float* out, const std::uint32_t* d_pos,
+                            std::uint32_t window, std::uint32_t n_heads,
+                            std::uint32_t n_kv_heads, std::uint32_t head_dim,
+                            std::uint32_t rel_extent, float scale,
+                            hipStream_t stream, float* splitk_scratch);
+void AttentionWave32Q8(const float* q, const BlockedKvQ4View& k_cache,
+                       const BlockedKvQ8View& v_cache, const float* sinks,
+                       const float* rel, const float* rel_bank, float* out,
+                       std::uint32_t start_pos, std::uint32_t window,
+                       std::uint32_t n_tokens, std::uint32_t n_q_heads,
+                       std::uint32_t n_kv_heads, std::uint32_t rel_extent,
+                       float scale, hipStream_t stream);
+void AttentionWave32Q8(const float* q, const BlockedKvQ4View& k_cache,
+                       const BlockedKvQ4View& v_cache, const float* sinks,
+                       const float* rel, const float* rel_bank, float* out,
+                       std::uint32_t start_pos, std::uint32_t window,
+                       std::uint32_t n_tokens, std::uint32_t n_q_heads,
+                       std::uint32_t n_kv_heads, std::uint32_t rel_extent,
+                       float scale, hipStream_t stream);
+
 }  // namespace mbufo::models::inkling::kernels
 
 #endif  // MBUFO_MODELS_INKLING_KERNELS_KERNELS_HPP_

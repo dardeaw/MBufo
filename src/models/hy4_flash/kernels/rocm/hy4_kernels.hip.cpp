@@ -12,10 +12,134 @@
 #include <cmath>
 #include <cstdint>
 #include <climits>
+#include <type_traits>
+
+#include "src/core/compute/attention/blocked_kv_codec.hpp"
 
 namespace {
 
+namespace hy4_bkv = ::mbufo::core::compute::blocked_kv;
+
 constexpr int kBlock = 256;
+
+// Quantized blocked-KV helpers (shared codecs from blocked_kv_codec.hpp).
+// Explicit shuffle width 32 keeps behavior identical on wave32 and wave64.
+template <typename Codec>
+__device__ __forceinline__ void Hy4StoreQuantBlock(uint8_t* blk, float val,
+                                                   uint32_t lane) {
+  float amax = fabsf(val);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o, 32));
+  const float scale = hy4_bkv::ScaleFromAmax(amax, Codec::kRange);
+  if (lane == 0) hy4_bkv::StoreScaleF16(blk + Codec::kBlockBytes - 2, scale);
+  if constexpr (std::is_same_v<Codec, hy4_bkv::KvCodecQ4>) {
+    const uint32_t nib = hy4_bkv::KvCodecQ4::EncodeNibble(val / scale);
+    const int base = (int)(threadIdx.x & ~31u);
+    const uint32_t s0 = (lane * 2u) & 31u;
+    const uint32_t lo = __shfl(nib, base + (int)s0, 32);
+    const uint32_t hi = __shfl(nib, base + (int)(s0 + 1u), 32);
+    if (lane < 16u) blk[lane] = static_cast<uint8_t>(lo | (hi << 4));
+  } else {
+    blk[lane] = Codec::Encode(val / scale);
+  }
+}
+
+template <typename KCodec, typename VCodec, bool kSplitV>
+__device__ __forceinline__ void Hy4StoreQuantRow(uint8_t* dst_row,
+                                                 const float* src, uint32_t dk,
+                                                 uint32_t dv) {
+  const uint32_t sg = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t n_sg = blockDim.x >> 5;
+  const uint32_t k_blocks = dk / 32u;
+  const uint32_t v_blocks = dv / 32u;
+  const uint32_t k_bytes = k_blocks * KCodec::kBlockBytes;
+  for (uint32_t b = sg; b < k_blocks; b += n_sg) {
+    const float val = src[b * 32u + lane];
+    Hy4StoreQuantBlock<KCodec>(dst_row + b * KCodec::kBlockBytes, val, lane);
+    if constexpr (kSplitV) {
+      if (b < v_blocks)
+        Hy4StoreQuantBlock<VCodec>(dst_row + k_bytes + b * VCodec::kBlockBytes,
+                                   val, lane);
+    }
+  }
+}
+
+template <typename Codec>
+__device__ __forceinline__ float4 Hy4Dequant4(const uint8_t* row,
+                                              uint32_t col) {
+  const uint8_t* blk = row + (col / 32u) * Codec::kBlockBytes;
+  const uint32_t off = col & 31u;
+  const float sc = hy4_bkv::LoadScaleF16(blk + Codec::kBlockBytes - 2);
+  if constexpr (std::is_same_v<Codec, hy4_bkv::KvCodecQ4>) {
+    uint16_t w = 0;
+    __builtin_memcpy(&w, blk + off / 2u, sizeof(w));
+    return make_float4(
+        (float)Codec::DecodeNibble(w & 0xFu) * sc,
+        (float)Codec::DecodeNibble((w >> 4) & 0xFu) * sc,
+        (float)Codec::DecodeNibble((w >> 8) & 0xFu) * sc,
+        (float)Codec::DecodeNibble((w >> 12) & 0xFu) * sc);
+  } else {
+    const auto* e = blk + off;
+    return make_float4(Codec::Decode(e[0]) * sc, Codec::Decode(e[1]) * sc,
+                       Codec::Decode(e[2]) * sc, Codec::Decode(e[3]) * sc);
+  }
+}
+
+template <typename Codec>
+__device__ __forceinline__ float2 Hy4Dequant2(const uint8_t* row,
+                                              uint32_t col) {
+  const uint8_t* blk = row + (col / 32u) * Codec::kBlockBytes;
+  const uint32_t off = col & 31u;
+  const float sc = hy4_bkv::LoadScaleF16(blk + Codec::kBlockBytes - 2);
+  if constexpr (std::is_same_v<Codec, hy4_bkv::KvCodecQ4>) {
+    const uint8_t b = blk[off / 2u];
+    return make_float2((float)Codec::DecodeNibble(b & 0xFu) * sc,
+                       (float)Codec::DecodeNibble((b >> 4) & 0xFu) * sc);
+  } else {
+    const auto* e = blk + off;
+    return make_float2(Codec::Decode(e[0]) * sc, Codec::Decode(e[1]) * sc);
+  }
+}
+
+template <typename Codec>
+__device__ __forceinline__ void Hy4Dequant8Half(const uint8_t* row,
+                                                uint32_t col, _Float16* out) {
+  const uint8_t* blk = row + (col / 32u) * Codec::kBlockBytes;
+  const uint32_t off = col & 31u;
+  const float sc = hy4_bkv::LoadScaleF16(blk + Codec::kBlockBytes - 2);
+  if constexpr (std::is_same_v<Codec, hy4_bkv::KvCodecQ4>) {
+    uint32_t bits = 0;
+    __builtin_memcpy(&bits, blk + off / 2u, sizeof(bits));
+#pragma unroll
+    for (uint32_t e = 0; e < 8; ++e)
+      out[e] = (_Float16)((float)Codec::DecodeNibble((bits >> (4u * e)) & 0xFu) * sc);
+  } else {
+    const auto* p = blk + off;
+#pragma unroll
+    for (uint32_t e = 0; e < 8; ++e) out[e] = (_Float16)(Codec::Decode(p[e]) * sc);
+  }
+}
+
+template <typename Fn>
+static int DispatchHy4Kv(int kv_mode, Fn&& fn) {
+  switch (kv_mode) {
+    case HY4_KV_Q8:
+      return fn(hy4_bkv::KvCodecQ8{}, hy4_bkv::KvCodecQ8{},
+                std::false_type{});
+    case HY4_KV_K8V4:
+      return fn(hy4_bkv::KvCodecQ8{}, hy4_bkv::KvCodecQ4{},
+                std::true_type{});
+    case HY4_KV_K4V8:
+      return fn(hy4_bkv::KvCodecQ4{}, hy4_bkv::KvCodecQ8{},
+                std::true_type{});
+    case HY4_KV_Q4:
+      return fn(hy4_bkv::KvCodecQ4{}, hy4_bkv::KvCodecQ4{},
+                std::false_type{});
+    default:
+      return 1;
+  }
+}
 
 using Half4 = __attribute__((__vector_size__(4 * sizeof(_Float16)))) _Float16;
 
@@ -1483,6 +1607,30 @@ __global__ void __launch_bounds__(kBlock)
   }
 }
 
+template <typename KCodec, typename VCodec, bool kSplitV>
+__global__ void __launch_bounds__(kBlock)
+    MlaPrepQuant(float* qr, const float* q_norm, uint32_t q_lora, float* kva,
+                 const float* kv_norm, uint32_t kv_lora, uint32_t dk,
+                 const int32_t* pos, const int32_t* pos_hw, uint32_t n_rot,
+                 float base, float eps, uint8_t* kv_cache, uint32_t kv_ring,
+                 const int32_t* kv_pos, uint32_t row_bytes) {
+  __shared__ float scratch[32];
+  const uint32_t t = blockIdx.y;
+  if (blockIdx.x == 0) {
+    float* row = qr + (uint64_t)t * q_lora;
+    RmsNormRow(row, q_norm, row, q_lora, eps, scratch);
+    return;
+  }
+  float* row = kva + (uint64_t)t * dk;
+  RmsNormRow(row, kv_norm, row, kv_lora, eps, scratch);
+  for (uint32_t i = threadIdx.x; i < n_rot / 2; i += blockDim.x)
+    RopePair(row + kv_lora, nullptr, pos, pos_hw, t, i, n_rot, base);
+  __syncthreads();
+  const uint32_t slot = (uint32_t)kv_pos[t] % kv_ring;
+  Hy4StoreQuantRow<KCodec, VCodec, kSplitV>(
+      kv_cache + (uint64_t)slot * row_bytes, row, dk, kv_lora);
+}
+
 // ---------------------------------------------------------------- attention
 
 // Decode attention: each token over its own keys in splits of whole
@@ -1968,6 +2116,295 @@ __global__ void StoreRowsHalf(const float* src, uint64_t src_stride,
   for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < dim;
        c += gridDim.x * blockDim.x) {
     dst[row * dim + c] = (_Float16)src[t * src_stride + c];
+  }
+}
+
+template <typename KCodec, typename VCodec, bool kSplitV>
+__global__ void __launch_bounds__(kBlock)
+    StoreRowsQuant(const float* src, uint64_t src_stride, uint8_t* dst,
+                   uint32_t ring, const int32_t* pos, uint32_t dk, uint32_t dv,
+                   uint32_t row_bytes) {
+  const uint32_t t = blockIdx.x;
+  const uint64_t row = (uint64_t)((uint32_t)pos[t] % ring);
+  Hy4StoreQuantRow<KCodec, VCodec, kSplitV>(dst + row * row_bytes,
+                                            src + (uint64_t)t * src_stride, dk,
+                                            dv);
+}
+
+template <typename KCodec, typename VCodec, bool kSplitV>
+__global__ void __launch_bounds__(kAttnWarps * 32)
+    MlaDecodeQuant(const float* q, const uint8_t* cache, uint32_t ring,
+                   const int32_t* pos, uint32_t window, const int32_t* list,
+                   const uint32_t* list_count, uint32_t list_stride,
+                   float scale, float* part_ml, float* part_acc,
+                   uint32_t heads, uint32_t row_bytes, uint32_t k_bytes) {
+  const uint32_t split = blockIdx.x, t = blockIdx.z;
+  const uint32_t max_splits = AttnSplits(heads);
+  int32_t first;
+  const uint32_t count = AttnKeys(pos, window, list_count, t, &first);
+  const uint32_t keys = AttnSplitKeys(count, max_splits);
+  const uint32_t begin = split * keys;
+  if (begin >= count) return;
+  const uint32_t end = min(count, begin + keys);
+  const uint32_t lane = threadIdx.x % warpSize, warp = threadIdx.x / warpSize;
+  const uint32_t h0 = blockIdx.y * kAttnHeadsPerBlock + warp * kAttnHpw;
+  if (h0 >= heads) return;
+
+  float4 qv[kAttnHpw][4];
+  float2 qt[kAttnHpw];
+  for (uint32_t h = 0; h < kAttnHpw; ++h) {
+    const float* qh = q + ((uint64_t)t * heads + h0 + h) * kAttnDk;
+    for (uint32_t i = 0; i < 4; ++i)
+      qv[h][i] = *(const float4*)(qh + 128 * i + 4 * lane);
+    qt[h] = *(const float2*)(qh + kAttnDv + 2 * lane);
+  }
+  float m[kAttnHpw], l[kAttnHpw];
+  float4 acc[kAttnHpw][4];
+  for (uint32_t h = 0; h < kAttnHpw; ++h) {
+    m[h] = -INFINITY;
+    l[h] = 0.0f;
+    for (uint32_t i = 0; i < 4; ++i)
+      acc[h][i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  const int32_t* lt = list ? list + (uint64_t)t * list_stride : nullptr;
+  auto row_k = [&](uint32_t j) -> const uint8_t* {
+    const int32_t kp = lt ? lt[j] : first + (int32_t)j;
+    return cache + (uint64_t)((uint32_t)kp % ring) * row_bytes;
+  };
+  for (uint32_t c0 = begin; c0 < end; c0 += kAttnChunk) {
+    const uint32_t nk = min(kAttnChunk, end - c0);
+    float sc[kAttnHpw];
+    for (uint32_t h = 0; h < kAttnHpw; ++h) sc[h] = -INFINITY;
+    for (uint32_t j = 0; j < nk; j += kAttnUnroll) {
+      float4 kv[kAttnUnroll][4];
+      float2 kt[kAttnUnroll];
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u) {
+        const uint8_t* kr = row_k(c0 + min(j + u, nk - 1));
+        for (uint32_t i = 0; i < 4; ++i)
+          kv[u][i] = Hy4Dequant4<KCodec>(kr, 128u * i + 4u * lane);
+        kt[u] = Hy4Dequant2<KCodec>(kr, kAttnDv + 2u * lane);
+      }
+      float d[kAttnUnroll][kAttnHpw];
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u)
+        for (uint32_t h = 0; h < kAttnHpw; ++h) {
+          float x = qt[h].x * kt[u].x;
+          x = fmaf(qt[h].y, kt[u].y, x);
+          for (uint32_t i = 0; i < 4; ++i) {
+            x = fmaf(qv[h][i].x, kv[u][i].x, x);
+            x = fmaf(qv[h][i].y, kv[u][i].y, x);
+            x = fmaf(qv[h][i].z, kv[u][i].z, x);
+            x = fmaf(qv[h][i].w, kv[u][i].w, x);
+          }
+          d[u][h] = x;
+        }
+      for (int o = warpSize / 2; o > 0; o >>= 1)
+#pragma unroll
+        for (uint32_t u = 0; u < kAttnUnroll; ++u)
+          for (uint32_t h = 0; h < kAttnHpw; ++h)
+            d[u][h] += __shfl_xor(d[u][h], o);
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u)
+        for (uint32_t h = 0; h < kAttnHpw; ++h)
+          if (lane == j + u && j + u < nk) sc[h] = d[u][h] * scale;
+    }
+    float e[kAttnHpw];
+    for (uint32_t h = 0; h < kAttnHpw; ++h) {
+      const float mx = fmaxf(m[h], WarpMax(sc[h]));
+      const float alpha = expf(m[h] - mx);
+      e[h] = lane < nk ? expf(sc[h] - mx) : 0.0f;
+      l[h] = l[h] * alpha + WarpSum(e[h]);
+      m[h] = mx;
+      for (uint32_t i = 0; i < 4; ++i) {
+        acc[h][i].x *= alpha;
+        acc[h][i].y *= alpha;
+        acc[h][i].z *= alpha;
+        acc[h][i].w *= alpha;
+      }
+    }
+    for (uint32_t j = 0; j < nk; j += kAttnUnroll) {
+      float4 vv[kAttnUnroll][4];
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u) {
+        const uint8_t* kr = row_k(c0 + min(j + u, nk - 1));
+        const uint8_t* vr = kSplitV ? (kr + k_bytes) : kr;
+        for (uint32_t i = 0; i < 4; ++i)
+          vv[u][i] = Hy4Dequant4<VCodec>(vr, 128u * i + 4u * lane);
+      }
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u)
+        for (uint32_t h = 0; h < kAttnHpw; ++h) {
+          const float pj = __shfl(e[h], min(j + u, kAttnChunk - 1));
+          if (j + u >= nk) continue;
+          for (uint32_t i = 0; i < 4; ++i) {
+            acc[h][i].x = fmaf(pj, vv[u][i].x, acc[h][i].x);
+            acc[h][i].y = fmaf(pj, vv[u][i].y, acc[h][i].y);
+            acc[h][i].z = fmaf(pj, vv[u][i].z, acc[h][i].z);
+            acc[h][i].w = fmaf(pj, vv[u][i].w, acc[h][i].w);
+          }
+        }
+    }
+  }
+  for (uint32_t h = 0; h < kAttnHpw; ++h) {
+    const uint64_t r = ((uint64_t)t * max_splits + split) * heads + h0 + h;
+    if (lane == 0) {
+      part_ml[2 * r] = m[h];
+      part_ml[2 * r + 1] = l[h];
+    }
+    for (uint32_t i = 0; i < 4; ++i)
+      *(float4*)(part_acc + r * kAttnDv + 128 * i + 4 * lane) = acc[h][i];
+  }
+}
+
+template <typename KCodec, typename VCodec, bool kSplitV>
+__global__ void __launch_bounds__(kDflyAttnWarps * 32)
+    DflyAttnDecodeQuant(const float* q, const uint8_t* cache, uint32_t ring,
+                        const int32_t* sel, uint32_t sel_count, int32_t limit,
+                        const float* kva, float scale, float* part_ml,
+                        float* part_acc, uint32_t n, uint32_t heads,
+                        uint32_t row_bytes, uint32_t k_bytes) {
+  const uint32_t split = blockIdx.x, t = blockIdx.z;
+  const uint32_t count = sel_count + (kva != nullptr ? n : 0u);
+  const uint32_t keys = AttnSplitKeys(count, kDflyAttnSplits);
+  const uint32_t begin = split * keys;
+  if (begin >= count) return;
+  const uint32_t end = min(count, begin + keys);
+  const uint32_t lane = threadIdx.x % warpSize, warp = threadIdx.x / warpSize;
+  const uint32_t h0 = blockIdx.y * kDflyAttnHeadsPerBlock + warp * kDflyAttnHpw;
+  if (h0 >= heads) return;
+
+  float4 qv[kDflyAttnHpw][4];
+  float2 qt[kDflyAttnHpw];
+  for (uint32_t h = 0; h < kDflyAttnHpw; ++h) {
+    const float* qh = q + ((uint64_t)t * heads + h0 + h) * kAttnDk;
+    for (uint32_t i = 0; i < 4; ++i)
+      qv[h][i] = *(const float4*)(qh + 128 * i + 4 * lane);
+    qt[h] = *(const float2*)(qh + kAttnDv + 2 * lane);
+  }
+  float m[kDflyAttnHpw], l[kDflyAttnHpw];
+  float4 acc[kDflyAttnHpw][4];
+  for (uint32_t h = 0; h < kDflyAttnHpw; ++h) {
+    m[h] = -INFINITY;
+    l[h] = 0.0f;
+    for (uint32_t i = 0; i < 4; ++i)
+      acc[h][i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+  auto load_key = [&](uint32_t idx, float4 (&kv)[4], float2& kt, bool& valid) {
+    if (idx < sel_count) {
+      const int32_t kp = sel[idx];
+      valid = kp >= 0 && kp <= limit;
+      if (valid) {
+        const uint8_t* kr = cache + (uint64_t)((uint32_t)kp % ring) * row_bytes;
+        for (uint32_t i = 0; i < 4; ++i)
+          kv[i] = Hy4Dequant4<KCodec>(kr, 128u * i + 4u * lane);
+        kt = Hy4Dequant2<KCodec>(kr, kAttnDv + 2u * lane);
+      } else {
+        for (uint32_t i = 0; i < 4; ++i) kv[i] = make_float4(0, 0, 0, 0);
+        kt = make_float2(0, 0);
+      }
+    } else {
+      valid = idx - sel_count <= t;
+      const float* kr = kva + (uint64_t)(idx - sel_count) * kAttnDk;
+      for (uint32_t i = 0; i < 4; ++i)
+        kv[i] = *(const float4*)(kr + 128 * i + 4 * lane);
+      kt = *(const float2*)(kr + kAttnDv + 2 * lane);
+    }
+  };
+  auto load_val = [&](uint32_t idx, float4 (&vv)[4]) {
+    if (idx < sel_count) {
+      const int32_t kp = sel[idx];
+      if (kp >= 0 && kp <= limit) {
+        const uint8_t* kr = cache + (uint64_t)((uint32_t)kp % ring) * row_bytes;
+        const uint8_t* vr = kSplitV ? (kr + k_bytes) : kr;
+        for (uint32_t i = 0; i < 4; ++i)
+          vv[i] = Hy4Dequant4<VCodec>(vr, 128u * i + 4u * lane);
+      } else {
+        for (uint32_t i = 0; i < 4; ++i) vv[i] = make_float4(0, 0, 0, 0);
+      }
+    } else {
+      const float* kr = kva + (uint64_t)(idx - sel_count) * kAttnDk;
+      for (uint32_t i = 0; i < 4; ++i)
+        vv[i] = *(const float4*)(kr + 128 * i + 4 * lane);
+    }
+  };
+
+  for (uint32_t c0 = begin; c0 < end; c0 += kAttnChunk) {
+    const uint32_t nk = min(kAttnChunk, end - c0);
+    float sc[kDflyAttnHpw];
+    for (uint32_t h = 0; h < kDflyAttnHpw; ++h) sc[h] = -INFINITY;
+    for (uint32_t j = 0; j < nk; j += kAttnUnroll) {
+      float4 kv[kAttnUnroll][4];
+      float2 kt[kAttnUnroll];
+      bool ok[kAttnUnroll];
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u)
+        load_key(c0 + min(j + u, nk - 1), kv[u], kt[u], ok[u]);
+      float d[kAttnUnroll][kDflyAttnHpw];
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u)
+        for (uint32_t h = 0; h < kDflyAttnHpw; ++h) {
+          float x = qt[h].x * kt[u].x;
+          x = fmaf(qt[h].y, kt[u].y, x);
+          for (uint32_t i = 0; i < 4; ++i) {
+            x = fmaf(qv[h][i].x, kv[u][i].x, x);
+            x = fmaf(qv[h][i].y, kv[u][i].y, x);
+            x = fmaf(qv[h][i].z, kv[u][i].z, x);
+            x = fmaf(qv[h][i].w, kv[u][i].w, x);
+          }
+          d[u][h] = x;
+        }
+      for (int o = warpSize / 2; o > 0; o >>= 1)
+#pragma unroll
+        for (uint32_t u = 0; u < kAttnUnroll; ++u)
+          for (uint32_t h = 0; h < kDflyAttnHpw; ++h)
+            d[u][h] += __shfl_xor(d[u][h], o);
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u)
+        for (uint32_t h = 0; h < kDflyAttnHpw; ++h)
+          if (lane == j + u && j + u < nk && ok[u]) sc[h] = d[u][h] * scale;
+    }
+    float e[kDflyAttnHpw];
+    for (uint32_t h = 0; h < kDflyAttnHpw; ++h) {
+      const float mx = fmaxf(m[h], WarpMax(sc[h]));
+      const float alpha = m[h] == -INFINITY ? 0.0f : expf(m[h] - mx);
+      e[h] = (lane < nk && sc[h] > -INFINITY) ? expf(sc[h] - mx) : 0.0f;
+      l[h] = l[h] * alpha + WarpSum(e[h]);
+      m[h] = mx;
+      for (uint32_t i = 0; i < 4; ++i) {
+        acc[h][i].x *= alpha;
+        acc[h][i].y *= alpha;
+        acc[h][i].z *= alpha;
+        acc[h][i].w *= alpha;
+      }
+    }
+    for (uint32_t j = 0; j < nk; j += kAttnUnroll) {
+      float4 vv[kAttnUnroll][4];
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u)
+        load_val(c0 + min(j + u, nk - 1), vv[u]);
+#pragma unroll
+      for (uint32_t u = 0; u < kAttnUnroll; ++u)
+        for (uint32_t h = 0; h < kDflyAttnHpw; ++h) {
+          const float pj = __shfl(e[h], min(j + u, kAttnChunk - 1));
+          if (j + u >= nk) continue;
+          for (uint32_t i = 0; i < 4; ++i) {
+            acc[h][i].x = fmaf(pj, vv[u][i].x, acc[h][i].x);
+            acc[h][i].y = fmaf(pj, vv[u][i].y, acc[h][i].y);
+            acc[h][i].z = fmaf(pj, vv[u][i].z, acc[h][i].z);
+            acc[h][i].w = fmaf(pj, vv[u][i].w, acc[h][i].w);
+          }
+        }
+    }
+  }
+  for (uint32_t h = 0; h < kDflyAttnHpw; ++h) {
+    const uint64_t r = ((uint64_t)t * kDflyAttnSplits + split) * heads + h0 + h;
+    if (lane == 0) {
+      part_ml[2 * r] = m[h];
+      part_ml[2 * r + 1] = l[h];
+    }
+    for (uint32_t i = 0; i < 4; ++i)
+      *(float4*)(part_acc + r * kAttnDv + 128 * i + 4 * lane) = acc[h][i];
   }
 }
 
@@ -3600,6 +4037,201 @@ __global__ void __launch_bounds__(32 * kMlaWaves)
   }
 }
 
+template <typename KCodec, typename VCodec, bool kSplitV>
+__global__ void __launch_bounds__(32 * kMlaWaves)
+    MlaPrefillQuant(const _Float16* q, const uint8_t* keys, uint32_t ring,
+                    int32_t lo, const int32_t* pos, uint32_t window,
+                    const int32_t* sel, uint32_t n_sel, const float* sinks,
+                    float scale, _Float16* out, uint32_t heads,
+                    uint32_t row_bytes, uint32_t k_bytes) {
+  __shared__ __align__(16) _Float16 kt[kMlaTile * kMlaKtPitch];
+  __shared__ __align__(16) _Float16 probs[kMlaHeads * kMlaProbPitch];
+  __shared__ float part[kMlaSplit][kMlaHeads][kMlaTile];
+  __shared__ int32_t rows[kMlaTile];
+  __shared__ float m_s[kMlaHeads], l_s[kMlaHeads], alpha_s[kMlaHeads];
+
+  const uint32_t t = blockIdx.x;
+  const uint32_t h0 = blockIdx.y * kMlaHeads;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid % 32;
+  const uint32_t wave = tid / 32;
+  const uint32_t row = lane % 16;
+  const uint32_t half = lane / 16;
+  const uint32_t hg = (wave / kMlaSplit) * 16;
+  const uint32_t sub = wave % kMlaSplit;
+
+  const int32_t p = pos[t];
+  const int32_t lo_t = window ? max(lo, p - (int32_t)window + 1) : lo;
+  const int32_t* sel_t =
+      sel && p >= (int32_t)n_sel ? sel + (uint64_t)t * n_sel : nullptr;
+  const uint32_t count = sel_t       ? n_sel
+                         : p >= lo_t ? (uint32_t)(p - lo_t + 1)
+                                     : 0u;
+
+  MlaHalf16 qa[kMlaQkSteps];
+  {
+    const _Float16* qr = q + ((uint64_t)t * heads + h0 + hg + row) * kMlaDk +
+                         sub * (kMlaDk / kMlaSplit);
+#pragma unroll
+    for (uint32_t s = 0; s < kMlaQkSteps; ++s) qa[s] = MlaLoad16(qr + s * 16);
+  }
+  if (tid < kMlaHeads) {
+    m_s[tid] = sinks ? sinks[h0 + tid] : -INFINITY;
+    l_s[tid] = sinks ? 1.0f : 0.0f;
+  }
+  MlaFloat8 acc[kMlaPvTiles] = {};
+
+  for (uint32_t j0 = 0; j0 < count; j0 += kMlaTile) {
+    if (tid < kMlaTile) {
+      const int32_t k = MlaKey(sel_t, lo_t, j0 + tid, count, p, lo_t);
+      rows[tid] = k >= 0 ? (int32_t)((uint32_t)k % ring) : -1;
+    }
+    __syncthreads();
+    // Stage K tile dequantized to FP16 in LDS.
+    {
+      constexpr uint32_t kThreads = 32 * kMlaWaves;
+      constexpr uint32_t kGroups = kMlaTile * (kMlaDk / 8) / kThreads;
+      static_assert(kMlaTile * (kMlaDk / 8) % kThreads == 0);
+#pragma unroll
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        const uint32_t i = tid + g * kThreads;
+        const uint32_t r = i / (kMlaDk / 8);
+        const uint32_t c = (i % (kMlaDk / 8)) * 8;
+        _Float16* dst = kt + r * kMlaKtPitch + c;
+        if (rows[r] >= 0) {
+          Hy4Dequant8Half<KCodec>(keys + (uint64_t)rows[r] * row_bytes, c, dst);
+        } else {
+          *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        }
+      }
+    }
+    __syncthreads();
+
+    {
+      constexpr uint32_t kB = kMlaTile / 16;
+      MlaFloat8 sc[kB] = {};
+      const _Float16* kr = kt + row * kMlaKtPitch + sub * (kMlaDk / kMlaSplit);
+#pragma unroll
+      for (uint32_t s = 0; s < kMlaQkSteps; ++s)
+#pragma unroll
+        for (uint32_t b = 0; b < kB; ++b)
+          sc[b] = MlaWmma(qa[s], MlaLoad16(kr + b * 16 * kMlaKtPitch + s * 16),
+                          sc[b]);
+#pragma unroll
+      for (uint32_t b = 0; b < kB; ++b)
+#pragma unroll
+        for (uint32_t i = 0; i < 8; ++i)
+          part[sub][hg + 2 * i + half][b * 16 + row] = sc[b][i];
+    }
+    __syncthreads();
+
+    // Online softmax.
+    {
+      constexpr uint32_t kLanes = 8, kKeys = kMlaTile / kLanes;
+      const uint32_t h = tid / kLanes;
+      const uint32_t k0 = tid % kLanes * kKeys;
+      const float m_old = m_s[h];
+      float x[kKeys];
+      float mx = m_old;
+#pragma unroll
+      for (uint32_t k = 0; k < kKeys; ++k) {
+        float v = -INFINITY;
+        if (rows[k0 + k] >= 0)
+          v = (part[0][h][k0 + k] + part[1][h][k0 + k] + part[2][h][k0 + k] +
+               part[3][h][k0 + k]) *
+              scale;
+        x[k] = v;
+        mx = fmaxf(mx, v);
+      }
+#pragma unroll
+      for (uint32_t o = 1; o < kLanes; o <<= 1)
+        mx = fmaxf(mx, __shfl_xor(mx, o));
+      float sum = 0.0f;
+#pragma unroll
+      for (uint32_t k = 0; k < kKeys; ++k) {
+        const float e = x[k] == -INFINITY ? 0.0f : __expf(x[k] - mx);
+        sum += e;
+        probs[h * kMlaProbPitch + k0 + k] = (_Float16)e;
+      }
+#pragma unroll
+      for (uint32_t o = 1; o < kLanes; o <<= 1) sum += __shfl_xor(sum, o);
+      if (tid % kLanes == 0) {
+        const float alpha = mx == -INFINITY ? 1.0f : __expf(m_old - mx);
+        l_s[h] = l_s[h] * alpha + sum;
+        m_s[h] = mx;
+        alpha_s[h] = alpha;
+      }
+    }
+    __syncthreads();
+
+    // When K and V use distinct bit-widths, overwrite kt[0..kMlaDv) with V.
+    if constexpr (kSplitV) {
+      constexpr uint32_t kThreads = 32 * kMlaWaves;
+      constexpr uint32_t kGroups = kMlaTile * (kMlaDv / 8) / kThreads;
+      static_assert(kMlaTile * (kMlaDv / 8) % kThreads == 0);
+#pragma unroll
+      for (uint32_t g = 0; g < kGroups; ++g) {
+        const uint32_t i = tid + g * kThreads;
+        const uint32_t r = i / (kMlaDv / 8);
+        const uint32_t c = (i % (kMlaDv / 8)) * 8;
+        _Float16* dst = kt + r * kMlaKtPitch + c;
+        if (rows[r] >= 0) {
+          Hy4Dequant8Half<VCodec>(
+              keys + (uint64_t)rows[r] * row_bytes + k_bytes, c, dst);
+        } else {
+          *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+        }
+      }
+      __syncthreads();
+    }
+
+#pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+      const float a = alpha_s[hg + 2 * i + half];
+#pragma unroll
+      for (uint32_t c = 0; c < kMlaPvTiles; ++c) acc[c][i] *= a;
+    }
+#pragma unroll
+    for (uint32_t b = 0; b < kMlaTile / 16; ++b) {
+      const MlaHalf16 pa =
+          MlaLoad16(probs + (hg + row) * kMlaProbPitch + b * 16);
+#pragma unroll
+      for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
+        const uint32_t d = sub * (kMlaDv / kMlaSplit) + c * 16 + 2 * row;
+        uint32_t ev[8], od[8];
+#pragma unroll
+        for (uint32_t k = 0; k < 16; k += 2) {
+          const uint32_t w0 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + k) * kMlaKtPitch + d);
+          const uint32_t w1 = *reinterpret_cast<const uint32_t*>(
+              kt + (b * 16 + k + 1) * kMlaKtPitch + d);
+          ev[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x05040100u);
+          od[k / 2] = __builtin_amdgcn_perm(w1, w0, 0x07060302u);
+        }
+        acc[c] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, ev), acc[c]);
+        acc[c + 1] = MlaWmma(pa, __builtin_bit_cast(MlaHalf16, od), acc[c + 1]);
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (uint32_t i = 0; i < 8; ++i) {
+    const uint32_t h = hg + 2 * i + half;
+    const float l = l_s[h];
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    _Float16* orow = out + ((uint64_t)t * heads + h0 + h) * kMlaDv +
+                     sub * (kMlaDv / kMlaSplit) + 2 * row;
+#pragma unroll
+    for (uint32_t c = 0; c < kMlaPvTiles; c += 2) {
+      const _Float16 v[2] = {(_Float16)(acc[c][i] * inv),
+                             (_Float16)(acc[c + 1][i] * inv)};
+      *reinterpret_cast<uint32_t*>(orow + c * 16) =
+          __builtin_bit_cast(uint32_t, v);
+    }
+  }
+}
+
 // 64-query MlaPrefill: 16 waves (512 threads) = 4 groups of 16 queries x 4
 // dim-splits share each 32-key kt tile in LDS, halving KV loads vs the
 // 32-query kernel.
@@ -5101,6 +5733,53 @@ int hy4_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
   return Status();
 }
 
+int hy4_mla_attention_kv(const float* q, const void* cache, uint32_t ring,
+                         int kv_mode, const int32_t* pos, uint32_t window,
+                         const int32_t* sel, uint32_t n_sel,
+                         const float* sinks, float scale, float* out,
+                         uint32_t n, uint32_t heads, uint32_t dk, uint32_t dv,
+                         float* work, uint64_t work_floats,
+                         hipStream_t stream) {
+  if (kv_mode == HY4_KV_F16)
+    return hy4_mla_attention(q, static_cast<const uint16_t*>(cache), ring, pos,
+                             window, sel, n_sel, sinks, scale, out, n, heads,
+                             dk, dv, work, work_floats, stream);
+  if (n == 0) return 0;
+  if (dk != kAttnDk || dv != kAttnDv || heads % 4 != 0 || ring == 0 ||
+      work_floats < hy4_mla_attention_work(n, heads, sel ? n_sel : 0))
+    return 1;
+  int32_t* list = nullptr;
+  uint32_t* count = nullptr;
+  float* part = work;
+  if (sel) {
+    list = reinterpret_cast<int32_t*>(work);
+    count = reinterpret_cast<uint32_t*>(work + (uint64_t)n * n_sel);
+    part = work + ((uint64_t)n * n_sel + n + 63) / 64 * 64;
+    AttnKeyList<<<n, kKeyListThreads, 0, stream>>>(sel, n_sel, pos, list,
+                                                   count);
+  }
+  const uint32_t max_splits = AttnSplits(heads);
+  float* part_ml = part;
+  float* part_acc = part + (uint64_t)n * max_splits * heads * 2;
+  const uint32_t groups = (heads + kAttnHeadsPerBlock - 1) / kAttnHeadsPerBlock;
+  const uint32_t row_bytes = hy4_kv_row_bytes(dk, dv, kv_mode);
+  const int rc = DispatchHy4Kv(kv_mode, [&](auto ktag, auto vtag, auto sp) {
+    using KCodec = decltype(ktag);
+    using VCodec = decltype(vtag);
+    constexpr bool kSplitV = decltype(sp)::value;
+    const uint32_t k_bytes = (dk / 32u) * KCodec::kBlockBytes;
+    MlaDecodeQuant<KCodec, VCodec, kSplitV>
+        <<<dim3(max_splits, groups, n), kAttnWarps * 32, 0, stream>>>(
+            q, static_cast<const uint8_t*>(cache), ring, pos, window, list,
+            count, n_sel, scale, part_ml, part_acc, heads, row_bytes, k_bytes);
+    return 0;
+  });
+  if (rc != 0) return rc;
+  MlaCombine<<<dim3(heads, n), kAttnDv / 4, 0, stream>>>(
+      part_ml, part_acc, pos, window, count, sinks, out, heads);
+  return Status();
+}
+
 uint64_t hy4_dfly_attention_work(uint32_t n, uint32_t heads) {
   return (uint64_t)n * kDflyAttnSplits * heads * (2 + kAttnDv);
 }
@@ -5124,6 +5803,43 @@ int hy4_dfly_attention(const float* q, const uint16_t* cache, uint32_t ring,
                    stream>>>(q, reinterpret_cast<const _Float16*>(cache), ring,
                              sel, sel_count, limit, kva, scale, part_ml,
                              part_acc, n, heads);
+  DflyAttnCombine<<<dim3(heads, n), kAttnDv / 4, 0, stream>>>(
+      part_ml, part_acc, sel_count + (kva != nullptr ? n : 0u), sinks, out,
+      heads);
+  return Status();
+}
+
+int hy4_dfly_attention_kv(const float* q, const void* cache, uint32_t ring,
+                          int kv_mode, const int32_t* sel, uint32_t sel_count,
+                          int32_t limit, const float* kva, const float* sinks,
+                          float scale, float* out, uint32_t n, uint32_t heads,
+                          uint32_t dk, uint32_t dv, float* work,
+                          uint64_t work_floats, hipStream_t stream) {
+  if (kv_mode == HY4_KV_F16)
+    return hy4_dfly_attention(q, static_cast<const uint16_t*>(cache), ring, sel,
+                              sel_count, limit, kva, sinks, scale, out, n,
+                              heads, dk, dv, work, work_floats, stream);
+  if (n == 0) return 0;
+  if (dk != kAttnDk || dv != kAttnDv || heads % 4 != 0 || ring == 0 ||
+      work_floats < hy4_dfly_attention_work(n, heads))
+    return 1;
+  float* part_ml = work;
+  float* part_acc = work + (uint64_t)n * kDflyAttnSplits * heads * 2;
+  const uint32_t groups =
+      (heads + kDflyAttnHeadsPerBlock - 1) / kDflyAttnHeadsPerBlock;
+  const uint32_t row_bytes = hy4_kv_row_bytes(dk, dv, kv_mode);
+  const int rc = DispatchHy4Kv(kv_mode, [&](auto ktag, auto vtag, auto sp) {
+    using KCodec = decltype(ktag);
+    using VCodec = decltype(vtag);
+    constexpr bool kSplitV = decltype(sp)::value;
+    const uint32_t k_bytes = (dk / 32u) * KCodec::kBlockBytes;
+    DflyAttnDecodeQuant<KCodec, VCodec, kSplitV>
+        <<<dim3(kDflyAttnSplits, groups, n), kDflyAttnWarps * 32, 0, stream>>>(
+            q, static_cast<const uint8_t*>(cache), ring, sel, sel_count, limit,
+            kva, scale, part_ml, part_acc, n, heads, row_bytes, k_bytes);
+    return 0;
+  });
+  if (rc != 0) return rc;
   DflyAttnCombine<<<dim3(heads, n), kAttnDv / 4, 0, stream>>>(
       part_ml, part_acc, sel_count + (kva != nullptr ? n : 0u), sinks, out,
       heads);
@@ -5206,6 +5922,28 @@ int hy4_store_rows_half(const float* src, uint64_t src_stride, uint16_t* dst,
   StoreRowsHalf<<<dim3(Blocks(dim, 16), n), kBlock, 0, stream>>>(
       src, src_stride, reinterpret_cast<_Float16*>(dst), ring, pos, dim);
   return Status();
+}
+
+int hy4_store_rows_kv(const float* src, uint64_t src_stride, void* dst,
+                      uint32_t ring, int kv_mode, const int32_t* pos,
+                      uint32_t n, uint32_t dk, uint32_t dv,
+                      hipStream_t stream) {
+  if (kv_mode == HY4_KV_F16)
+    return hy4_store_rows_half(src, src_stride, static_cast<uint16_t*>(dst),
+                               ring, pos, n, dk, stream);
+  if (n == 0) return 0;
+  if (dk % 32u != 0 || dv % 32u != 0 || ring == 0) return 1;
+  const uint32_t row_bytes = hy4_kv_row_bytes(dk, dv, kv_mode);
+  const int rc = DispatchHy4Kv(kv_mode, [&](auto ktag, auto vtag, auto sp) {
+    using KCodec = decltype(ktag);
+    using VCodec = decltype(vtag);
+    constexpr bool kSplitV = decltype(sp)::value;
+    StoreRowsQuant<KCodec, VCodec, kSplitV><<<n, kBlock, 0, stream>>>(
+        src, src_stride, static_cast<uint8_t*>(dst), ring, pos, dk, dv,
+        row_bytes);
+    return 0;
+  });
+  return rc != 0 ? rc : Status();
 }
 
 int hy4_store_rows(const float* src, uint64_t src_stride, float* dst, uint32_t ring, const int32_t* pos, uint32_t n,
@@ -5595,6 +6333,35 @@ int hy4_mla_prep_store(float* qr, const float* q_norm, uint32_t q_lora,
   return Status();
 }
 
+int hy4_mla_prep_store_kv(float* qr, const float* q_norm, uint32_t q_lora,
+                          float* kva, const float* kv_norm, uint32_t kv_lora,
+                          uint32_t dk, const int32_t* pos,
+                          const int32_t* pos_hw, uint32_t n_rot, float base,
+                          float eps, void* kv_cache, uint32_t kv_ring,
+                          const int32_t* kv_pos, int kv_mode, uint32_t n,
+                          hipStream_t stream) {
+  if (kv_mode == HY4_KV_F16)
+    return hy4_mla_prep_store(qr, q_norm, q_lora, kva, kv_norm, kv_lora, dk,
+                              pos, pos_hw, n_rot, base, eps,
+                              static_cast<uint16_t*>(kv_cache), kv_ring, kv_pos,
+                              n, stream);
+  if (n == 0) return 0;
+  if ((pos_hw != nullptr && n_rot != 64) || kv_lora + n_rot > dk ||
+      dk % 32u != 0 || kv_lora % 32u != 0 || kv_ring == 0)
+    return 1;
+  const uint32_t row_bytes = hy4_kv_row_bytes(dk, kv_lora, kv_mode);
+  const int rc = DispatchHy4Kv(kv_mode, [&](auto ktag, auto vtag, auto sp) {
+    using KCodec = decltype(ktag);
+    using VCodec = decltype(vtag);
+    constexpr bool kSplitV = decltype(sp)::value;
+    MlaPrepQuant<KCodec, VCodec, kSplitV><<<dim3(2, n), kBlock, 0, stream>>>(
+        qr, q_norm, q_lora, kva, kv_norm, kv_lora, dk, pos, pos_hw, n_rot, base,
+        eps, static_cast<uint8_t*>(kv_cache), kv_ring, kv_pos, row_bytes);
+    return 0;
+  });
+  return rc != 0 ? rc : Status();
+}
+
 int hy4_rope_3d_copy(float* x, const int32_t* pos, const int32_t* pos_hw,
                      uint32_t n, uint32_t heads, uint64_t tok_stride,
                      uint64_t head_stride, uint32_t offset, uint32_t n_rot,
@@ -5719,6 +6486,37 @@ int hy4_mla_prefill(const uint16_t* q, const uint16_t* keys, uint32_t ring,
         qh, kh, ring, lo, pos, window, sel, n_sel, sinks, scale, oh, heads);
   }
   return Status();
+}
+
+int hy4_mla_prefill_kv(const uint16_t* q, const void* keys, uint32_t ring,
+                       int kv_mode, int32_t lo, const int32_t* pos,
+                       uint32_t window, const int32_t* sel, uint32_t n_sel,
+                       const float* sinks, float scale, uint16_t* out,
+                       uint32_t n, uint32_t heads, uint32_t dk, uint32_t dv,
+                       hipStream_t stream) {
+  if (kv_mode == HY4_KV_F16)
+    return hy4_mla_prefill(q, static_cast<const uint16_t*>(keys), ring, lo, pos,
+                           window, sel, n_sel, sinks, scale, out, n, heads, dk,
+                           dv, stream);
+  if (n == 0) return 0;
+  if (dk != kMlaDk || dv != kMlaDv || heads == 0 || heads % kMlaHeads != 0 ||
+      ring == 0)
+    return 1;
+  const auto* qh = reinterpret_cast<const _Float16*>(q);
+  auto* oh = reinterpret_cast<_Float16*>(out);
+  const uint32_t row_bytes = hy4_kv_row_bytes(dk, dv, kv_mode);
+  const int rc = DispatchHy4Kv(kv_mode, [&](auto ktag, auto vtag, auto sp) {
+    using KCodec = decltype(ktag);
+    using VCodec = decltype(vtag);
+    constexpr bool kSplitV = decltype(sp)::value;
+    const uint32_t k_bytes = (dk / 32u) * KCodec::kBlockBytes;
+    MlaPrefillQuant<KCodec, VCodec, kSplitV>
+        <<<dim3(n, heads / kMlaHeads), 32 * kMlaWaves, 0, stream>>>(
+            qh, static_cast<const uint8_t*>(keys), ring, lo, pos, window, sel,
+            n_sel, sinks, scale, oh, heads, row_bytes, k_bytes);
+    return 0;
+  });
+  return rc != 0 ? rc : Status();
 }
 
 int hy4_sgemm_nt(const float* x, const float* w, float* y, uint32_t n,

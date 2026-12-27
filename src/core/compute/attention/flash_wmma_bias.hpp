@@ -50,6 +50,14 @@ struct BiasPrefillInput {
     const BiasPrefillInput& in,
     const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ8>& k,
     const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& v);
+[[nodiscard]] bool FlashWmmaPrefillBias(
+    const BiasPrefillInput& in,
+    const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& k,
+    const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ8>& v);
+[[nodiscard]] bool FlashWmmaPrefillBias(
+    const BiasPrefillInput& in,
+    const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& k,
+    const blocked_kv::BlockedKvView<blocked_kv::KvCodecQ4>& v);
 
 }  // namespace mbufo::core::compute::flash_wmma_gqa
 
