@@ -41,10 +41,12 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 | 類別 | 模型（新 → 舊） |
 | --- | --- |
-| **對話／程式／推理** | Hy4.1-Flash / Hy4-Flash (220B-A12B)<br>Mistral 5 Nano (95B-A7B)<br>Muse Glimmer 1.5 (30B)<br>Qwen4-35B-A3B<br>Swift Qwen4-35B-A3B<br>Agent-Venus (125BA6B / 35BA3B)<br>Inkling-2-Mini (26B-A5.4B)<br>DeepSeek V4.1 / V4 Flash<br>Tiel-Coder / Cyber-Tiel-Coder (35B-A3B)<br>Ornith-1.5-35B-A3B<br>Qwen3.8 Flash-Next (125B-A6B)<br>Qwen3.8 27B<br>Laguna 2.1 (XS / S)<br>Qwen3.6-35B-A3B<br>Gemma 4 (26B-A4B / 12B / E4B / E2B)<br>Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B)<br>GPT-OSS (120B / 20B)<br>Llama-3.1-8B |
+| **對話／程式／推理** | Neutrino-2 (26B-A5.4B, trellis-packed)<br>Hy4.1-Flash / Hy4-Flash (220B-A12B)<br>Mistral 5 Nano (95B-A7B)<br>Muse Glimmer 1.5 (30B)<br>Qwen4-35B-A3B<br>Swift Qwen4-35B-A3B<br>Agent-Venus (125BA6B / 35BA3B)<br>Inkling-2-Mini (26B-A5.4B)<br>DeepSeek V4.1 / V4 Flash<br>Tiel-Coder / Cyber-Tiel-Coder (35B-A3B)<br>Ornith-1.5-35B-A3B<br>Qwen3.8 Flash-Next (125B-A6B)<br>Qwen3.8 27B<br>Laguna 2.1 (XS / S)<br>Qwen3.6-35B-A3B<br>Gemma 4 (26B-A4B / 12B / E4B / E2B)<br>Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B)<br>GPT-OSS (120B / 20B)<br>Llama-3.1-8B |
 | **視覺（VLM）** | LFM3-VL-2B *(GGUF + mmproj)* |
 | **向量嵌入與重排** | EmbeddingGemma 2<br>Qwen3-Embedding 0.6B<br>Qwen3-Reranker 0.6B<br>bge-reranker-v2-m3<br>bge-m3 |
 | **圖像／影音／音樂** | Qwen-Image-2.1<br>YuE2-3B<br>MiniMax H3 |
+
+> **推薦配置：** 在 **Strix Point** 與 **Gorgon Point** 上進行 GPU LLM 推論時，推薦優先使用 **Neutrino-2** 搭配 **Eagle3** 草稿模型。
 
 ### NPU（+ CPU 異構，XDNA2）
 

@@ -543,6 +543,9 @@ void ApplyCompanionDraft(AdminLoadRequest* request) {
     return;
   request->speculative = companions.speculative;
   request->draft_model_path = companions.draft_model_path;
+  if (request->max_draft_tokens == 0 && companions.default_draft_tokens > 0) {
+    request->max_draft_tokens = companions.default_draft_tokens;
+  }
 }
 
 ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,

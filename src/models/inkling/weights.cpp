@@ -62,6 +62,41 @@ bool BindOptional(const core::GgufReader& reader, const std::string& name,
   return BindTensor(reader, name, cols, rows, depth, out, error_msg);
 }
 
+// Raw I32 tensor of unknown word count (tb_data): shape is whatever the
+// file carries; the kernel derives geometry from index+rows/cols.
+bool BindRawI32(const core::GgufReader& reader, const std::string& name,
+                TensorRef* out, std::string* error_msg) {
+  const auto* info = reader.FindTensor(name);
+  if (info == nullptr) {
+    if (error_msg != nullptr) *error_msg = "inkling: missing tensor " + name;
+    return false;
+  }
+  if (info->type != core::GgmlType::kI32 || (info->size_bytes % 4) != 0) {
+    if (error_msg != nullptr) *error_msg = "inkling: bad trellis tensor " + name;
+    return false;
+  }
+  FillRef(*info, info->size_bytes / 4, 1, 1, out);
+  return true;
+}
+
+bool BindTrellisExpert(const core::GgufReader& reader, const std::string& prefix,
+                       std::uint64_t cols, std::uint64_t rows,
+                       std::uint64_t experts, TrellisExpertWeights* out,
+                       std::string* error_msg) {
+  auto req = [&](const std::string& name, std::uint64_t c, std::uint64_t r,
+                 TensorRef* t) {
+    return BindTensor(reader, prefix + name, c, r, 1, t, error_msg);
+  };
+  if (!BindRawI32(reader, prefix + "tb_data", &out->data, error_msg) ||
+      !req("tb_index", 2, experts, &out->index) ||
+      !req("tb_scale", rows, experts, &out->scale) ||
+      !req("tb_rot_sign", cols, 1, &out->rot_sign) ||
+      !req("tb_rot_q", 9, 9, &out->rot_q)) {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 std::optional<ModelWeights> ModelWeights::LoadFromGguf(
@@ -142,10 +177,35 @@ std::optional<ModelWeights> ModelWeights::LoadFromGguf(
              &lw.ffn_post_conv) ||
         !req(p + "ffn_res_query.weight", h, 1, 1, &lw.ffn_res_query) ||
         !req(p + "ffn_gate_inp.weight", h, e, 1, &lw.ffn_gate_inp) ||
-        !req(p + "exp_probs_b.bias", e, 1, 1, &lw.exp_probs_b) ||
-        !req(p + "ffn_gate_up_exps.weight", h, fused, e,
-             &lw.ffn_gate_up_exps) ||
-        !req(p + "ffn_down_exps.weight", eff, h, e, &lw.ffn_down_exps)) {
+        !req(p + "exp_probs_b.bias", e, 1, 1, &lw.exp_probs_b)) {
+      return std::nullopt;
+    }
+
+    // Expert weight format is declared by tensor presence: dense
+    // ffn_*_exps.weight (Inkling-2-Mini GGUF) XOR trellis tb_* tensors
+    // (Neutrino-2 packed). Mixed or missing formats fail the load.
+    const bool has_gu_tb =
+        reader.FindTensor(p + "ffn_gate_up_exps.tb_data") != nullptr;
+    const bool has_dn_tb =
+        reader.FindTensor(p + "ffn_down_exps.tb_data") != nullptr;
+    if (has_gu_tb != has_dn_tb) {
+      if (error_msg != nullptr) {
+        *error_msg = "inkling: mixed dense/trellis expert format on " + p;
+      }
+      return std::nullopt;
+    }
+    lw.has_trellis = has_gu_tb;
+    if (lw.has_trellis) {
+      if (!BindTrellisExpert(reader, p + "ffn_gate_up_exps.", h, fused, e,
+                             &lw.trellis_gu, error_msg) ||
+          !BindTrellisExpert(reader, p + "ffn_down_exps.", eff, h, e,
+                             &lw.trellis_dn, error_msg)) {
+        return std::nullopt;
+      }
+    } else if (!req(p + "ffn_gate_up_exps.weight", h, fused, e,
+                    &lw.ffn_gate_up_exps) ||
+               !req(p + "ffn_down_exps.weight", eff, h, e,
+                    &lw.ffn_down_exps)) {
       return std::nullopt;
     }
 
@@ -201,6 +261,29 @@ std::optional<ModelWeights> ModelWeights::LoadFromGguf(
         return std::nullopt;
       }
     }
+  }
+
+  // Shared trellis codebook + format-declaration consistency: metadata
+  // (neutrino2.packed_experts) and tensor presence must agree, and a
+  // trellis artifact without the codebook cannot decode anything.
+  bool any_trellis = false;
+  for (const auto& lw : w.layers) any_trellis = any_trellis || lw.has_trellis;
+  if (!opt("trellis_codebook", 1024, 1, 1, &w.trellis_codebook)) {
+    return std::nullopt;
+  }
+  if (any_trellis != w.config.trellis_experts) {
+    if (error_msg != nullptr) {
+      *error_msg =
+          "inkling: neutrino2.packed_experts declaration disagrees with "
+          "trellis tensors";
+    }
+    return std::nullopt;
+  }
+  if (any_trellis && w.trellis_codebook.empty()) {
+    if (error_msg != nullptr) {
+      *error_msg = "inkling: trellis experts without trellis_codebook";
+    }
+    return std::nullopt;
   }
 
   return w;

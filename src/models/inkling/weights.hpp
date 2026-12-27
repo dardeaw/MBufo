@@ -43,6 +43,24 @@ struct TensorRef {
   }
 };
 
+// Trellis-coded expert matrix (Neutrino-2 packed artifacts). Always
+// present as fields (empty refs when the layer uses dense experts): the
+// format is declared by tensor presence, never by a conditional member.
+//   data:      I32 tb_data words (32-row interleaved tiles)
+//   index:     I32 [2, experts] first word + rate per expert
+//   scale:     F32 [rows, experts] alpha/36 row scales
+//   rot_sign:  F32 [cols] rotation signs
+//   rot_q:     F32 [n_q, n_q] dense rotation block
+struct TrellisExpertWeights {
+  TensorRef data;
+  TensorRef index;
+  TensorRef scale;
+  TensorRef rot_sign;
+  TensorRef rot_q;
+
+  [[nodiscard]] bool empty() const noexcept { return data.empty(); }
+};
+
 struct LoopTensors {
   TensorRef down;    // [4608, 64] down-projection to gate rank
   TensorRef forget;  // [64, 2304] forget gate
@@ -91,6 +109,11 @@ struct LayerWeights {
   TensorRef ffn_gate_up_scale;  // F32[experts]; absent on Q8_0 layers
   TensorRef ffn_down_exps;
   TensorRef ffn_down_scale;  // F32[experts]; absent on Q8_0 layers
+  // Trellis-coded experts (Neutrino-2 packed): mutually exclusive with
+  // the dense ffn_*_exps tensors above; has_trellis selects the path.
+  TrellisExpertWeights trellis_gu;
+  TrellisExpertWeights trellis_dn;
+  bool has_trellis{false};
 
   // Loop-core message tensors (physical blk.6-17 only).
   LoopTensors loop_attn;
@@ -108,6 +131,9 @@ struct ModelWeights {
   TensorRef loop_kv_res_query;
   TensorRef loop_res_query;
   TensorRef output_res_query;
+  // Shared trellis codebook ([1024] I32 packed int8 quads); empty unless
+  // at least one layer binds trellis experts.
+  TensorRef trellis_codebook;
   std::vector<LayerWeights> layers;
 
   [[nodiscard]] static std::optional<ModelWeights> LoadFromGguf(

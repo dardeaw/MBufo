@@ -141,8 +141,18 @@ class GateReport:
         }
 
 
+def compute_repetition_ratio(text: str, n: int = 4) -> tuple[float, int]:
+    """Compute n-gram repetition ratio (0.0..1.0) and total n-gram count across word/CJK tokens."""
+    units = re.findall(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]", text)
+    if len(units) < n:
+        return 0.0, 0
+    grams = [tuple(units[i : i + n]) for i in range(len(units) - n + 1)]
+    total = len(grams)
+    return (total - len(set(grams))) / total, total
+
+
 def find_text_defect(text: str) -> str | None:
-    """Return a defect description if text leaks control tags or garbage."""
+    """Return a defect description if text leaks control tags, repeats excessively, or garbles."""
     if not text:
         return None
     for pat in LEAK_PATTERNS:
@@ -158,6 +168,11 @@ def find_text_defect(text: str) -> str | None:
         return f"contains private-use garbage in {text[:60]!r}"
     if re.search(r"[\U00010000-\U0010ffff]", text.strip()[:8]):
         return f"starts with stray supplementary token garbage {text[:40]!r}"
+    if re.search(r"([A-Za-z0-9\u4e00-\u9fff][^,\n]{1,24}?)\1{4,}", text):
+        return f"excessive consecutive phrase repetition in {text[:60]!r}"
+    rep_ratio, total_grams = compute_repetition_ratio(text)
+    if total_grams >= 20 and rep_ratio > 0.45:
+        return f"high 4-gram repetition ratio={rep_ratio:.2f} (total_4grams={total_grams})"
     return None
 
 
@@ -236,7 +251,8 @@ class _Runner:
         expect_speculative: str = "auto",
         expect_vision: str = "auto",
         max_tokens: int = 1024,
-        cache_words: int = 1200,
+        cache_words: int = 1450,
+        max_recompute_ratio: float = 0.25,
         server_log: Path | None = None,
         min_device_free_mib: int | None = None,
         max_rss_mib: int | None = None,
@@ -248,6 +264,7 @@ class _Runner:
         self.expect_vision = expect_vision
         self.max_tokens = max_tokens
         self.cache_words = cache_words
+        self.max_recompute_ratio = max_recompute_ratio
         self.server_log = server_log
         self.min_device_free_mib = min_device_free_mib
         self.max_rss_mib = max_rss_mib
@@ -421,7 +438,59 @@ class _Runner:
                 )
             return f"finish=length completion_tokens={comp}"
 
+        def _exact_contains(prompt: str, expected_parts: tuple[str, ...], label: str) -> str:
+            resp = self.client.chat(
+                {
+                    "model": self.model,
+                    "temperature": 0,
+                    "max_tokens": self.max_tokens,
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+            )
+            self._track_usage(resp.get("usage"))
+            choice = resp["choices"][0]
+            msg = choice["message"]
+            content = msg.get("content") or ""
+            reasoning = msg.get("reasoning_content") or ""
+            assert_clean_text(reasoning, f"{label} reasoning", allow_empty=True)
+            assert_clean_text(content, f"{label} content")
+            if choice.get("finish_reason") != "stop":
+                raise GateFailure(f"{label} expected finish=stop, got {choice.get('finish_reason')!r}")
+            missing = [p for p in expected_parts if p not in content]
+            if missing:
+                raise GateFailure(f"{label} missing expected {missing!r} in {content!r}")
+            rep, grams = compute_repetition_ratio(content)
+            return f"finish=stop matched={len(expected_parts)}/{len(expected_parts)} rep={rep:.2f} (n={grams})"
+
         self._run_case("text", "chat_nonstream_greedy", _nonstream)
+        self._run_case(
+            "text",
+            "chat_zh_fact",
+            lambda: _exact_contains(
+                "請用繁體中文簡短回答：一年有哪四個季節？請包含「春夏秋冬」四個字。",
+                ("春", "夏", "秋", "冬"),
+                "zh_fact",
+            ),
+        )
+        self._run_case(
+            "text",
+            "chat_code_trace",
+            lambda: _exact_contains(
+                "What does this Python snippet print? Reply with just the output.\n"
+                "```python\ns = \"abc-xyz\"\nprint(s.upper())\n```",
+                ("ABC-XYZ",),
+                "code_trace",
+            ),
+        )
+        self._run_case(
+            "text",
+            "chat_code_write",
+            lambda: _exact_contains(
+                "Write a minimal Python function named `is_even(n)` that returns True if n is even and False otherwise.",
+                ("def is_even", "return"),
+                "code_write",
+            ),
+        )
         self._run_case(
             "text",
             "chat_stream_greedy",
@@ -581,6 +650,7 @@ class _Runner:
             )
             self._track_usage(r2.get("usage"))
             u2 = r2.get("usage") or {}
+            p2 = int(u2.get("prompt_tokens") or p1)
             cached2 = extract_cached_tokens(u2)
             c2 = (r2["choices"][0]["message"].get("content") or "").strip()
             assert_clean_text(c2, "cache A repeat", allow_empty=True)
@@ -615,28 +685,38 @@ class _Runner:
 
             if p1 <= 0:
                 raise GateFailure(f"invalid prompt_tokens={p1}")
-            if cached2 < int(0.6 * p1):
+            recomputed_repeat = max(0, p2 - cached2)
+            repeat_ratio = recomputed_repeat / max(1, p2)
+            if cached2 <= 0 or repeat_ratio >= self.max_recompute_ratio:
                 raise GateFailure(
-                    f"repeat prompt did not hit cache: cached={cached2} prompt={p1}"
+                    f"repeat prompt recompute ratio too high: recomputed={recomputed_repeat}/{p2} "
+                    f"({repeat_ratio:.3f} >= {self.max_recompute_ratio:.3f}, cached={cached2})"
                 )
             best_extend = max(cached3, cached4)
-            if best_extend < int(0.5 * p1):
+            recomputed_extend = max(0, p1 - best_extend)
+            extend_ratio = recomputed_extend / p1
+            if best_extend <= 0 or extend_ratio >= self.max_recompute_ratio:
                 raise GateFailure(
-                    "extended prompt did not reuse shared prefix: "
-                    f"cached3={cached3} cached4={cached4} base_prompt={p1}"
+                    f"extended prefix recompute ratio too high: recomputed={recomputed_extend}/{p1} "
+                    f"({extend_ratio:.3f} >= {self.max_recompute_ratio:.3f}, cached3={cached3}, cached4={cached4})"
                 )
             if c1 and c2 and c1 != c2:
                 raise GateFailure(f"greedy repeat diverged: cold={c1!r} warm={c2!r}")
             if salt not in c3 or salt not in c4:
                 raise GateFailure(f"cache B/C lost reference number {salt}: c3={c3!r} c4={c4!r}")
             return (
-                f"prompt={p1} cached_repeat={cached2} cached_extend={cached3}/{cached4}",
+                f"prompt={p1} recomputed_repeat={recomputed_repeat}/{p2} ({repeat_ratio:.1%}) "
+                f"recomputed_extend={recomputed_extend}/{p1} ({extend_ratio:.1%})",
                 {
                     "prompt_tokens": p1,
                     "cached_repeat": cached2,
+                    "recomputed_repeat": recomputed_repeat,
+                    "recompute_repeat_ratio": repeat_ratio,
                     "cached_extend": best_extend,
                     "cached_extend_b": cached3,
                     "cached_extend_c": cached4,
+                    "recomputed_extend": recomputed_extend,
+                    "recompute_extend_ratio": extend_ratio,
                 },
             )
 
@@ -695,14 +775,27 @@ class _Runner:
                 )
             if len(prompts) < 2:
                 raise GateFailure(f"tool loop ended too early: prompts={prompts}")
+            recomputed_turns: list[int] = []
+            max_turn_ratio = 0.0
             for i in range(1, len(prompts)):
-                if cached[i] < int(0.5 * prompts[i - 1]):
+                prefix_len = prompts[i - 1]
+                recomputed = max(0, prefix_len - cached[i])
+                ratio = recomputed / max(1, prefix_len)
+                recomputed_turns.append(recomputed)
+                max_turn_ratio = max(max_turn_ratio, ratio)
+                if prefix_len <= 0 or cached[i] <= 0 or ratio >= self.max_recompute_ratio:
                     raise GateFailure(
-                        f"turn {i + 1} re-prefilled history: cached={cached[i]} prev_prompt={prompts[i - 1]}"
+                        f"turn {i + 1} prefix recompute ratio too high: recomputed={recomputed}/{prefix_len} "
+                        f"({ratio:.3f} >= {self.max_recompute_ratio:.3f}, cached={cached[i]})"
                     )
             return (
-                f"turns={len(prompts)} prompts={prompts} cached={cached}",
-                {"prompts": prompts, "cached": cached},
+                f"turns={len(prompts)} prompts={prompts} cached={cached} max_recompute={max_turn_ratio:.1%}",
+                {
+                    "prompts": prompts,
+                    "cached": cached,
+                    "recomputed": recomputed_turns,
+                    "max_recompute_ratio": max_turn_ratio,
+                },
             )
 
         def _server_log_cache() -> str:
@@ -711,6 +804,9 @@ class _Runner:
             text = self.server_log.read_text(encoding="utf-8", errors="replace")
             if "reservation_mismatch" in text:
                 raise GateFailure("server log contains reservation_mismatch")
+            kv_eff = re.findall(r"\[kv-contract\][^\n]*effective=([a-z0-9_]+)", text)
+            if kv_eff:
+                return f"no reservation_mismatch; kv-contract effective={','.join(kv_eff)}"
             return "no reservation_mismatch in server log"
 
         self._run_case("cache", "prefix_reuse", _prefix_reuse)
@@ -846,7 +942,8 @@ def run_live_gate(
     expect_speculative: str = "auto",
     expect_vision: str = "auto",
     max_tokens: int = 1024,
-    cache_words: int = 1200,
+    cache_words: int = 1450,
+    max_recompute_ratio: float = 0.25,
     server_log: Path | None = None,
     min_device_free_mib: int | None = None,
     max_rss_mib: int | None = None,
@@ -861,6 +958,7 @@ def run_live_gate(
         expect_vision=expect_vision,
         max_tokens=max_tokens,
         cache_words=cache_words,
+        max_recompute_ratio=max_recompute_ratio,
         server_log=server_log,
         min_device_free_mib=min_device_free_mib,
         max_rss_mib=max_rss_mib,
