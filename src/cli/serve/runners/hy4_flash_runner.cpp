@@ -23,7 +23,10 @@
 #include "src/models/hy4_flash/engine_adapter.hpp"
 #include "src/models/hy4_flash/ext_compat.hpp"
 #include "src/models/hy4_flash/runtime/hy4_dfly.hpp"
+#include "src/models/hy4_flash/image_cache.hpp"
 #include "src/models/hy4_flash/runtime/hy4_runtime.hpp"
+#include "src/models/hy4_flash/runtime/hy4_vision.hpp"
+#include "src/models/hy4_flash/vision_prompt.hpp"
 #include "src/models/hy4_flash/runtime/tokenizer.hpp"
 #include "src/models/hy4_flash/text_contract.hpp"
 #include "src/models/hy4_flash/tool_calls.hpp"
@@ -33,6 +36,46 @@ namespace mbufo::server {
 namespace hy4 = models::hy4_flash;
 
 namespace {
+
+
+class Hy4ImageInputs final : public hy4::ImageInputs {
+ public:
+  Hy4ImageInputs(hy4::VisionEncoder* vision,
+                 std::shared_ptr<const hy4::ImagePrompt> prompt)
+      : vision_(vision), prompt_(std::move(prompt)) {
+    spans_.reserve(prompt_->images.size());
+    encoded_.resize(prompt_->images.size());
+    for (const auto& img : prompt_->images) spans_.push_back(img.span);
+  }
+  [[nodiscard]] std::span<const hy4::ImageSpan> Spans() const override {
+    return spans_;
+  }
+  [[nodiscard]] const float* Embeddings(std::size_t index,
+                                        std::string* error) override {
+    if (index >= prompt_->images.size()) {
+      if (error) *error = "image index out of range";
+      return nullptr;
+    }
+    if (!encoded_[index]) {
+      const auto& img = *prompt_->images[index].image;
+      encoded_[index] =
+          vision_->Encode(img.pixels.pixels.data(), img.pixels.width, img.pixels.height, error);
+      if (!encoded_[index]) return nullptr;
+    }
+    return encoded_[index]->data();
+  }
+
+ private:
+  hy4::VisionEncoder* vision_;
+  std::shared_ptr<const hy4::ImagePrompt> prompt_;
+  std::vector<hy4::ImageSpan> spans_;
+  std::vector<std::shared_ptr<const hy4::DeviceRows>> encoded_;
+};
+
+struct Hy4ImageContext final : TextPromptContext {
+  std::shared_ptr<Hy4ImageInputs> inputs;
+  std::shared_ptr<const hy4::ImagePrompt> prompt;
+};
 
 inline constexpr std::string_view kHy4FlashStateAbi =
     "hy4flash-gfx1151-state-v1";
@@ -114,6 +157,12 @@ hy4::ext::ChatRequest ConvertRequest(const ChatRequest& req) {
         });
       }
       cm.tool_calls.push_back(std::move(ctc));
+    }
+    for (const auto& img : m.images) {
+      cm.images.push_back(hy4::ext::ChatMessage::ImagePart{
+          .offset = img.offset,
+          .bytes = img.bytes,
+      });
     }
     out.messages.push_back(std::move(cm));
   }
@@ -336,6 +385,52 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
     return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kHy4Flash);
+  }
+
+
+  [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
+      const ChatRequest& request) const override {
+    const bool has_images = std::ranges::any_of(
+        request.messages, [](const auto& m) { return !m.images.empty(); });
+    if (!has_images) return std::nullopt;
+    if (!model_->HasVision()) {
+      throw std::invalid_argument(
+          "image input requires mmproj-Hy4-flash-bf16.gguf");
+    }
+    hy4::ext::ChatRequest hy_req = ConvertRequest(request);
+    auto prompt = std::make_shared<hy4::ImagePrompt>(hy4::PrepareImagePrompt(
+        model_->Tok(), hy_req, model_->Vision()->Identity(), max_context_,
+        request.cache_prompt ? &image_cache_ : nullptr));
+    TextPreparedPrompt out;
+    out.tokens.reserve(prompt->tokens.size());
+    for (const std::int32_t t : prompt->tokens) {
+      out.tokens.push_back(static_cast<TextRunnerToken>(t));
+    }
+    out.cache_prefix_tokens = prompt->stable_prefix_tokens;
+    auto ctx = std::make_shared<Hy4ImageContext>();
+    ctx->inputs = std::make_shared<Hy4ImageInputs>(model_->Vision(), prompt);
+    ctx->prompt = std::move(prompt);
+    out.context = std::move(ctx);
+    return out;
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto* sp = dynamic_cast<Hy4FlashTextRunnerState*>(&state);
+    if (sp == nullptr) {
+      throw std::invalid_argument("Invalid Hy4-Flash runner state");
+    }
+    auto& st = *sp;
+    if (!context) {
+      st.session().SetImages(nullptr);
+      return;
+    }
+    const auto* img = dynamic_cast<const Hy4ImageContext*>(context.get());
+    if (!img) {
+      throw std::invalid_argument("Invalid Hy4-Flash prompt context");
+    }
+    st.session().SetImages(img->inputs);
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
@@ -685,6 +780,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   };
 
   std::shared_ptr<hy4::ServingModel> model_;
+  mutable hy4::ImageCache image_cache_;
   std::uint32_t max_context_{0};
   std::optional<core::engine::AttentionGeometry> attention_geometry_;
   std::optional<core::engine::MoeGeometry> moe_geometry_;

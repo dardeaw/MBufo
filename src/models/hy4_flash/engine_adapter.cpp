@@ -7,6 +7,7 @@
 
 #include "src/models/hy4_flash/runtime/hy4_dfly.hpp"
 #include "src/models/hy4_flash/runtime/hy4_runtime.hpp"
+#include "src/models/hy4_flash/chat_template.hpp"
 #include "src/models/hy4_flash/runtime/hy4_vision.hpp"
 #include "src/models/hy4_flash/runtime/tokenizer.hpp"
 
@@ -103,6 +104,11 @@ std::shared_ptr<ServingModel> ServingModel::Load(
       impl->vision = VisionEncoder::Load(
           vis_path, impl->target->config().n_embd, nullptr, &v_err);
       if (impl->vision) {
+        const auto pad_ids =
+            impl->tokenizer->Encode(Hy4Tokens::kImagePad);
+        if (pad_ids.size() == 1) {
+          impl->target->SetImageToken(pad_ids[0]);
+        }
         impl->resident_bytes += impl->vision->ResidentBytes();
         std::fprintf(stderr, "hy4: vision encoder loaded from %s (%.1f MiB)\n",
                      vis_path.c_str(),
