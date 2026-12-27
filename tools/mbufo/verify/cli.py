@@ -64,6 +64,60 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-device-free-mib", type=int, default=None)
     parser.add_argument("--max-rss-mib", type=int, default=None)
     parser.add_argument("--out", type=Path, default=None, help="Write JSON report to path")
+
+    # Golden-loop mode: start an isolated server per golden engine and write
+    # one JSON per engine. --out is then a directory, not a single file.
+    parser.add_argument(
+        "--golden-loop",
+        action="store_true",
+        help="Loop all golden engines, starting an isolated server per engine; --out becomes DIR",
+    )
+    parser.add_argument(
+        "--engines-manifest",
+        type=Path,
+        default=None,
+        help="Optional JSON manifest mapping engine id to model/mmproj/draft/speculative settings",
+    )
+    parser.add_argument(
+        "--golden",
+        type=Path,
+        default=None,
+        help="Golden engine list (default: tests/contracts/attention_golden.json)",
+    )
+    parser.add_argument(
+        "--models-dir",
+        type=Path,
+        default=None,
+        help="Model asset root for auto-discovery (default: ~/models)",
+    )
+    parser.add_argument(
+        "--bin",
+        type=Path,
+        default=None,
+        help="mbufo binary for golden-loop servers (default: build/release/mbufo)",
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        help="Golden-loop engine id filter (repeatable)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Golden-loop only: print engines and serve commands without starting servers",
+    )
+    parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Golden-loop only: allow replacing existing per-engine JSON reports",
+    )
+    parser.add_argument(
+        "--startup-timeout",
+        type=float,
+        default=240,
+        help="Golden-loop per-engine server startup timeout (s)",
+    )
     return parser
 
 
@@ -95,6 +149,10 @@ def _print_report(report: GateReport) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.golden_loop:
+        from . import loop
+
+        return loop.run_from_args(args)
     try:
         suites = _parse_suites(args.suites)
     except ValueError as exc:
