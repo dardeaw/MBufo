@@ -79,19 +79,13 @@
 #include <vector>
 
 #include "src/core/engine/attention_contract.hpp"
+#include "src/models/qwen/contract_descriptors.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 
 namespace mbufo::models::qwen {
-
-/// Shared decode-attention kernel for this engine (blocked/split-K/
-/// direct-read ladder). Declared here so the runner's
-/// FlashDecodeKernel() override returns the exact object the decode
-/// loop executes.
-[[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
-DecodeKernel();
 
 /// Load-time options for the 27B registry model. Zero/empty fields keep
 /// engine defaults (full native context, f16 KV); "q8" selects the shared
@@ -281,11 +275,6 @@ class QwenMoeEngineModel final : public core::engine::EngineModel, public core::
 
 /// The MoE contract declaration of a loaded Qwen GPU model (the registry engine and mbufo serve share it). Dense Qwen models report
 /// moe_layers == 0.
-[[nodiscard]] core::engine::MoeGeometry DescribeQwenMoeGeometry(const hip::QwenGpuModel& model);
-[[nodiscard]] core::engine::MoeKernelInfo DescribeQwenMoeKernels();
-[[nodiscard]] core::engine::AttentionGeometry DescribeQwenAttentionGeometry(const hip::QwenGpuModel& model);
-[[nodiscard]] core::engine::AttentionKernelInfo DescribeQwenAttentionKernels();
-[[nodiscard]] core::engine::KvSupport DescribeQwenKvSupport(std::uint32_t head_dim = 256);
 
 }  // namespace mbufo::models::qwen
 

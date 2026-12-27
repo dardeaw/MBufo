@@ -15,7 +15,7 @@
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/lfm3/engine.hpp"
-#include "src/models/lfm3/engine_adapter.hpp"
+#include "src/models/lfm3/contract_descriptors.hpp"
 #include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/tokenizer.hpp"
 #include "src/models/qwen/vision/prompt.hpp"

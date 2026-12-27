@@ -68,7 +68,7 @@
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
 #include "src/models/inkling/engine.hpp"
-#include "src/models/inkling/engine_adapter.hpp"
+#include "src/models/inkling/contract_descriptors.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"

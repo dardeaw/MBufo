@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "src/core/engine/attention_contract.hpp"
+#include "src/models/gemma4/contract_descriptors.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include "src/models/gemma4/engine.hpp"
 
@@ -150,11 +151,6 @@ class GemmaEngineModel final : public core::engine::EngineModel, public core::en
 };
 
 /// The MoE and Attention contract declarations of a loaded model (also what mbufo serve checks when it loads one).
-[[nodiscard]] core::engine::MoeGeometry DescribeMoeGeometry(const Model& model);
-[[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
-[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
-[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
-[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
 
 }  // namespace mbufo::models::gemma4
 

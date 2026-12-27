@@ -60,9 +60,10 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
   - **B15 Sidecar Contract**: `KnownSidecars()` table present and
     `WarmupRequestFor()` `switch (spec.kind)` verified exhaustive (no `default:`).
 - **B-5 Pinned Staging (B19)**: `glimmer_runner.cpp`, `inkling/engine.cpp`, and
-  `inkling/dspark.hip` use `mbufo::hip::PinnedCopier`. Legacy hits reduced from
-  25 to **14** (exclusively `src/models/qwen_image_21/hip/kernels.hip`, a
-  double-buffered async `hipEvent_t` upload pipeline).
+  `inkling/dspark.hip` use `mbufo::hip::PinnedCopier`. `qwen_image_21` uses
+  `mbufo::hip::PinnedRingCopier` (double-buffered async `hipEvent_t` upload
+  ring). Legacy hits reduced from 25 → 14 → **2** (member name `staging_copier_`
+  only).
 - **Header ABI & Codec Guards**: 0 header `#ifdef` data members; 0 new
   `check-kv-codec.py` violations (55 grandfathered hits capped).
 
@@ -71,7 +72,7 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
 | Item | Status | Notes |
 | --- | --- | --- |
 | B-3 (`mmq/` 4-way fork) | Formally exempted | See [MMQ_FORK_AUDIT.md](MMQ_FORK_AUDIT.md): 0/45 byte-identical files, 16 diverged, 29 unique. |
-| A4-4/5 (L0 `engine_adapter.*` / `EngineRegistry` retirement) | Deferred (capped `11/11`) | `EngineRegistry::Create()` has **0** production callers; `inference_backend.cpp` only uses `Describe*` helpers and 39 unused cross-model includes were removed from runners. Adapters remain for 7 `registry_pilot_test` targets and `continuation_contract_test`. |
+| A4-4/5 (L0 `engine_adapter.*` / `EngineRegistry` retirement) | Decoupled (capped `11/11`) | `src/cli/serve/` now has **0** L0 `engine_adapter.hpp` includes (CI-locked; all 10 engines use pure-data `contract_descriptors.hpp`, leaving only `hy4_flash::ServingModel`). `EngineRegistry::Create()` has **0** production callers; adapters remain solely for 7 `registry_pilot_test` targets and `continuation_contract_test`. |
 | B-2 (remaining 163 behavioral `MBUFO_*` env vars) | Capped | Locked against growth (`MAX_BEHAVIORAL_ENV_VARS = 163`, `DBG` debug prints reclassified diagnostic); `ResolveArchKv`, `text_model_runner.hpp`, and `text_generation_scheduler.cpp` migrated. `attention_dispatcher.hpp` stays dynamic for in-process test harnesses. |
 | B-4 (`B8`/`B9`/`B10`/`B11` private internals) | Capped & audited | `B8` now has `7` registered draft backends (`nemochonk-mtp`, `hy4-dfly` added; only `inkling::DsparkModel` remains target-coupled); `B10` functionally closed (thin C-ABI wrappers over `BuildDistribution`); `B13` closed (`kNemoChonk` verified live); `B15` exhaustive contract verified; `B9`/`B11` locked (`deepseek41flash` vs `deepseek_v4_flash` use distinct DSML wire-format spacing). |
 | Live GPU 5-mode KV matrix (L4/L5) | Verified on all non-MLA engines | **5/5 KV modes (`f16`/`q8`/`k8v4`/`k4v8`/`q4`) verified live**: `gemma4`, `laguna`, `glimmer`, `qwen`, `qwen38_flash_next`, `nemochonk`, `lfm3` (fixed `kLinearRecurrent` conv layers in `60bff09a`; vision PASS), `llama` (`f16` vs `k8v4` A/B confirmed identical 8B math/JSON quirk, zero KV regression). **`gptoss`**: `f16`/`q8`/`k8v4`/`q4` PASS (`f16` vs `k8v4` A/B confirmed Harmony greedy repetition is not a KV regression; `k4v8` leaked `'commentary<\|message\|>'` at 256 tok). **`inkling`**: **3/3 PASS** (`f16`/`q8`/`k8v4`, vision, DSpark 2784/1300 & 57/35, negative `k4v8`/`q4` rejected). **`hy4_flash`** (`f16`, MLA exempt): text 8/8, tools 4/4 zero `<tool_call:opensource>` leaks, vision, admin PASS after `04e8154e` bugfix; negative `k8v4` rejected; cache 100% recompute (`prefix_reuse=false`). **`deepseek41`**: HTTP 409 OOM (need ~142 GiB, host ~123 GiB free). **`deepseek_v4_flash` (4.0)**: MLA `f16` exempt (not run). Temporary NAS copies (`lfm3`, `llama`) removed after testing. |

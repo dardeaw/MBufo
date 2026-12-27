@@ -939,6 +939,18 @@ def scan_backdoor_registry(repo: Path) -> dict:
         for m in re.finditer(r"std::getenv\s*\(\s*\"(MBUFO_[^\"]+)\"\s*\)", rh):
             runner_hdr_getenv_hits.append(m.group(1))
 
+    serve_dir = repo / "src/cli/serve"
+    serve_l0_adapter_includes = []
+    if serve_dir.is_dir():
+        for ext in ("*.cpp", "*.hpp"):
+            for p in sorted(serve_dir.rglob(ext)):
+                txt = p.read_text(encoding="utf-8", errors="replace")
+                for m in re.finditer(r'#include\s+"(src/models/([^"/]+)/engine_adapter\.hpp)"', txt):
+                    if m.group(2) != "hy4_flash":
+                        serve_l0_adapter_includes.append(
+                            f"{str(p.relative_to(repo)).replace(chr(92), '/')}: {m.group(1)}"
+                        )
+
     sched_cpp = repo / "src/cli/serve/text_generation_scheduler.cpp"
     sched_beh_getenv_hits = []
     if sched_cpp.is_file():
@@ -951,6 +963,7 @@ def scan_backdoor_registry(repo: Path) -> dict:
     return {
         "tool_format_mismatches": tool_format_mismatches,
         "l0_engine_adapters": l0_adapters,
+        "serve_l0_adapter_includes": serve_l0_adapter_includes,
         "snapshot_blob_runners": snapshot_runners,
         "private_sampling_files": sorted(set(private_sampling)),
         "private_tool_scanner_files": sorted(set(private_tool_scanners)),
@@ -1158,6 +1171,11 @@ def check_invariants(report: dict) -> list[str]:
         errors.append(
             f"direct std::getenv(MBUFO_*) returned in text_model_runner.hpp (B-2): "
             f"{bd['text_model_runner_hpp_getenv_hits']}"
+        )
+    if bd.get("serve_l0_adapter_includes"):
+        errors.append(
+            f"src/cli/serve/ includes L0 engine_adapter.hpp instead of contract_descriptors.hpp (item 13): "
+            f"{bd['serve_l0_adapter_includes']}"
         )
     if bd.get("scheduler_behavioral_getenv_hits"):
         errors.append(

@@ -71,6 +71,7 @@
 #include <vector>
 
 #include "src/core/engine/attention_contract.hpp"
+#include "src/models/qwen38_flash_next/contract_descriptors.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
@@ -221,11 +222,6 @@ class FlashNextEngineModel final : public core::engine::EngineModel, public core
 };
 
 /// The MoE and Attention contract declarations of a loaded model (also what mbufo serve checks when it loads one).
-[[nodiscard]] core::engine::MoeGeometry DescribeMoeGeometry(const Model& model);
-[[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
-[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
-[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
-[[nodiscard]] core::engine::KvSupport DescribeKvSupport(bool yarn_enabled = false);
 
 }  // namespace mbufo::models::qwen38_flash_next
 

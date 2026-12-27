@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "src/core/engine/attention_contract.hpp"
+#include "src/models/deepseek_v4_flash/contract_descriptors.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
@@ -105,11 +106,6 @@ class DeepSeekEngineModel final : public core::engine::EngineModel, public core:
 };
 
 /// The MoE and Attention contract declarations of a DeepSeek GGUF (also what mbufo serve checks when it loads one).
-[[nodiscard]] core::engine::MoeGeometry DescribeMoeGeometry(const core::GgufReader& reader);
-[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const core::GgufReader& reader);
-[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
-[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
-[[nodiscard]] core::engine::MoeKernelInfo DescribeMoeKernels();
 
 }  // namespace mbufo::models::deepseek_v4_flash
 

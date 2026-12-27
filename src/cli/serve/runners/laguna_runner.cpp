@@ -62,7 +62,7 @@
 #include "src/models/gptoss/engine.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/laguna/engine.hpp"
-#include "src/models/laguna/engine_adapter.hpp"
+#include "src/models/laguna/contract_descriptors.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"

@@ -89,10 +89,6 @@ class Lfm3EngineModel final : public core::engine::EngineModel {
   std::shared_ptr<Model> model_;
 };
 
-[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(
-    const Model& model);
-[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
-[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
 
 }  // namespace mbufo::models::lfm3
 

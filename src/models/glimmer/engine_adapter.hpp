@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "src/core/engine/attention_contract.hpp"
+#include "src/models/glimmer/contract_descriptors.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include "src/models/glimmer/engine.hpp"
 
@@ -148,9 +149,6 @@ class GlimmerEngineModel final : public core::engine::EngineModel, public core::
   std::shared_ptr<Model> model_;
 };
 
-[[nodiscard]] core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model);
-[[nodiscard]] core::engine::AttentionKernelInfo DescribeAttentionKernels();
-[[nodiscard]] core::engine::KvSupport DescribeKvSupport();
 
 }  // namespace mbufo::models::glimmer
 

@@ -61,7 +61,7 @@
 #include "src/models/bge_reranker/engine.hpp"
 #include "src/models/deepseek_v4_flash/dspark_sampler.hpp"
 #include "src/models/deepseek_v4_flash/engine.hpp"
-#include "src/models/deepseek_v4_flash/engine_adapter.hpp"
+#include "src/models/deepseek_v4_flash/contract_descriptors.hpp"
 #include "src/models/embeddinggemma2/engine.hpp"
 #include "src/models/gemma4/engine.hpp"
 #include "src/models/glimmer/draft_backend.hpp"

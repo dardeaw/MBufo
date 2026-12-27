@@ -69,7 +69,7 @@
 #include "src/models/laguna/engine.hpp"
 #include "src/models/llama/engine.hpp"
 #include "src/models/qwen/continuation_adapter.hpp"
-#include "src/models/qwen/engine_adapter.hpp"
+#include "src/models/qwen/contract_descriptors.hpp"
 #include "src/models/qwen/hip/detail/attention_policy.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/hip/executor.hpp"
