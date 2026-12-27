@@ -3,6 +3,66 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.2 (2026-12-27) - 5-mode quantized KV on hy4_flash and inkling, Admin catalog/UI fixes
+
+Patch release since v1.9.1. Completes 5-mode quantized KV (`f16`, `q8`, `k8v4`,
+`k4v8`, `q4`) across 12/14 LLM engines (leaving only `deepseek_v4_flash` and
+`deepseek41flash` under formal MLA exemptions) and eliminates Admin UI/HTML
+drift. Figures are Strix Halo (`gfx1151`, 120 GiB GTT) unless noted.
+
+### New features
+
+- **`hy4_flash` 5-mode quantized KV** (`HY4_KV_F16` 1152 B, `HY4_KV_Q8` 612 B,
+  `HY4_KV_K8V4` 900 B split K8/V4, `HY4_KV_K4V8` 868 B split K4/V8, `HY4_KV_Q4`
+  324 B) reusing shared `blocked_kv_codec.hpp` (`KvCodecQ8`/`KvCodecQ4`) across
+  all 5 kernel entry points (`hy4_mla_prep_store_kv`, `hy4_store_rows_kv`,
+  `hy4_mla_attention_kv`, `hy4_mla_prefill_kv`, `hy4_dfly_attention_kv`),
+  `continuation_adapter.cpp`, `engine_adapter.{hpp,cpp}`, and
+  `LoadHy4FlashArch`. Removes `hy4_flash` from `baseline_exempt` in
+  `tests/contracts/attention_golden.json` and updates
+  `DefaultKvQuantForArchitecture("hy_v4_flash")` to `k8v4`.
+- **`inkling` / `neutrino-2` 5-mode quantized KV** adding `k4v8` (`576/1088` B)
+  and `q4` (`576/576` B) via templated `<KCodec, VCodec>` paths in
+  `flash_wmma_bias.{hpp,hip.cpp}` and `src/models/inkling/kernels/`,
+  `ModelOptions::kv_key_4bit`, and `LoadInkling2Arch`.
+
+### Fixes
+
+- **Admin catalog & card metadata** (`src/cli/serve/model_admin_api.cpp`,
+  `src/cli/serve/companion_defaults.hpp`, `model_mapping.json`):
+  - `CatalogKvOptions` exposes all 5 KV modes for `hy_v4_flash` and `inkling2`
+    (only `deepseek4*` / `deepseek41*` stay `["f16"]`).
+  - Excludes text-only `neutrino-2` from `is_inkling` vision badge and
+    `arch_supports_mmproj`, and prevents `CompanionDefaultsFor("inkling2")` from
+    selecting a non-draft `neutrino` backbone file as its own draft.
+  - Adds `dfly` role recognition, `hy_v4_flash` `mmproj`/`dfly` companion
+    discovery and `supported_speculative`, and exposes `dspark`/`dflash2`/`mtp`
+    for `inkling2`.
+- **Admin UI sync** (`src/cli/serve/ui/model_admin.html` and materialized
+  `src/cli/serve/model_admin_ui.cpp`): resolved 64-line drift, fixing the
+  compiled `q8 (0.5-bit grid)` typo to `q8 (INT8 K/V)`, restoring disabled
+  single-option KV dropdowns, accurate MLA labels/tooltips, `VISION`/`AUDIO`/
+  `MTP` badges, removing stale `laguna`/`hy_v4_flash`/`inkling2` KV caps, and
+  keeping `hf_auth_required` handling in both files.
+
+### Verification
+
+- Static gates: `check-kv-codec.py` (`0` violations, `55` grandfathered),
+  `contract_audit.py --check` (`14/14` golden, `baseline_ok=12`, `exempt=2`,
+  `unexempt_gap=0`), `check-docs.py` (`176` md / `804` links OK).
+- Live GPU matrix (`tools.mbufo.verify`):
+  - **`hy4_flash`**: **5/5 PASS** (`k8v4` `15/15` `900 B` `16874 MiB` free,
+    `q8` `15/15` `612 B` `17027 MiB` free, `k4v8` `15/15` `868 B`
+    `16936 MiB` free, `q4` `15/15` `324 B` `17218 MiB` free, `f16` `13/13`
+    `1152 B` `17103 MiB` free).
+  - **`inkling`** (`UD-Q4_K_XL`, `Q8_0` `lm_head`, DSpark BF16): `k4v8`
+    **`18/18` PASS** (`576/1088 B`); `q4` `17/18` (`576/576 B`, tools `4/4`,
+    cache `2/2`, vision, draft, admin PASS; `chat_stream_greedy` reasoning
+    4-gram repetition `0.74` under Q4 keys); `f16`/`q8`/`k8v4` verified
+    loading with exact strides and clean text output. Note: `h6-lbf16-UD-Q4_K_M`
+    (`Q6_K` `lm_head`) fails `dspark` (`lm_head QuantGemmPrefill` scratch too
+    small) and emits repeated `!` under `f16` with speculative off.
+
 ## v1.9.1 (2026-12-27) - 5-mode quantized KV across non-MLA engines, OOP convergence, and live-gate fixes
 
 Patch release since v1.9.0. Merges PR #16 (`feat/oop-ab-convergence`) and the
