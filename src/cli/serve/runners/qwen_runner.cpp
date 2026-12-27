@@ -1760,13 +1760,15 @@ public:
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return owner->MaximumDecodeBatchWidth();
     }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (owner->dflash_model_ == nullptr || decodes.size() < 2 ||
           decodes.size() > owner->MaximumDecodeBatchWidth()) {
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       }
-      return owner->DecodeSpeculativeLanes(decodes);
+      *steps_out = owner->DecodeSpeculativeLanes(decodes);
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -1810,7 +1812,7 @@ public:
   struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
     const QwenTextRunner* owner;
     explicit BatchedAdvanceImpl(const QwenTextRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (owner->dflash_model_ != nullptr) {
         throw std::logic_error(
@@ -1821,11 +1823,9 @@ public:
             "Qwen batched decode requires two to eight sessions");
       }
       // Blocked-Q8 KV (the production default) has no batched decode kernel:
-      // ForwardTokenBatch refuses it, so each session runs its own decode
-      // core.
+      // ForwardTokenBatch refuses it, so the host runs each session serially.
       if (owner->execution_policy_.UsesBlockedAttentionKv()) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
 
       std::vector<hip::QwenGpuBatchItem> items;
@@ -1854,6 +1854,7 @@ public:
         states[index]->set_position(states[index]->position() + 1);
         states[index]->set_frontier(frontiers[index]);
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 

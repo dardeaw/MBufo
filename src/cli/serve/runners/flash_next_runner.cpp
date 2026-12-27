@@ -872,11 +872,10 @@ public:
     const QwenFlashNextTextRunner* owner;
     explicit BatchedAdvanceImpl(const QwenFlashNextTextRunner* o) : owner(o) {}
     [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 16u; }
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (advances.size() < 2) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<QwenFlashNextSession::BatchOutcome> outcomes(advances.size());
       std::vector<QwenFlashNextSession::AdvanceRequest> requests;
@@ -904,6 +903,7 @@ public:
         auto& state = RequireQwenFlashNextState(advance.state.get());
         state.set_position(state.session().Position());
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -1069,10 +1069,11 @@ public:
     const QwenFlashNextTextRunner* owner;
     explicit BatchedDecodeImpl(const QwenFlashNextTextRunner* o) : owner(o) {}
     [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 16u; }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (decodes.size() < 2 || !owner->use_mtp_) {
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       }
       const auto count = decodes.size();
       std::vector<sampling::SamplerState> samplers;
@@ -1125,7 +1126,8 @@ public:
         step.lookup_accepted_tokens =
             stats.lookup_accepted - before[i].lookup_accepted;
       }
-      return steps;
+      *steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
   };
   MixedBatchImpl mixed_batch_{this};

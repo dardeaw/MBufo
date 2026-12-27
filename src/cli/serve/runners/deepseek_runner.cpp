@@ -752,10 +752,11 @@ public:
     const DeepSeekTextRunner* owner;
     explicit BatchedDecodeImpl(const DeepSeekTextRunner* o) : owner(o) {}
     [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 16u; }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (!owner->use_dspark_ || decodes.size() < 2 || decodes.size() > 8) {
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       }
       if (std::any_of(decodes.begin(), decodes.end(), [&](const auto& item) {
             return RequireDeepSeekState(item.state.get()).position() >=
@@ -774,11 +775,16 @@ public:
           }
         }
         if (!active.empty()) {
-          auto active_steps = DecodeBatch(active);
+          std::vector<TextDecodeStep> active_steps;
+          const auto status = DecodeBatch(active, &active_steps);
+          if (status != BatchExecStatus::kExecuted) {
+            return status;
+          }
           for (std::size_t i = 0; i < active.size(); ++i)
             steps[active_indices[i]] = std::move(active_steps[i]);
         }
-        return steps;
+        *steps_out = std::move(steps);
+        return BatchExecStatus::kExecuted;
       }
       std::array<models::deepseek_v4_flash::SessionDsparkBatchItem, 16> items{};
       std::array<DeepSeekTextRunnerState*, 16> states{};
@@ -813,7 +819,7 @@ public:
               std::span<const models::deepseek_v4_flash::SessionDsparkBatchItem>(
                   items.data(), decodes.size()),
               &error, &interrupted)) {
-        if (interrupted) return SerialDecodeBatch(*owner, decodes);
+        if (interrupted) return BatchExecStatus::kRefused;
         throw std::runtime_error("DeepSeek DSpark batch decode failed: " +
                                  error);
       }
@@ -858,7 +864,8 @@ public:
         step.draft_accepted_tokens = stats_after.support_accepted -
                                      stats_before[index].support_accepted;
       }
-      return steps;
+      *steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -866,7 +873,7 @@ public:
     const DeepSeekTextRunner* owner;
     explicit BatchedAdvanceImpl(const DeepSeekTextRunner* o) : owner(o) {}
     [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 8u; }
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (advances.size() < 2 || advances.size() > 8) {
         throw std::invalid_argument(
@@ -897,14 +904,14 @@ public:
                   items.data(), item_count),
               &error, &interrupted)) {
         if (interrupted) {
-          SerialAdvanceBatch(*owner, advances);
-          return;
+          return BatchExecStatus::kRefused;
         }
         throw std::runtime_error("DeepSeek batch decode failed: " + error);
       }
       for (std::size_t index = 0; index < item_count; ++index) {
         states[index]->set_position(states[index]->position() + 1);
       }
+      return BatchExecStatus::kExecuted;
     }
   };
   BatchedDecodeImpl batched_decode_{this};

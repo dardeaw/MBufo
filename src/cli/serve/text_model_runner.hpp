@@ -508,15 +508,16 @@ class JointPrefillCapable {
 class BatchedDecodeCapable {
  public:
   virtual ~BatchedDecodeCapable() = default;
-  [[nodiscard]] virtual std::vector<TextDecodeStep> DecodeBatch(
-      std::span<const TextRunnerDecode> decodes) const = 0;
+  [[nodiscard]] virtual BatchExecStatus DecodeBatch(
+      std::span<const TextRunnerDecode> decodes,
+      std::vector<TextDecodeStep>* steps_out) const = 0;
   [[nodiscard]] virtual std::size_t MaxWidth() const noexcept { return 0; }
 };
 
 class BatchedAdvanceCapable {
  public:
   virtual ~BatchedAdvanceCapable() = default;
-  virtual void AdvanceBatch(
+  [[nodiscard]] virtual BatchExecStatus AdvanceBatch(
       std::span<const TextRunnerAdvance> advances) const = 0;
   [[nodiscard]] virtual std::size_t MaxWidth() const noexcept { return 0; }
 };

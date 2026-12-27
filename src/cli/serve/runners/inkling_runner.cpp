@@ -402,10 +402,11 @@ public:
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return kMaxBatchLanes;
     }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (decodes.size() < 2 || decodes.size() > kMaxBatchLanes)
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       if (owner->use_dspark()) {
         std::vector<TextDecodeStep> steps;
         steps.reserve(decodes.size());
@@ -414,38 +415,59 @@ public:
           const auto group = decodes.subspan(
               at,
               std::min(InklingSession::kMaxJointRounds, decodes.size() - at));
-          auto part = group.size() == 1 ? SerialDecodeBatch(*owner, group)
-                                        : owner->SpeculativeBatch(group);
-          std::ranges::move(part, std::back_inserter(steps));
+          if (group.size() == 1) {
+            try {
+              steps.push_back(owner->DecodeStep(
+                  group[0].state.get(), group[0].max_tokens,
+                  group[0].sampler.get()));
+            } catch (...) {
+              TextDecodeStep failed;
+              failed.failure = std::current_exception();
+              steps.push_back(std::move(failed));
+            }
+          } else {
+            auto part = owner->SpeculativeBatch(group);
+            std::ranges::move(part, std::back_inserter(steps));
+          }
         }
-        return steps;
+        *steps_out = std::move(steps);
+        return BatchExecStatus::kExecuted;
       }
       std::vector<TextRunnerAdvance> advances;
       std::vector<std::exception_ptr> failures(decodes.size());
       auto steps = owner->SelectBatch(decodes, failures, advances);
-      if (!advances.empty())
-        owner->batched_advance_.AdvanceBatch(advances);
+      if (!advances.empty() &&
+          owner->batched_advance_.AdvanceBatch(advances) ==
+              BatchExecStatus::kRefused) {
+        for (const auto& a : advances) {
+          try {
+            owner->Advance(a.state.get(), a.token);
+          } catch (...) {
+            if (!a.failure) throw;
+            *a.failure = std::current_exception();
+          }
+        }
+      }
       SettleBatch(steps, failures, advances.size());
-      return steps;
+      *steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
   };
 
   struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
     const InklingTextRunner* owner;
     explicit BatchedAdvanceImpl(const InklingTextRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (advances.size() < 2 || advances.size() > kMaxBatchLanes) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<InklingSession*> lanes;
       std::vector<std::int32_t> tokens;
       for (const auto& advance : advances) {
         if (advance.token > static_cast<TextRunnerToken>(
                                 std::numeric_limits<std::int32_t>::max())) {
-          SerialAdvanceBatch(*owner, advances);
-          return;
+          return BatchExecStatus::kRefused;
         }
         lanes.push_back(
             &dynamic_cast<InklingTextRunnerState&>(advance.state.get())
@@ -457,8 +479,7 @@ public:
           lanes, tokens, nullptr, {}, &error);
       if (status != BatchExecStatus::kExecuted) {
         if (status == BatchExecStatus::kRefused) {
-          SerialAdvanceBatch(*owner, advances);
-          return;
+          return BatchExecStatus::kRefused;
         }
         const auto failure = std::make_exception_ptr(
             std::runtime_error("Inkling batch decode failed: " + error));
@@ -467,13 +488,14 @@ public:
             std::rethrow_exception(failure);
           *advance.failure = failure;
         }
-        return;
+        return BatchExecStatus::kError;
       }
       for (const auto& advance : advances) {
         auto& st =
             dynamic_cast<InklingTextRunnerState&>(advance.state.get());
         st.set_position(st.position() + 1);
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -574,7 +596,14 @@ public:
           merged = true;
         } else if (status == BatchExecStatus::kRefused) {
           // The tokens are drawn already: finish them without the chunk.
-          SerialAdvanceBatch(*owner, advances);
+          for (const auto& a : advances) {
+            try {
+              owner->Advance(a.state.get(), a.token);
+            } catch (...) {
+              if (!a.failure) throw;
+              *a.failure = std::current_exception();
+            }
+          }
         } else {
           std::rethrow_exception(merged_failures.front());
         }

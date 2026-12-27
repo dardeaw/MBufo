@@ -243,11 +243,10 @@ public:
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return kMaxBatchLanes;
     }
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (advances.size() < 2 || advances.size() > kMaxBatchLanes) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<LagunaSession*> lanes;
       std::vector<std::int32_t> tokens;
@@ -256,8 +255,7 @@ public:
       for (const auto& advance : advances) {
         if (advance.token > static_cast<TextRunnerToken>(
                                 std::numeric_limits<std::int32_t>::max())) {
-          SerialAdvanceBatch(*owner, advances);
-          return;
+          return BatchExecStatus::kRefused;
         }
         lanes.push_back(
             &dynamic_cast<LagunaTextRunnerState&>(advance.state.get())
@@ -268,8 +266,7 @@ public:
       const auto status = LagunaSession::AdvanceBatchWithChunk(
           lanes, tokens, nullptr, {}, 0, &error);
       if (status == BatchExecStatus::kRefused) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       if (status == BatchExecStatus::kError) {
         const auto failure = std::make_exception_ptr(
@@ -278,12 +275,13 @@ public:
           if (!advance.failure) std::rethrow_exception(failure);
           *advance.failure = failure;
         }
-        return;
+        return BatchExecStatus::kError;
       }
       for (const auto& advance : advances) {
         auto& st = dynamic_cast<LagunaTextRunnerState&>(advance.state.get());
         st.set_position(st.position() + 1);
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 

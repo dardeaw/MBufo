@@ -1316,7 +1316,9 @@ bool Session::Init(std::string* error_msg) {
     // per-model "q4"/"k8v4" (this model's kv_cache_quant) is the narrower
     // instruction and wins over it. The inkling-only switches below win over
     // both, which is how a pure Q8 run is forced with MBUFO_INKLING_KV_V4=0.
-    if (!kvq_q4) {
+    if (model_->KvValue4Bit().has_value()) {
+      v4 = *model_->KvValue4Bit();
+    } else if (!kvq_q4) {
       if (const char* e = std::getenv("MBUFO_KV_V4")) {
         v4 = (e[0] == '1');
       }

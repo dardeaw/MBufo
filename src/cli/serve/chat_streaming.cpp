@@ -112,7 +112,7 @@ json::Value ToolCallsJson(std::span<const ParsedToolCall> calls) {
   json::Value output = json::Value::array();
   for (const auto& call : calls) {
     json::Value item = json::Value::object();
-    item["id"] = call.id;
+    item["id"] = call.id.empty() ? RandomId("call_") : call.id;
     item["type"] = "function";
     json::Value function = json::Value::object();
     function["name"] = call.name;

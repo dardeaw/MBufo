@@ -597,9 +597,9 @@ public:
   struct BatchedDecodeImpl final : public mbufo::server::BatchedDecodeCapable {
     const FakeRunner* owner;
     explicit BatchedDecodeImpl(const FakeRunner* o) : owner(o) {}
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const mbufo::server::TextRunnerDecode> decodes)
-        const override {
+    [[nodiscard]] mbufo::core::engine::BatchExecStatus DecodeBatch(
+        std::span<const mbufo::server::TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       auto steps = mbufo::server::SerialDecodeBatch(*owner, decodes);
       const auto width =
           std::min(owner->control_->actual_batch_width, decodes.size());
@@ -609,14 +609,15 @@ public:
                               : TextExecutionPlanKind::kSerial,
             .physical_width = width};
       }
-      return steps;
+      *steps_out = std::move(steps);
+      return mbufo::core::engine::BatchExecStatus::kExecuted;
     }
   };
 
   struct BatchedAdvanceImpl final : public mbufo::server::BatchedAdvanceCapable {
     const FakeRunner* owner;
     explicit BatchedAdvanceImpl(const FakeRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] mbufo::core::engine::BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       std::vector<TextRunnerToken> labels;
       labels.reserve(advances.size());
@@ -628,6 +629,7 @@ public:
         owner->control_->advance_batches.push_back(std::move(labels));
       }
       mbufo::server::SerialAdvanceBatch(*owner, advances);
+      return mbufo::core::engine::BatchExecStatus::kExecuted;
     }
   };
 

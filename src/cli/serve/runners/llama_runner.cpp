@@ -644,17 +644,29 @@ public:
   struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
     const LlamaTextRunner* owner;
     explicit BatchedAdvanceImpl(const LlamaTextRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       constexpr std::size_t kLanes = LlamaSession::kMaxLanes;
       if (advances.size() < 2 || !owner->model_->PackedLanesExact()) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       for (std::size_t base = 0; base < advances.size(); base += kLanes) {
-        owner->AdvanceGroup(
-            advances.subspan(base, std::min(kLanes, advances.size() - base)));
+        const auto group =
+            advances.subspan(base, std::min(kLanes, advances.size() - base));
+        const auto status = owner->AdvanceGroup(group);
+        if (status == BatchExecStatus::kRefused) {
+          if (base == 0) return BatchExecStatus::kRefused;
+          for (const auto& a : group) {
+            try {
+              owner->Advance(a.state.get(), a.token);
+            } catch (...) {
+              if (a.failure == nullptr) throw;
+              *a.failure = std::current_exception();
+            }
+          }
+        }
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -823,24 +835,21 @@ public:
   }
 
 private:
-  void AdvanceGroup(std::span<const TextRunnerAdvance> group) const {
+  [[nodiscard]] BatchExecStatus AdvanceGroup(
+      std::span<const TextRunnerAdvance> group) const {
     if (group.size() < 2) {
-      SerialAdvanceBatch(*this, group);
-      return;
+      return BatchExecStatus::kRefused;
     }
     std::vector<LlamaSession::LaneItem> items;
     items.reserve(group.size());
     for (std::size_t i = 0; i < group.size(); ++i) {
       if (group[i].token > static_cast<TextRunnerToken>(
                                std::numeric_limits<std::int32_t>::max())) {
-        SerialAdvanceBatch(
-            *this, group);  // the serial path reports the per-lane error
-        return;
+        return BatchExecStatus::kRefused;  // host serial path reports per-lane error
       }
       auto& llama = RequireLlamaState(group[i].state.get());
       if (llama.position() + 1 > max_context_) {
-        SerialAdvanceBatch(*this, group);
-        return;
+        return BatchExecStatus::kRefused;
       }
       items.push_back(
           {&llama.session(), static_cast<std::int32_t>(group[i].token)});
@@ -849,8 +858,7 @@ private:
     const auto status = LlamaSession::StepBatch(items, &error);
     if (status != BatchExecStatus::kExecuted) {
       if (status == BatchExecStatus::kRefused) {
-        SerialAdvanceBatch(*this, group);
-        return;
+        return BatchExecStatus::kRefused;
       }
       // Mid-pass failure: no lane can be trusted to have advanced.
       for (const auto& advance : group) {
@@ -860,12 +868,13 @@ private:
           std::rethrow_exception(failure);
         *advance.failure = failure;
       }
-      return;
+      return BatchExecStatus::kError;
     }
     for (const auto& advance : group) {
       auto& llama = RequireLlamaState(advance.state.get());
       llama.set_position(llama.position() + 1);
     }
+    return BatchExecStatus::kExecuted;
   }
 
   std::shared_ptr<LlamaModel> model_;

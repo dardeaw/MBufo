@@ -383,11 +383,10 @@ public:
   struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
     const GptOssTextRunner* owner;
     explicit BatchedAdvanceImpl(const GptOssTextRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (advances.size() < 2) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<GptOssSession*> lanes;
       std::vector<std::int32_t> tokens;
@@ -396,21 +395,20 @@ public:
       for (const auto& advance : advances) {
         if (advance.token > static_cast<TextRunnerToken>(
                                 std::numeric_limits<std::int32_t>::max())) {
-          SerialAdvanceBatch(*owner, advances);
-          return;
+          return BatchExecStatus::kRefused;
         }
         lanes.push_back(&RequireGptOssState(advance.state.get()).session());
         tokens.push_back(static_cast<std::int32_t>(advance.token));
       }
       std::string error;
       if (!GptOssSession::EvaluateBatch(lanes, tokens, &error)) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       for (const auto& advance : advances) {
         auto& lane = RequireGptOssState(advance.state.get());
         lane.set_position(lane.position() + 1);
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 

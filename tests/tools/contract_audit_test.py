@@ -23,6 +23,7 @@ class ContractAuditTest(unittest.TestCase):
         self.assertEqual(len(report["llm_matrix"]), 13)
         self.assertEqual(report["a2_attention"]["engine_count"], 13)
         self.assertEqual(report["a2_attention"]["serve_early_kv_rewrites"], 0)
+        self.assertEqual(report["a2_attention"]["kv_grid_env_mutations"], 0)
         self.assertGreaterEqual(report["a2_attention"]["resolve_arch_kv_calls"], 12)
         self.assertEqual(report["a2_attention"]["uncovered_llm_loaders"], [])
         self.assertGreaterEqual(report["a2_attention"]["llm_loader_count"], 18)
@@ -94,6 +95,7 @@ class ContractAuditTest(unittest.TestCase):
             runner.write_text(
                 "class FakeRunner : public HipTextModelRunner {\n"
                 "  const MixedBatchCapable* MixedBatchOps() const override { return nullptr; }\n"
+                "  void Bad() { SerialAdvanceBatch(*this, {}); }\n"
                 "  TextRunnerDescriptor Descriptor() const override {\n"
                 "    return {.capabilities = {.mixed_prefill_decode = false, .shared_prefill_chunks = true}};\n"
                 "  }\n"
@@ -115,6 +117,7 @@ class ContractAuditTest(unittest.TestCase):
             self.assertIn("reasoning_capability()", joined)
             self.assertIn("MixedBatchOps()", joined)
             self.assertIn("JointPrefillOps()", joined)
+            self.assertIn("SerialAdvanceBatch()", joined)
             self.assertEqual(len(oop["empty_reason_hits"]), 2)
 
     def test_regression_caps_fail_check_invariants(self):

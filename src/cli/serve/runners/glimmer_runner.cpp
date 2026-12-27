@@ -1447,10 +1447,11 @@ public:
     const GlimmerTextRunner* owner;
     explicit BatchedDecodeImpl(const GlimmerTextRunner* o) : owner(o) {}
     [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 8u; }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (decodes.size() < 2) {
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       }
       // Several resident requests share one draft model, so drafting serializes
       // them (every switch re-primes the draft) and each round wastes a verify
@@ -1460,7 +1461,10 @@ public:
       // one weight read per step like the non-speculative runner.
       if (owner->shared_draft_ != nullptr) {
         std::vector<TextDecodeStep> spec_steps;
-        if (owner->TrySpeculativeBatch(decodes, spec_steps)) return spec_steps;
+        if (owner->TrySpeculativeBatch(decodes, spec_steps)) {
+          *steps_out = std::move(spec_steps);
+          return BatchExecStatus::kExecuted;
+        }
         owner->DemoteSpeculation(decodes);
       }
       std::vector<std::int32_t> pending;
@@ -1501,7 +1505,7 @@ public:
         }
         std::string error;
         if (!GlimmerSession::DecodeBatch(items, &error)) {
-          return SerialDecodeBatch(*owner, decodes);
+          return BatchExecStatus::kRefused;
         }
         for (std::size_t k = 0; k < active.size(); ++k) {
           const std::size_t lane = active[k];
@@ -1514,7 +1518,8 @@ public:
           });
         }
       }
-      return steps;
+      *steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -1526,12 +1531,11 @@ public:
   struct BatchedAdvanceImpl final : public BatchedAdvanceCapable {
     const GlimmerTextRunner* owner;
     explicit BatchedAdvanceImpl(const GlimmerTextRunner* o) : owner(o) {}
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       if (advances.size() < 2 || owner->shared_draft_ != nullptr ||
           advances.size() > kGlimmerMaxBatchLanes) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<std::int32_t> tokens(advances.size());
       std::vector<GlimmerSession::BatchItem> items;
@@ -1539,16 +1543,13 @@ public:
       for (std::size_t i = 0; i < advances.size(); ++i) {
         if (advances[i].token > static_cast<TextRunnerToken>(
                                     std::numeric_limits<std::int32_t>::max())) {
-          SerialAdvanceBatch(
-              *owner, advances);  // serial path reports the per-lane error
-          return;
+          return BatchExecStatus::kRefused;  // host serial path reports per-lane error
         }
         tokens[i] = static_cast<std::int32_t>(advances[i].token);
         auto& glimmer = RequireGlimmerState(advances[i].state.get());
         for (std::size_t j = 0; j < i; ++j) {
           if (&advances[j].state.get() == &advances[i].state.get()) {
-            SerialAdvanceBatch(*owner, advances);
-            return;
+            return BatchExecStatus::kRefused;
           }
         }
         items.push_back(
@@ -1556,13 +1557,13 @@ public:
       }
       std::string error;
       if (!GlimmerSession::StepBatchExact(items, &error)) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       for (const auto& advance : advances) {
         auto& glimmer = RequireGlimmerState(advance.state.get());
         glimmer.set_position(glimmer.position() + 1);
       }
+      return BatchExecStatus::kExecuted;
     }
   };
 

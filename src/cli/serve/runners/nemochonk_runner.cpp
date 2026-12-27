@@ -243,10 +243,11 @@ public:
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
     }
-    [[nodiscard]] std::vector<TextDecodeStep> DecodeBatch(
-        std::span<const TextRunnerDecode> decodes) const override {
+    [[nodiscard]] BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
       if (!owner->spec_ || decodes.size() < 2)
-        return SerialDecodeBatch(*owner, decodes);
+        return BatchExecStatus::kRefused;
       const std::size_t n = decodes.size();
       std::vector<TextDecodeStep> steps(n);
       std::vector<sampling::SamplerState> working;
@@ -312,7 +313,8 @@ public:
       }
       for (std::size_t i = 0; i < n; ++i)
         decodes[i].sampler.get().CopyDrawStateFrom(working[i]);
-      return steps;
+      *steps_out = std::move(steps);
+      return BatchExecStatus::kExecuted;
     }
   };
 
@@ -378,12 +380,11 @@ public:
     [[nodiscard]] std::size_t MaxWidth() const noexcept override {
       return static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
     }
-    void AdvanceBatch(
+    [[nodiscard]] BatchExecStatus AdvanceBatch(
         std::span<const TextRunnerAdvance> advances) const override {
       constexpr auto kMax = static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch);
       if (advances.size() < 2 || advances.size() > kMax) {
-        SerialAdvanceBatch(*owner, advances);
-        return;
+        return BatchExecStatus::kRefused;
       }
       std::vector<NemoState*> states;
       std::vector<nc::Session*> sessions;
@@ -408,7 +409,7 @@ public:
           fail(a);
         }
       }
-      if (sessions.empty()) return;
+      if (sessions.empty()) return BatchExecStatus::kExecuted;
       try {
         const std::lock_guard lock(owner->owner_->mutex);
         auto& e = owner->owner_->engine();
@@ -420,9 +421,10 @@ public:
           if (failures[i] == nullptr) throw;
           *failures[i] = std::current_exception();
         }
-        return;
+        return BatchExecStatus::kError;
       }
       for (auto* st : states) st->has_logits = true;
+      return BatchExecStatus::kExecuted;
     }
   };
   struct CooperativeImpl final : public CooperativePrefillCapable {

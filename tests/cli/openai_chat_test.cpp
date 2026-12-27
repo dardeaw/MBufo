@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/cli/serve/chat_streaming.hpp"
 #include "src/cli/serve/gemma_channels.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
@@ -7073,6 +7074,41 @@ void TestEffortCollapseEchoedInResponse() {
   Expect(header_found, "reasoning-applied header is present");
 }
 
+void TestParsedToolCallIdFallback() {
+  using mbufo::server::chat_internal::ParsedToolCall;
+  using mbufo::server::chat_internal::StreamingToolCalls;
+  using mbufo::server::chat_internal::ToolCallsJson;
+  using mbufo::server::chat_internal::ToolDelta;
+
+  ParsedToolCall missing_id;
+  missing_id.name = "lookup";
+  ParsedToolCall explicit_id;
+  explicit_id.id = "call_existing";
+  explicit_id.name = "lookup";
+
+  const std::vector<ParsedToolCall> calls{missing_id, explicit_id};
+  const auto json_calls = ToolCallsJson(calls);
+  Expect(json_calls.size() == 2, "ToolCallsJson emits both tool calls");
+  const auto generated = json_calls.items()[0].member_str("id");
+  Expect(generated.starts_with("call_") && generated.size() > 5,
+         "ToolCallsJson populates empty tool call id with call_ prefix");
+  Expect(json_calls.items()[1].member_str("id") == "call_existing",
+         "ToolCallsJson preserves explicit tool call id");
+
+  std::vector<ToolDelta> deltas;
+  StreamingToolCalls stream([&](const ToolDelta& delta) {
+    deltas.push_back(delta);
+    return true;
+  });
+  Expect(stream.Update({missing_id, explicit_id}),
+         "StreamingToolCalls::Update succeeds with missing id");
+  Expect(deltas.size() == 2, "StreamingToolCalls emits two initial deltas");
+  Expect(deltas[0].id.starts_with("call_") && deltas[0].id.size() > 5,
+         "StreamingToolCalls populates empty tool call id with call_ prefix");
+  Expect(deltas[1].id == "call_existing",
+         "StreamingToolCalls preserves explicit tool call id");
+}
+
 int main() {
   TestGemmaEmptyThoughtGuard();
   TestGemmaReopenedThoughtChannels();
@@ -7158,6 +7194,7 @@ int main() {
   TestTextOnlyBackendRefusesImagesBeforeReading();
   TestImageCountAndByteBudget();
   TestToolImagesRetainOrderAndIdentity();
+  TestParsedToolCallIdFallback();
   std::cout << "All OpenAI chat protocol tests passed\n";
   return 0;
 }

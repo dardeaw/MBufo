@@ -580,6 +580,9 @@ def scan_a2_attention_golden(repo: Path) -> dict:
     )
     resolve_arch_kv_calls = len(re.findall(r"\bResolveArchKv\(", ib_text))
     resolve_kv_mode_calls = len(re.findall(r"\bResolveKvMode\(", ib_text))
+    kv_grid_env_mutations = len(
+        re.findall(r'\bSetKvGridEnv\(|setenv\(\s*"MBUFO_KV_', ib_text)
+    )
     # Verify every non-encoder LLM loader in kArchLoaders[] invokes ResolveArchKv or ResolveKvMode.
     loader_matches = re.findall(
         r'\{\s*"([^"]+)"\s*,\s*(true|false)\s*,\s*(true|false)\s*,\s*&(Load[A-Za-z0-9_]+)\s*\}',
@@ -613,6 +616,7 @@ def scan_a2_attention_golden(repo: Path) -> dict:
         "serve_early_kv_rewrites": early_rewrites,
         "resolve_arch_kv_calls": resolve_arch_kv_calls,
         "resolve_kv_mode_calls": resolve_kv_mode_calls,
+        "kv_grid_env_mutations": kv_grid_env_mutations,
         "llm_loader_count": llm_loader_count,
         "uncovered_llm_loaders": uncovered_llm_loaders,
     }
@@ -690,6 +694,9 @@ def scan_runner_oop_contracts(repo: Path) -> dict:
         for method in ("ContractDeclarations()", "AttentionDeclaration()", "reasoning_capability()"):
             if method not in code:
                 violations.append(f"{rel}: missing {method} override")
+        for fb in ("SerialDecodeBatch(", "SerialAdvanceBatch(", "PrefillLanesViaPrefill("):
+            if fb in code:
+                violations.append(f"{rel}: calls host fallback {fb}) directly inside runner")
 
         ops_present = {
             op: f"{op}()" in code
@@ -845,6 +852,10 @@ def check_invariants(report: dict) -> list[str]:
             errors.append(f"attention_golden.json engines mismatch: expected {expected_names}, got {actual_names}")
     if a2.get("serve_early_kv_rewrites", 1) != 0:
         errors.append(f"serve.cpp still mutates kv_cache_quant/spec_kv to q8 prematurely ({a2['serve_early_kv_rewrites']})")
+    if a2.get("kv_grid_env_mutations", 0) != 0:
+        errors.append(
+            f"inference_backend.cpp still mutates MBUFO_KV_* process env ({a2['kv_grid_env_mutations']})"
+        )
     if a2.get("resolve_arch_kv_calls", 0) < 12:
         errors.append(f"inference_backend.cpp ResolveArchKv() calls too few ({a2.get('resolve_arch_kv_calls', 0)})")
     if a2.get("uncovered_llm_loaders"):
