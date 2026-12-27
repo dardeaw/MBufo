@@ -740,7 +740,7 @@ def scan_runner_oop_contracts(repo: Path) -> dict:
 
         if "HipTextModelRunner" not in code:
             violations.append(f"{rel}: does not subclass HipTextModelRunner")
-        for method in ("ContractDeclarations()", "AttentionDeclaration()", "reasoning_capability()"):
+        for method in ("ContractDeclarations()", "AttentionDeclaration()", "reasoning_capability()", "ToolFormat()"):
             if method not in code:
                 violations.append(f"{rel}: missing {method} override")
         for fb in ("SerialDecodeBatch(", "SerialAdvanceBatch(", "PrefillLanesViaPrefill("):

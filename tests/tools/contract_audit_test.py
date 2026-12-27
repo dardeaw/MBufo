@@ -120,6 +120,7 @@ class ContractAuditTest(unittest.TestCase):
             self.assertEqual(oop["runner_count"], 1)
             joined = "\n".join(oop["violations"])
             self.assertIn("reasoning_capability()", joined)
+            self.assertIn("ToolFormat()", joined)
             self.assertIn("MixedBatchOps()", joined)
             self.assertIn("JointPrefillOps()", joined)
             self.assertIn("SerialAdvanceBatch()", joined)

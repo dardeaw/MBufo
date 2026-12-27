@@ -44,10 +44,12 @@ them. A port that "works" through private plumbing is rejected.
   `= __float2half(sc)` scale writes. Enforced by `tools/ci/check-kv-codec.py`
   (`check_kv_codec_test`).
 - **Pinned host staging for H2D/D2H transfers**: Stage host transfers through
-  `src/core/hip/pinned_copy.hpp` (`mbufo::core::hip::PinnedCopyBuffer` and
-  helpers: copy into pinned staging memory, then copy to pageable host
-  memory) instead of ad-hoc staging wrappers or synchronous transfers directly
-  into pageable host memory.
+  `src/core/hip/pinned_copy.hpp` (`mbufo::hip::PinnedCopier` and helpers: copy
+  into pinned staging memory, then copy to pageable host memory) instead of
+  ad-hoc `PinnedGuard`/`snap_stage_` wrappers or synchronous transfers directly
+  into pageable host memory. (Only `qwen_image_21/hip/kernels.hip` keeps a
+  double-buffered async `hipEvent_t` upload pipeline, capped at 14 hits in
+  `contract_audit.py`.)
 - **Serving contract gate, KV resolution & single dispatch table
   (CI-enforced)**: Every GPU LLM runner derives from `HipTextModelRunner` and
   must implement `ContractDeclarations()` and `AttentionDeclaration()` (pure
@@ -71,18 +73,25 @@ them. A port that "works" through private plumbing is rejected.
   `CooperativePrefillOps()`. Runners must **never** call `SerialDecodeBatch`
   or `SerialAdvanceBatch` directly; `TextRunnerPool` owns serial fallback on
   `BatchExecStatus::kRefused`.
-- **Explicit KV 4-bit options & hard KV baseline CI gate (CI-enforced)**:
-  `ResolveArchKv(...)` passes explicit `ModelOptions::kv_key_4bit` /
-  `kv_value_4bit` flags into each engine loader — never mutate `MBUFO_KV_Q4` /
-  `MBUFO_KV_V4` in `inference_backend.cpp` (`kv_grid_env_mutations == 0`).
-  Every engine in `tests/contracts/attention_golden.json` must meet
-  `kKvBaseline` (`f16`, `q8`, `k8v4`) or carry a formal exemption
-  (`baseline_exempt: true`, non-empty `baseline_gap_reason`, and
-  `exemption_expiry`).
-- **Non-empty tool-call ID boundary guard**: Serialization and streaming
+- **Explicit KV 4-bit options, mapping parity & hard KV baseline CI gate
+  (CI-enforced)**: `ResolveArchKv(...)` passes explicit
+  `ModelOptions::kv_key_4bit` / `kv_value_4bit` flags into each engine loader —
+  never mutate `MBUFO_KV_Q4` / `MBUFO_KV_V4` in `inference_backend.cpp`
+  (`kv_grid_env_mutations == 0`). `src/core/engine/runtime_config.hpp` provides
+  the canonical `RuntimeConfig` surface for progressive env convergence. Every
+  engine in `tests/contracts/attention_golden.json` must meet `kKvBaseline`
+  (`f16`, `q8`, `k8v4`) or carry a formal exemption (`baseline_exempt: true`,
+  non-empty `baseline_gap_reason`, and `exemption_expiry`). Every chat entry in
+  `model_mapping.json` must match `attention_golden.json` `kv_cache` modes.
+- **Tool-call opener & non-empty ID boundary guards (CI-enforced)**: Every GPU
+  LLM runner must override `ToolFormat()`. `chat_dialect.cpp` `kJsonOpeners`
+  must use explicit delimited openers (never bare `"<tool_call"` /
+  `"<tool_calls"` prefixes or duplicates). Serialization and streaming
   boundaries (`ToolCallsJson` and `StreamingToolCalls::Update`) ensure every
   emitted `ParsedToolCall::id` is non-empty by filling empty IDs with
-  `RandomId("call_")`.
+  `RandomId("call_")`. See [OOP_CONVERGENCE_STATUS.md](OOP_CONVERGENCE_STATUS.md)
+  and [MMQ_FORK_AUDIT.md](MMQ_FORK_AUDIT.md) for current matrix status and
+  documented exemptions.
 - One canonical long option per behavior, no aliases. A successful
   optimization becomes the default without a new switch. Do not add `MBUFO_*`
   environment variables as A/B or rollback switches; if a probe is needed, it
@@ -213,12 +222,13 @@ kernel origin, split-K origin, and KV mode support (`KvSupport`):
     `contract_audit.py --check` hard-rejects any engine missing `kKvBaseline`
     unless it carries `baseline_exempt: true`, non-empty `baseline_gap_reason`,
     and non-empty `exemption_expiry`.
-  - Current matrix coverage: 10 engines declare `kKvAllFive` (`gemma4`,
-    `glimmer`, `gptoss`, `laguna`, `lfm3`, `llama`, `nemochonk`, `qwen`,
-    `qwen35moe`, `qwen38_flash_next`); `inkling` declares `kKvBaseline` (keys
-    intentionally stay >= 8-bit for post-RoPE outliers; explicit `k4v8`/`q4`
-    are rejected at load); 2 MLA compressed-latent architectures carry formal
-    exemptions (`deepseek_v4_flash`, `deepseek41flash`).
+  - Current matrix coverage (14 LLM engines): 10 engines declare `kKvAllFive`
+    (`gemma4`, `glimmer`, `gptoss`, `laguna`, `lfm3`, `llama`, `nemochonk`,
+    `qwen`, `qwen35moe`, `qwen38_flash_next`); `inkling` declares `kKvBaseline`
+    (keys intentionally stay >= 8-bit for post-RoPE outliers; explicit
+    `k4v8`/`q4` are rejected at load); 3 MLA compressed-latent architectures
+    carry formal exemptions (`deepseek_v4_flash`, `deepseek41flash`,
+    `hy4_flash`).
   - Any explicit mode mapping shortcut in `explicit_mappings` must declare both
     valid endpoints and a non-empty `reason`.
 
@@ -283,11 +293,12 @@ validates `ValidateMoeContract` and logs `[moe-contract]` at load.
   KV buffers and dequantize through a single shared F16 staging pair per
   session/engine so all 5 modes save VRAM cleanly without rewriting attention
   kernels. An MLA compressed-latent engine (`deepseek_v4_flash`,
-  `deepseek41flash`) must be listed in `Describe*KvSupport()`,
+  `deepseek41flash`, `hy4_flash`) must be listed in `Describe*KvSupport()`,
   `tests/contracts/attention_golden.json` (with `baseline_exempt: true`,
   `baseline_gap_reason`, and `exemption_expiry`),
-  `DefaultKvQuantForArchitecture`, and `model_admin_api.cpp`, and its catalog
-  `kv_cache` list must say `["f16"]`.
+  `DefaultKvQuantForArchitecture`, `CatalogKvOptions`, `ui/model_admin.html`
+  (locked single-option native display), and `model_mapping.json`
+  `kv_cache: ["f16"]`.
 - **No codec forks**: Check `tools/ci/check-kv-codec.py` when touching codec
   code (`LoadScaleF16` / `StoreScaleF16` only; no raw `__half2float` /
   `__float2half` scale reads/writes), and keep the catalog `kv_cache` values
