@@ -50,11 +50,14 @@ struct QwenDecodeAux {
   std::size_t total_k;
   std::uint32_t attn_layer_idx;
   std::uint32_t max_context;
-  std::size_t blocked_layer_bytes;
+  std::size_t blocked_layer_bytes_k;
+  std::size_t blocked_layer_bytes_v;
   std::size_t sequence_length;
   std::uint32_t heads;
   std::uint32_t kv_heads;
   std::uint32_t head_dim;
+  std::uint32_t k_block_bytes;
+  std::uint32_t v_block_bytes;
   bool blocked_path;
   bool blocked_splitk;
   bool use_split_k_decode;
@@ -73,13 +76,14 @@ class QwenFlashDecodeKernel final
         // Blocked direct-read (fused dequant, 1/sqrt(d) scale, no F16
         // staging) plus the SiLU gate; single-split, so no merge pass.
         // Split-K stays on the F16 path only.
-        const std::size_t blocked_layer_bytes = aux->blocked_layer_bytes;
         ReadQwenBlockedAttention(
             aux->q_data,
             aux->blocked_k +
-                static_cast<std::size_t>(aux->attn_layer_idx) * blocked_layer_bytes,
+                static_cast<std::size_t>(aux->attn_layer_idx) *
+                    aux->blocked_layer_bytes_k,
             aux->blocked_v +
-                static_cast<std::size_t>(aux->attn_layer_idx) * blocked_layer_bytes,
+                static_cast<std::size_t>(aux->attn_layer_idx) *
+                    aux->blocked_layer_bytes_v,
             aux->gate_data, aux->out_data, 1, aux->d_in_pos,
             aux->heads, aux->kv_heads,
             aux->head_dim, stream,
@@ -88,7 +92,8 @@ class QwenFlashDecodeKernel final
             aux->blocked_splitk ? 8 * detail::DecodeAttentionScratchElements(
                                      aux->heads, aux->head_dim) *
                                  sizeof(float)
-                           : 0);
+                           : 0,
+            aux->k_block_bytes, aux->v_block_bytes);
       } else if (aux->use_split_k_decode) {
         LaunchAttention(
             aux->q_data, aux->k_data,
@@ -257,15 +262,17 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
       // to the layer's blocked cache here. Both branches leave the final
       // rows in attention_scratch.k/v.
       if (policy.UsesBlockedAttentionKv()) {
-        const std::size_t blocked_layer_bytes = arena.BlockedKvLayerBytes();
         WriteQwenBlockedKv(
             attention_scratch.k.data(), attention_scratch.v.data(),
             arena.d_attention_kv_blocked_k +
-                static_cast<std::size_t>(attn_layer_idx) * blocked_layer_bytes,
+                static_cast<std::size_t>(attn_layer_idx) *
+                    arena.BlockedKvLayerBytesK(),
             arena.d_attention_kv_blocked_v +
-                static_cast<std::size_t>(attn_layer_idx) * blocked_layer_bytes,
+                static_cast<std::size_t>(attn_layer_idx) *
+                    arena.BlockedKvLayerBytesV(),
             1, config.num_key_value_heads, config.head_dim, d_in_pos,
-            arena.stream);
+            arena.stream, policy.KeyBlockBytes(), policy.ValueBlockBytes(),
+            policy.KeyRange(), policy.ValueRange());
       }
 
       {
@@ -277,9 +284,10 @@ void ExecuteDecodeStep(QwenGpuArena& arena,
             static_cast<std::uint16_t*>(arena.d_attention_kv_f16),
             arena.d_attention_kv_blocked_k, arena.d_attention_kv_blocked_v,
             arena.d_split_k_qtile, d_in_pos, total_k, attn_layer_idx,
-            arena.GetMaxContext(), arena.BlockedKvLayerBytes(),
-            sequence_length, config.num_attention_heads,
-            config.num_key_value_heads, config.head_dim,
+            arena.GetMaxContext(), arena.BlockedKvLayerBytesK(),
+            arena.BlockedKvLayerBytesV(), sequence_length,
+            config.num_attention_heads, config.num_key_value_heads,
+            config.head_dim, policy.KeyBlockBytes(), policy.ValueBlockBytes(),
             policy.UsesBlockedAttentionKv(), blocked_splitk,
             use_split_k_decode, fused_qknorm_rope_kv};
         (void)::mbufo::models::qwen::DecodeKernel().Decode(

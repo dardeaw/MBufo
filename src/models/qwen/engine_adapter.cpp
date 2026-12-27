@@ -640,15 +640,13 @@ core::engine::AttentionKernelInfo DescribeQwenAttentionKernels() {
 core::engine::KvSupport DescribeQwenKvSupport(std::uint32_t head_dim) {
   core::engine::KvSupport kv;
   if (head_dim == 256) {
-    kv.native_modes = core::engine::KvMode::kF16 | core::engine::KvMode::kQ8;
-    kv.default_fallback = core::engine::KvMode::kQ8;
-    kv.fallback_reason = "qwen blocked KV supports Q8 (34-byte blocks); packed 4-bit K8V4 kernels are not wired yet";
-    kv.baseline_gap_reason = "qwen supports F16 + Q8; K8V4 packed value path is tracked for B-1";
+    kv.native_modes = core::engine::kKvAllFive;
+    kv.default_fallback = core::engine::KvMode::kK8V4;
   } else {
     kv.native_modes = core::engine::KvMode::kF16;
     kv.default_fallback = core::engine::KvMode::kF16;
-    kv.fallback_reason = "qwen blocked Q8 KV kernels only support head_dim == 256";
-    kv.baseline_gap_reason = "qwen blocked Q8/K8V4 kernels require head_dim == 256";
+    kv.fallback_reason = "qwen blocked KV kernels only support head_dim == 256";
+    kv.baseline_gap_reason = "qwen blocked KV kernels require head_dim == 256";
   }
   return kv;
 }

@@ -38,7 +38,11 @@ void WriteQwenBlockedKv(const float* k_rows, const float* v_rows,
                         std::uint8_t* blocked_k, std::uint8_t* blocked_v,
                         std::uint32_t n_tokens, std::uint32_t kv_heads,
                         std::uint32_t head_dim, const std::uint32_t* d_pos,
-                        hipStream_t stream);
+                        hipStream_t stream,
+                        std::uint32_t key_block_bytes = kQwenBlockedQ8BlockBytes,
+                        std::uint32_t value_block_bytes = kQwenBlockedQ8BlockBytes,
+                        float k_range = kQwenBlockedQ8Range,
+                        float v_range = kQwenBlockedQ8Range);
 
 // Decode read: shared blocked direct-read (fused dequant, 1/sqrt(d) scale,
 // no F16 staging) plus the SiLU gate the F16 decode kernels fuse into the
@@ -53,7 +57,9 @@ void ReadQwenBlockedAttention(const float* q, const std::uint8_t* blocked_k,
                               std::uint32_t kv_heads, std::uint32_t head_dim,
                               hipStream_t stream, std::uint32_t kv_len = 0,
                               float* splitk_partials = nullptr,
-                              std::size_t splitk_partial_bytes = 0);
+                              std::size_t splitk_partial_bytes = 0,
+                              std::uint32_t key_block_bytes = kQwenBlockedQ8BlockBytes,
+                              std::uint32_t value_block_bytes = kQwenBlockedQ8BlockBytes);
 
 // Elementwise out[i] *= sigmoid(gate[i]) over `n` floats.
 void LaunchSigmoidGateMultiply(float* out, const float* gate, std::size_t n,

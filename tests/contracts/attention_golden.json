@@ -46,10 +46,9 @@
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8"],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "glimmer supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "gptoss",
@@ -58,10 +57,9 @@
       "decode_origin": "core",
       "prefill_origin": "model-private",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8"],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "gptoss supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "inkling",
@@ -105,10 +103,9 @@
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8"],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "llama supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "nemochonk",
@@ -129,10 +126,9 @@
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8"],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "qwen supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "qwen35moe",
@@ -141,10 +137,9 @@
       "decode_origin": "core",
       "prefill_origin": "core",
       "split_k_origin": "core",
-      "kv_native_modes": ["f16", "q8"],
-      "kv_default_fallback": "q8",
-      "meets_kv_baseline": false,
-      "baseline_gap_reason": "qwen supports F16 + Q8; K8V4 packed value path is tracked for B-1"
+      "kv_native_modes": ["f16", "q8", "k8v4", "k4v8", "q4"],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
     },
     {
       "engine": "qwen38_flash_next",

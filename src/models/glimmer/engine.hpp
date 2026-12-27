@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -32,6 +33,9 @@ struct ModelOptions {
   // grid, post-RoPE rows quantized straight in; SWA layers pre-shift past
   // the window, mirroring the llama q8 path).
   std::string kv_cache_quant = "f16";
+  // Explicit 4-bit key/value grid flags (replaces legacy env globals).
+  std::optional<bool> kv_key_4bit;
+  std::optional<bool> kv_value_4bit;
   /// Cooperative load cancellation; checked between weight-upload layers.
   /// Null = never cancel.
   std::shared_ptr<const std::atomic<bool>> load_cancel;

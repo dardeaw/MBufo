@@ -1182,7 +1182,9 @@ bool InferenceBackend::Impl::LoadNemoChonkArch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadGlimmerArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::glimmer::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::glimmer::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
@@ -1201,6 +1203,10 @@ bool InferenceBackend::Impl::LoadGlimmerArch(ArchLoadContext& ctx) {
       models::glimmer::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                          effective_kv == core::engine::KvMode::kK4V8),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                            effective_kv == core::engine::KvMode::kK8V4),
           .load_cancel = ctx.load_cancel,
       },
       &ctx.load_error);
@@ -1320,7 +1326,9 @@ bool InferenceBackend::Impl::LoadInkling2Arch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadLlamaArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::llama::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::llama::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (!ctx.vision_model_path.empty()) {
@@ -1338,6 +1346,10 @@ bool InferenceBackend::Impl::LoadLlamaArch(ArchLoadContext& ctx) {
       models::llama::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                          effective_kv == core::engine::KvMode::kK4V8),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                            effective_kv == core::engine::KvMode::kK8V4),
       },
       &ctx.load_error);
   if (model == nullptr) {
@@ -1395,7 +1407,9 @@ bool InferenceBackend::Impl::LoadLfm3Arch(ArchLoadContext& ctx) {
 
 bool InferenceBackend::Impl::LoadGptOssArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
-  if (!ResolveArchKv(ctx, models::gptoss::DescribeKvSupport(), &resolved_kv)) {
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::gptoss::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
     return false;
   }
   if (!ctx.vision_model_path.empty()) {
@@ -1414,6 +1428,10 @@ bool InferenceBackend::Impl::LoadGptOssArch(ArchLoadContext& ctx) {
       models::gptoss::ModelOptions{
           .max_context = ctx.max_context,
           .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                          effective_kv == core::engine::KvMode::kK4V8),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kQ4 ||
+                            effective_kv == core::engine::KvMode::kK8V4),
       },
       &ctx.load_error);
   if (model == nullptr) {
@@ -1742,7 +1760,13 @@ bool InferenceBackend::load(std::shared_ptr<const hip::QwenGpuModel> model,
                          (qwen_kv_note.empty() ? std::string()
                                                : " — " + qwen_kv_note));
   qwen_policy.blocked_q8_attention =
-      (effective_qwen_kv == core::engine::KvMode::kQ8);
+      (effective_qwen_kv != core::engine::KvMode::kF16);
+  qwen_policy.kv_key_4bit =
+      (effective_qwen_kv == core::engine::KvMode::kK4V8 ||
+       effective_qwen_kv == core::engine::KvMode::kQ4);
+  qwen_policy.kv_value_4bit =
+      (effective_qwen_kv == core::engine::KvMode::kK8V4 ||
+       effective_qwen_kv == core::engine::KvMode::kQ4);
   std::cerr << "[qwen] kv_cache_quant=" << qwen_kv_quant
             << " source=" << qwen_kv_source << '\n';
   if (qwen_policy.blocked_q8_attention &&

@@ -39,7 +39,9 @@ void WriteQwenBlockedKv(const float* k_rows, const float* v_rows,
                         std::uint8_t* blocked_k, std::uint8_t* blocked_v,
                         std::uint32_t n_tokens, std::uint32_t kv_heads,
                         std::uint32_t head_dim, const std::uint32_t* d_pos,
-                        hipStream_t stream) {
+                        hipStream_t stream, std::uint32_t key_block_bytes,
+                        std::uint32_t value_block_bytes, float k_range,
+                        float v_range) {
   namespace blocked = core::compute::blocked_kv;
   if (k_rows == nullptr || v_rows == nullptr || blocked_k == nullptr ||
       blocked_v == nullptr || d_pos == nullptr) {
@@ -52,12 +54,10 @@ void WriteQwenBlockedKv(const float* k_rows, const float* v_rows,
   const std::uint32_t kv_width = kv_heads * head_dim;
   blocked::QuantizeKvRows(k_rows, kv_width, head_dim, blocked_k, kv_width,
                           kv_heads, head_dim, n_tokens, blocked::KvCodec::kQ8,
-                          kQwenBlockedQ8Range, kQwenBlockedQ8BlockBytes, d_pos,
-                          stream);
+                          k_range, key_block_bytes, d_pos, stream);
   blocked::QuantizeKvRows(v_rows, kv_width, head_dim, blocked_v, kv_width,
                           kv_heads, head_dim, n_tokens, blocked::KvCodec::kQ8,
-                          kQwenBlockedQ8Range, kQwenBlockedQ8BlockBytes, d_pos,
-                          stream);
+                          v_range, value_block_bytes, d_pos, stream);
 }
 
 void ReadQwenBlockedAttention(const float* q, const std::uint8_t* blocked_k,
@@ -67,7 +67,9 @@ void ReadQwenBlockedAttention(const float* q, const std::uint8_t* blocked_k,
                               std::uint32_t kv_heads, std::uint32_t head_dim,
                               hipStream_t stream, std::uint32_t kv_len,
                               float* splitk_partials,
-                              std::size_t splitk_partial_bytes) {
+                              std::size_t splitk_partial_bytes,
+                              std::uint32_t key_block_bytes,
+                              std::uint32_t value_block_bytes) {
   namespace blocked = core::compute::blocked_kv;
   if (q == nullptr || blocked_k == nullptr || blocked_v == nullptr ||
       out == nullptr || d_pos == nullptr) {
@@ -100,14 +102,14 @@ void ReadQwenBlockedAttention(const float* q, const std::uint8_t* blocked_k,
       done = core::compute::blocked_splitk::AttentionBlockedSplitKRowChunk<core::compute::blocked_splitk::KvCodecQ8, 256>(
           q + static_cast<std::size_t>(g) * heads * head_dim, blocked_k, blocked_v,
           out + static_cast<std::size_t>(g) * heads * head_dim, cnt, d_pos + g, kv_len - (n_tokens - (g + cnt)), heads,
-          kv_heads, head_dim, stream, 0.0625F, kQwenBlockedQ8BlockBytes, kQwenBlockedQ8BlockBytes, splitk_partials,
+          kv_heads, head_dim, stream, 0.0625F, key_block_bytes, value_block_bytes, splitk_partials,
           splitk_partial_bytes, kQwenSplitKChunkBase);
     }
   }
   if (!done)
     blocked::AttentionKv(q, blocked_k, blocked_v, nullptr, 0, out, nullptr, 1,
                          n_tokens, d_pos, heads, kv_heads, head_dim, 1,
-                         kQwenBlockedQ8BlockBytes, kQwenBlockedQ8BlockBytes,
+                         key_block_bytes, value_block_bytes,
                          blocked::KvCodec::kQ8, stream);
   if (gate != nullptr) {
     LaunchSigmoidGateMultiply(

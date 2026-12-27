@@ -520,14 +520,29 @@ public:
   // Bytes of one blocked-Q8 token row: one 34-byte block (32 int8 codes +
   // f16 scale) per 32-element group of every KV head. Matches the shared
   // blocked_kv layout, so the shared write/read kernels index it directly.
-  [[nodiscard]] std::size_t BlockedKvRowBytes() const noexcept {
+  [[nodiscard]] std::size_t BlockedKvRowBytesK() const noexcept {
     const std::size_t head_blocks =
         (static_cast<std::size_t>(config_.head_dim) + 31) / 32;
     return static_cast<std::size_t>(config_.num_key_value_heads) *
-           head_blocks * 34;
+           head_blocks * policy_.KeyBlockBytes();
+  }
+  [[nodiscard]] std::size_t BlockedKvRowBytesV() const noexcept {
+    const std::size_t head_blocks =
+        (static_cast<std::size_t>(config_.head_dim) + 31) / 32;
+    return static_cast<std::size_t>(config_.num_key_value_heads) *
+           head_blocks * policy_.ValueBlockBytes();
+  }
+  [[nodiscard]] std::size_t BlockedKvLayerBytesK() const noexcept {
+    return static_cast<std::size_t>(max_context_) * BlockedKvRowBytesK();
+  }
+  [[nodiscard]] std::size_t BlockedKvLayerBytesV() const noexcept {
+    return static_cast<std::size_t>(max_context_) * BlockedKvRowBytesV();
+  }
+  [[nodiscard]] std::size_t BlockedKvRowBytes() const noexcept {
+    return BlockedKvRowBytesK();
   }
   [[nodiscard]] std::size_t BlockedKvLayerBytes() const noexcept {
-    return static_cast<std::size_t>(max_context_) * BlockedKvRowBytes();
+    return BlockedKvLayerBytesK();
   }
   [[nodiscard]] QwenRecurrentStateStorage GetRecurrentStateStorage()
       const noexcept {
