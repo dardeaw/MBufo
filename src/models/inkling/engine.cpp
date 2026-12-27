@@ -1344,10 +1344,6 @@ bool Session::Init(std::string* error_msg) {
     if (model_->KvKey4Bit().has_value()) {
       k4 = *model_->KvKey4Bit();
       if (k4) blocked = true;
-    } else if (!kvq_k4v8 && !kvq_q4 && !kvq_f16 && !kvq_q8 && !kvq_k8v4) {
-      if (const char* e = std::getenv("MBUFO_KV_Q4")) {
-        k4 = (e[0] == '1');
-      }
     }
     if (model_->KvValue4Bit().has_value()) {
       v4 = *model_->KvValue4Bit();
