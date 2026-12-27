@@ -82,7 +82,11 @@ def iter_files(root: Path):
         if p.suffix not in SCAN_SUFFIXES:
             continue
         rel = str(p.relative_to(root)).replace("\\", "/")
-        if any(d in p.parts for d in SKIP_DIRS):
+        # Skip dirs are repo-relative (build/, .git/, CMakeFiles/ subtrees);
+        # matching absolute path components would silently skip entire scans
+        # when the repo or a temp dir sits under a path containing e.g. /build
+        # (nix sandbox tempdirs live under /build/...).
+        if any(d in rel.split("/") for d in SKIP_DIRS):
             continue
         if rel.endswith(SKIP_SUFFIXES):
             continue

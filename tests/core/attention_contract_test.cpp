@@ -199,7 +199,7 @@ int main() {
              !ValidateChunkAgainstWindow(128, 128).empty(),
          "ValidateChunkAgainstWindow enforces strict < window");
 
-  // 5. Golden matrix JSON integrity + per-engine KV resolution test (all 13 engines).
+  // 5. Golden matrix JSON integrity + per-engine KV resolution test (all 14 engines).
 #ifdef MBUFO_SOURCE_DIR
   const std::filesystem::path golden_path =
       std::filesystem::path(MBUFO_SOURCE_DIR) / "tests/contracts/attention_golden.json";
@@ -211,8 +211,8 @@ int main() {
     const auto parsed = mbufo::json::parse(buf.str());
     Expect(parsed.is_object(), "attention_golden.json parses as object");
     const auto* engines = parsed.find("engines");
-    Expect(engines != nullptr && engines->is_array() && engines->size() == 13,
-           "attention_golden.json freezes all 13 LLM engines");
+    Expect(engines != nullptr && engines->is_array() && engines->size() == 14,
+           "attention_golden.json freezes all 14 LLM engines");
     if (engines != nullptr && engines->is_array()) {
       for (const auto& row : engines->items()) {
         const std::string engine_name = row.member_str("engine");
