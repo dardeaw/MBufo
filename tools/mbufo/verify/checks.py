@@ -822,6 +822,13 @@ class _Runner:
         def _vision() -> str:
             wants = self.expect_vision
             has_img = self.report.supports_images
+            if has_img is None:
+                listing = self.client.get_json("/v1/models")
+                entries = [m for m in listing.get("data", []) if m.get("id") == self.model]
+                if entries:
+                    mods = (entries[0].get("architecture") or {}).get("input_modalities") or []
+                    has_img = "image" in mods
+                    self.report.supports_images = has_img
             if wants == "on" and has_img is False:
                 raise GateFailure("model does not advertise image modality (--expect-vision on)")
             use_vision = (wants == "on") or (wants == "auto" and bool(has_img))
