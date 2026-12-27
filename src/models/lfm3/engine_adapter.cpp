@@ -136,9 +136,15 @@ core::engine::AttentionGeometry DescribeAttentionGeometry(const Model& model) {
   core::engine::AttentionGeometry g;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     core::engine::AttentionGroup a;
-    a.heads = c.num_heads;
-    a.kv_heads = c.LayerHasKv(il) ? c.num_kv_heads : 0;
-    a.head_dim = c.head_dim;
+    if (c.LayerHasKv(il)) {
+      a.kind = core::engine::AttentionKind::kSoftmaxGqa;
+      a.heads = c.num_heads;
+      a.kv_heads = c.num_kv_heads;
+      a.head_dim = c.head_dim;
+    } else {
+      a.kind = core::engine::AttentionKind::kLinearRecurrent;
+      a.kv_format = core::engine::AttentionKvFormat::kModelSpecific;
+    }
     g.AddLayer(a);
   }
   return g;
