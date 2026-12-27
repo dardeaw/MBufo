@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 
 DIAGNOSTIC_ENV_RE = re.compile(
-    r"(LOG|TRACE|DEBUG|DUMP|PROF|PROFILE|TIMING|BENCH|VALIDATE|CHECK|"
+    r"(LOG|TRACE|DEBUG|DBG|DUMP|PROF|PROFILE|TIMING|BENCH|VALIDATE|CHECK|"
     r"VERBOSE|STATS|PRINT|INSPECT|AUDIT|ASSERT)",
     re.IGNORECASE,
 )
@@ -150,11 +150,14 @@ DECL_END_RE = re.compile(r";\s*(?://.*)?$")
 FUNC_LOOKALIKE_RE = re.compile(r"\)\s*(?:const|noexcept|override|final|\s)*(?:=\s*(?:0|default|delete)\s*)?;")
 
 MAX_KV_CODEC_GRANDFATHERED = 55
-MAX_BEHAVIORAL_ENV_VARS = 167
+MAX_BEHAVIORAL_ENV_VARS = 163
 MAX_B19_LEGACY_STAGING_HITS = 14
 MAX_L0_ENGINE_ADAPTERS = 11
 MAX_SNAPSHOT_BLOB_RUNNERS = 10
 MIN_REGISTERED_DRAFT_BACKENDS = 5
+# B10 verified: ds41/ds4 sampling.cpp (40 lines each) are thin C-ABI wrappers
+# delegating to mbufo::sampling::BuildDistribution(...).Sample(); minimax_h3
+# and qwen3_tts are acoustic samplers (LLM N/A).
 ALLOWED_PRIVATE_SAMPLING_FILES = (
     "src/models/deepseek41flash/runtime/sampling.cpp",
     "src/models/deepseek_v4_flash/runtime/sampling.cpp",

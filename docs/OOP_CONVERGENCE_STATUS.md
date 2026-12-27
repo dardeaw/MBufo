@@ -50,8 +50,11 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
     unregistered/session-bound classes locked (`DflyDraftBackend`,
     `DsparkModel`, `NemoChonkMtpDraftBackend`).
   - **B9 Snapshots**: capped at `10/10` `ISnapshotCapable` blob runners.
-  - **B10 Private Sampling**: locked to `4` files (`deepseek41flash`,
-    `deepseek_v4_flash`, `minimax_h3`, `qwen3_tts`).
+  - **B10 Private Sampling (functionally closed)**: locked to `4` files —
+    `deepseek41flash/runtime/sampling.cpp` and
+    `deepseek_v4_flash/runtime/sampling.cpp` (40 lines each) are thin C-ABI
+    wrappers delegating to `mbufo::sampling::BuildDistribution(...).Sample()`;
+    `minimax_h3` and `qwen3_tts` are acoustic samplers (LLM N/A).
   - **B11 Private Tool Scanners**: locked to `3` files (`deepseek41flash`,
     `deepseek_v4_flash`, `hy4_flash`).
   - **B15 Sidecar Contract**: `KnownSidecars()` table present and
@@ -68,7 +71,7 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
 | Item | Status | Notes |
 | --- | --- | --- |
 | B-3 (`mmq/` 4-way fork) | Formally exempted | See [MMQ_FORK_AUDIT.md](MMQ_FORK_AUDIT.md): 0/45 byte-identical files, 16 diverged, 29 unique. |
-| A4-4/5 (L0 `engine_adapter.*` / `EngineRegistry` retirement) | Deferred (capped `11/11`) | `EngineRegistry::Create()` has **0** production callers; adapters remain only for 7 `registry_pilot_test` targets and `continuation_contract_test`. |
-| B-2 (remaining 167 behavioral `MBUFO_*` env vars) | Capped | Locked against growth (`MAX_BEHAVIORAL_ENV_VARS = 167`); `text_model_runner.hpp` and `text_generation_scheduler.cpp` migrated into `ProcessRuntimeConfig()`. Migrate remaining subsystems batch by batch. |
-| B-4 (`B8`/`B9`/`B10`/`B11` private internals) | Capped & audited | Regression-locked in `contract_audit.py` backdoor registry; `B13` closed (`deepseek41` matches `kDeepSeek`, `nemochonk` now declares `ReasoningFamily::kNemoChonk` matching `low`/`high`/`max`); `B15` exhaustive contract verified. |
-| Live GPU parity matrix | Partial | `nemochonk` `k8v4` verified live (Chinese, code, MTP, snapshot); remaining newly enabled 5-mode engines (`glimmer`, `gptoss`, `llama`, `qwen`/`qwen35moe`, `laguna`, `lfm3`) and `hy4_flash` `<tool_call:opensource>` await an idle GPU window for `verify_live_gate.py`. |
+| A4-4/5 (L0 `engine_adapter.*` / `EngineRegistry` retirement) | Deferred (capped `11/11`) | `EngineRegistry::Create()` has **0** production callers; `inference_backend.cpp` only uses `Describe*` helpers and 39 unused cross-model includes were removed from runners. Adapters remain for 7 `registry_pilot_test` targets and `continuation_contract_test`. |
+| B-2 (remaining 163 behavioral `MBUFO_*` env vars) | Capped | Locked against growth (`MAX_BEHAVIORAL_ENV_VARS = 163`, `DBG` debug prints reclassified diagnostic); `ResolveArchKv`, `text_model_runner.hpp`, and `text_generation_scheduler.cpp` migrated. `attention_dispatcher.hpp` stays dynamic for in-process test harnesses. |
+| B-4 (`B8`/`B9`/`B10`/`B11` private internals) | Capped & audited | `B10` functionally closed (thin C-ABI wrappers over `BuildDistribution`); `B13` closed (`kNemoChonk` verified live); `B15` exhaustive contract verified; `B8`/`B9`/`B11` regression-locked in `contract_audit.py`. |
+| Live GPU parity matrix (L4/L5) | Verified on all available weights | **100% PASS**: `gemma4` (`k8v4`), `laguna` (`k8v4`), `glimmer` (`k8v4`), `qwen` (`k8v4`), `qwen38_flash_next` (`k8v4`, MTP 66/43), `nemochonk` (`k8v4`, MTP 1467/979, vision, `kNemoChonk` metadata). **Partial**: `hy4_flash` (`f16`, text 8/8, tools 4/4 zero `<tool_call:opensource>` leaks, vision, admin PASS after `PreparePrompt` fix; cache 100% recompute because `prefix_reuse=false`), `inkling` (`k8v4`, text/tools/cache/DSpark 2784/1300 PASS; minor issue: image request returned HTTP 200 without advertising `image` modality), `gptoss` (`k8v4` vs `f16` A/B confirmed identical Harmony greedy reasoning repetition: `f16` 0.81/0.85 vs `k8v4` 0.93/0.84, zero KV regression). **Negative tests**: `inkling k4v8`/`q4` rejected, `hy4.1-flash k8v4` rejected, `deepseek41` returned HTTP 409 OOM (need ~142 GiB, host ~123 GiB free). **No GGUF on disk**: `lfm3`, `llama`, `deepseek_v4_flash` (4.0). |
