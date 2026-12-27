@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstring>
 
@@ -80,6 +81,73 @@ private:
   hipStream_t stream_{nullptr};
   std::size_t slab_bytes_;
   void* slab_{nullptr};
+};
+
+/// Double-buffered asynchronous host-to-device staging ring (2 pinned slabs +
+/// 2 completion events). Overlaps CPU memcpy of chunk N+1 with GPU DMA of chunk
+/// N without registering mapped/pageable source pages with the GPU.
+class PinnedRingCopier {
+public:
+  explicit PinnedRingCopier(hipStream_t stream = nullptr,
+                            std::size_t slab_bytes = std::size_t{64} << 20)
+      : stream_(stream), slab_bytes_(slab_bytes) {}
+  ~PinnedRingCopier() {
+    for (std::size_t i = 0; i < slabs_.size(); ++i) {
+      if (slabs_[i] != nullptr)
+        (void)hipHostFree(slabs_[i]);
+      if (done_[i] != nullptr)
+        (void)hipEventDestroy(done_[i]);
+    }
+  }
+  PinnedRingCopier(const PinnedRingCopier&) = delete;
+  PinnedRingCopier& operator=(const PinnedRingCopier&) = delete;
+
+  void SetStream(hipStream_t stream) noexcept { stream_ = stream; }
+
+  [[nodiscard]] hipError_t ToDeviceAsync(void* device, const void* host,
+                                         std::size_t bytes) {
+    if (bytes == 0)
+      return hipSuccess;
+    for (std::size_t i = 0; i < slabs_.size(); ++i) {
+      if (slabs_[i] == nullptr) {
+        if (const hipError_t e =
+                hipHostMalloc(&slabs_[i], slab_bytes_, hipHostMallocDefault);
+            e != hipSuccess)
+          return e;
+      }
+      if (done_[i] == nullptr) {
+        if (const hipError_t e =
+                hipEventCreateWithFlags(&done_[i], hipEventDisableTiming);
+            e != hipSuccess)
+          return e;
+      }
+    }
+    auto* target = static_cast<unsigned char*>(device);
+    const auto* source = static_cast<const unsigned char*>(host);
+    for (std::size_t offset = 0, slot = 0; offset < bytes;
+         offset += slab_bytes_, slot ^= 1U) {
+      const std::size_t chunk = std::min(slab_bytes_, bytes - offset);
+      if (const hipError_t e = hipEventSynchronize(done_[slot]);
+          e != hipSuccess)
+        return e;
+      std::memcpy(slabs_[slot], source + offset, chunk);
+      if (const hipError_t e = hipMemcpyAsync(
+              target + offset, slabs_[slot], chunk, hipMemcpyHostToDevice,
+              stream_);
+          e != hipSuccess)
+        return e;
+      if (const hipError_t e = hipEventRecord(done_[slot], stream_);
+          e != hipSuccess)
+        return e;
+    }
+    return hipSuccess;
+  }
+
+private:
+  hipStream_t stream_{nullptr};
+  std::size_t slab_bytes_;
+  std::array<void*, 2> slabs_{};
+  std::array<hipEvent_t, 2> done_{};
 };
 
 /// Uploads one weight tensor from a file mapping without registering the
