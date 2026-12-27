@@ -10,6 +10,7 @@
 #include "qfn_mmq.h"
 #include "src/core/compute/attention/mixed_batch_attn.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
+#include "src/core/engine/runtime_config.hpp"
 #include "src/core/hip/managed_alloc.hpp"
 #include "src/models/qwen38_flash_next/draft_vocab.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/executor.hpp"
@@ -34,11 +35,7 @@ namespace {
 // per-item launches. Validated envelope: decode bit-exact, chunk family
 // noise (see docs/MIXED_BATCH.md); any refusal falls back to legacy cores.
 bool UseMixedBatch() {
-  static const bool on = [] {
-    const char* e = std::getenv("MBUFO_MIXED_BATCH");
-    return e == nullptr || e[0] != '0';
-  }();
-  return on;
+  return core::engine::ProcessRuntimeConfig().scheduler.mixed_batch;
 }
 [[nodiscard]] bool EnvOn(const char* name) {
   const char* e = std::getenv(name);
@@ -53,11 +50,7 @@ bool UseMixedBatch() {
 // the largest output difference per layer. MBUFO_MIXED_LOG=1 prints one line
 // per mixed launch.
 bool MixedSpec() {
-  static const bool on = [] {
-    const char* e = std::getenv("MBUFO_MIXED_SPEC");
-    return e == nullptr || e[0] == '\0' || e[0] != '0';
-  }();
-  return on;
+  return core::engine::ProcessRuntimeConfig().scheduler.mixed_spec;
 }
 bool MixedCheck() {
   static const bool on = EnvOn("MBUFO_MIXED_CHECK");

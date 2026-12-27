@@ -2435,7 +2435,8 @@ std::vector<std::optional<TextPrefillStep>> TextRunnerPool::Request::PrefillMany
   if (runner == nullptr)
     return out;
   const auto* joint_ops = runner->JointPrefillOps();
-  if (joint_ops == nullptr || std::getenv("MBUFO_NO_LANE_PREFILL") != nullptr)
+  if (joint_ops == nullptr ||
+      !core::engine::ProcessRuntimeConfig().scheduler.lane_prefill)
     return out;
   for (std::size_t index = 0; index < reqs.size(); ++index) {
     Request* r = reqs[index];

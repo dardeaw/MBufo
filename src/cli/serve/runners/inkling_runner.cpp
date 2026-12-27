@@ -643,10 +643,10 @@ public:
     tok_thinking_ = special("<|content_thinking|>");
     tok_invoke_ = special("<|content_invoke_tool_json|>");
     guard_boundary_ = {tok_end_message_, tok_message_model_};
-    const char* guard_env = std::getenv("MBUFO_INKLING_GUARD");
-    structure_guard_ = (guard_env == nullptr || guard_env[0] != '0') &&
-                       tok_end_message_ >= 0 && tok_message_model_ >= 0 &&
-                       tok_content_text_ >= 0 && tok_thinking_ >= 0;
+    structure_guard_ =
+        core::engine::ProcessRuntimeConfig().scheduler.inkling_structure_guard &&
+        tok_end_message_ >= 0 && tok_message_model_ >= 0 &&
+        tok_content_text_ >= 0 && tok_thinking_ >= 0;
   }
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     return {

@@ -154,7 +154,7 @@ MAX_BEHAVIORAL_ENV_VARS = 163
 MAX_B19_LEGACY_STAGING_HITS = 14
 MAX_L0_ENGINE_ADAPTERS = 11
 MAX_SNAPSHOT_BLOB_RUNNERS = 10
-MIN_REGISTERED_DRAFT_BACKENDS = 5
+MIN_REGISTERED_DRAFT_BACKENDS = 7
 # B10 verified: ds41/ds4 sampling.cpp (40 lines each) are thin C-ABI wrappers
 # delegating to mbufo::sampling::BuildDistribution(...).Sample(); minimax_h3
 # and qwen3_tts are acoustic samplers (LLM N/A).

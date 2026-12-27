@@ -10,6 +10,7 @@
 
 #include "src/core/hip/device_error.hpp"
 #include "src/core/speculative/draft_plan.hpp"
+#include "src/core/speculative/draft_registry.hpp"
 #include "src/models/nemochonk/text/nemochonk_tokenizer.hpp"
 
 namespace mbufo::models::nemochonk {
@@ -684,5 +685,48 @@ speculative::SpeculativeOptions NemoChonkSpeculativeOptions(
   o.retain_frontier_logits = false;
   return o;
 }
+
+namespace {
+
+bool RegisterNemoChonkMtpDraftBackend() {
+  speculative::RegisterDraftBackend(
+      speculative::DraftBackendInfo{
+          .name = "nemochonk-mtp",
+          .description =
+              "NemoChonk MTP + prompt-lookup draft backend (session-bound; "
+              "shares engine KV slot and supports ProposeBatch)",
+          .requires_target_model = false,
+          .requires_session = true,
+      },
+      [](const speculative::DraftBackendRequest& request,
+         std::string* error_msg) -> std::unique_ptr<speculative::IDraftBackend> {
+        if (request.session_kind != "nemochonk" ||
+            request.session_handle == nullptr) {
+          if (error_msg != nullptr) {
+            *error_msg =
+                "nemochonk-mtp backend requires a live nemochonk slot "
+                "(session_kind=\"nemochonk\")";
+          }
+          return nullptr;
+        }
+        auto* pair = static_cast<
+            std::pair<NemoChonkVerifyShared*, NemoChonkSlot*>*>(
+            request.session_handle);
+        if (pair->first == nullptr || pair->second == nullptr) {
+          if (error_msg != nullptr) {
+            *error_msg =
+                "nemochonk-mtp backend received null shared/slot handle";
+          }
+          return nullptr;
+        }
+        return std::make_unique<NemoChonkMtpDraftBackend>(*pair->first,
+                                                          *pair->second);
+      });
+  return true;
+}
+
+const bool kNemoChonkMtpDraftRegistered = RegisterNemoChonkMtpDraftBackend();
+
+}  // namespace
 
 }  // namespace mbufo::models::nemochonk

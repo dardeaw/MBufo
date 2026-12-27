@@ -25,6 +25,9 @@ struct SchedulerRuntimeConfig {
   std::size_t peer_prefill_tokens = 2048;
   bool mixed_mtp = true;
   bool mixed_batch = true;
+  bool mixed_spec = true;
+  bool lane_prefill = true;
+  bool inkling_structure_guard = true;
 };
 
 /// Canonical typed runtime configuration surface for progressive B-2 env
@@ -58,6 +61,15 @@ struct RuntimeConfig {
     }
     if (const char* e = std::getenv("MBUFO_MIXED_BATCH")) {
       out.scheduler.mixed_batch = (e[0] != '0');
+    }
+    if (const char* e = std::getenv("MBUFO_MIXED_SPEC")) {
+      out.scheduler.mixed_spec = (e[0] == '\0' || e[0] != '0');
+    }
+    if (std::getenv("MBUFO_NO_LANE_PREFILL") != nullptr) {
+      out.scheduler.lane_prefill = false;
+    }
+    if (const char* e = std::getenv("MBUFO_INKLING_GUARD")) {
+      out.scheduler.inkling_structure_guard = (e[0] != '0');
     }
     return out;
   }();
