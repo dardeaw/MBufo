@@ -24,7 +24,7 @@ other entry points, its routed-expert tiling, the `mmid` expert grouping, the
 fused DS4 prefill path and its D2R stubs, and the tiles for the V4.1 types are
 removed. The vendored kernel headers stay as imported. When importing upstream changes,
 retain the HIP implementation and check the result with the KL gate in
-[QUALITY.md](../../../docs/QUALITY.md).
+[QUALITY.md](../../../../../../docs/models/hy4-flash/QUALITY.md).
 
 Local additions: `hy4_mmvq_moe_shared` (end of `mmvq.hip.cpp`) runs a
 multi-token pass's routed experts in one launch with the slots ordered by

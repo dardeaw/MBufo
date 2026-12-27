@@ -1,6 +1,6 @@
 # Agent-Venus-125BA6B
 
-[Agent-Venus-35BA3B](venus-35b-a3b/README.md) ·
+[Agent-Venus-35BA3B](../venus-35b-a3b/README.md) ·
 [Qwen3.8 Flash-Next](../qwen3.8-flash-next/README.md)
 
 A multimodal MoE agent fine-tune of Qwen3.8 Flash-Next by inclusionAI, trained

@@ -1,6 +1,6 @@
 # Agent-Venus-35BA3B
 
-[Agent-Venus-125BA6B](venus-125b-a6b/README.md) ·
+[Agent-Venus-125BA6B](../venus-125b-a6b/README.md) ·
 [Qwen4-35B-A3B](../qwen4-35b-a3b/README.md)
 
 A multimodal MoE agent fine-tune of Qwen4-35B-A3B by inclusionAI, trained for

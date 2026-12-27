@@ -28,7 +28,7 @@ adapted here, not shared; changes to them are this repository's own.
 The model's reference implementations, which nothing here copies:
 
 - llama.cpp PR #32517 (`cf70454a6`): the text model on the same GGUF, the
-  correctness oracle ([docs/QUALITY.md](docs/QUALITY.md)).
+  correctness oracle ([docs/QUALITY.md](../../../docs/models/hy4-flash/QUALITY.md)).
 - Transformers `hy_v4_vl`: the vision tower and merger, transcribed into a
   numpy reference for the vision checks.
 - Tencent's DFly2 release and [AngelSpec](https://github.com/Tencent/AngelSpec)
