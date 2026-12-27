@@ -73,10 +73,11 @@ class GoldenLoopTest(unittest.TestCase):
         self.assertTrue(found["alpha"]["model"].endswith("alpha.gguf"))
 
     def test_manifest_overrides_and_missing_engine_is_skipped(self) -> None:
-        manifest = self.write_manifest([{"id": "alpha", "model": "/tmp/alpha.gguf"}])
+        manifest = self.write_manifest([{"id": "alpha", "model": "/tmp/alpha.gguf", "sessions": 1}])
         specs = loop.specs_from_sources(self.golden, manifest, self.models)
         by_id = {spec.id: spec for spec in specs}
         self.assertEqual(by_id["alpha"].model, "/tmp/alpha.gguf")
+        self.assertEqual(by_id["alpha"].sessions, 1)
         self.assertIsNone(by_id["beta"].model)
         self.assertIn("no model asset", by_id["beta"].reason)
 
@@ -87,11 +88,13 @@ class GoldenLoopTest(unittest.TestCase):
             mmproj="/tmp/mmproj.gguf",
             draft_model="/tmp/draft.gguf",
             speculative="dflash2",
+            sessions=1,
             extra_serve_args=["--foo", "bar"],
         )
         cmd = loop.serve_command(spec, Path("/bin/mbufo"), 12345)
         self.assertEqual(cmd[:4], ["/bin/mbufo", "serve", "--host", "127.0.0.1"])
         self.assertIn("12345", cmd)
+        self.assertEqual(cmd[cmd.index("--sessions") + 1], "1")
         self.assertIn("--dflash-model", cmd)
         self.assertIn("--mmproj", cmd)
         self.assertEqual(cmd[-2:], ["--foo", "bar"])

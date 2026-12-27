@@ -56,6 +56,7 @@ class EngineSpec:
     vision: str = "auto"  # auto | on | off
     suites: str = "all"
     context: int = 65536
+    sessions: int = 4
     kv: str = "q8"
     extra_serve_args: list[str] = field(default_factory=list)
     reason: str | None = None  # skip reason when no model asset is available
@@ -140,6 +141,8 @@ def _apply_manifest_row(spec: EngineSpec, row: dict[str, Any]) -> None:
             setattr(spec, key, row[key])
     if row.get("context") is not None:
         spec.context = int(row["context"])
+    if row.get("sessions") is not None:
+        spec.sessions = int(row["sessions"])
     if row.get("extra_serve_args") is not None:
         spec.extra_serve_args = [str(arg) for arg in row["extra_serve_args"]]
     if row.get("reason"):
@@ -208,7 +211,7 @@ def serve_command(spec: EngineSpec, binary: Path, port: int) -> list[str]:
         raise ValueError(f"engine {spec.id} has no model asset")
     cmd = [
         str(binary), "serve", "--host", "127.0.0.1", "--port", str(port),
-        "--sessions", "4", "llm", "-m", spec.model, "-c", str(spec.context),
+        "--sessions", str(spec.sessions), "llm", "-m", spec.model, "-c", str(spec.context),
         "--think", "off", "--kv-quant", spec.kv,
     ]
     if spec.mmproj:
