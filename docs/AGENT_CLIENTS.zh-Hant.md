@@ -1,7 +1,7 @@
 # Agent 用戶端設定指南（Configuring Agent Clients）
 
 > [English Version](AGENT_CLIENTS.md) · **繁體中文版** · [简体中文版](AGENT_CLIENTS.zh-CN.md)  
-> 返回 [README](../README.zh-Hant.md) · 延伸閱讀：[啟動、`/admin` 與 MCP 設定指南](SETUP_AND_MCP.zh-Hant.md) · [模型清單與量化格式](MODEL_CATALOG.zh-Hant.md)
+> 返回 [README](../README.zh-Hant.md) · 延伸閱讀：[建議配置、雙平台啟動與 MCP 設定指南](RECOMMENDED_CONFIG_AND_SETUP.zh-Hant.md) · [模型清單與量化格式](MODEL_CATALOG.zh-Hant.md)
 
 MBufo 提供與 OpenAI 相容的 HTTP API（見 [SERVER.md](SERVER.md)）。常見的寫程式 Agent 框架——OpenCode、DSH、Codex、pi、Cline 類工具與自研 Agent——皆透過同一組端點溝通。多數實戰上的品質問題（例如無限重複呼叫同一個 tool、或胡言亂語直到打滿 token 上限），源頭往往來自用戶端而非模型本身：用戶端若自行釘死採樣參數，就會默默覆寫引擎針對各模型與思考模式調教好的預設值。
 

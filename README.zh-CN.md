@@ -25,7 +25,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 - **投机解码**：支持 MTP、DFlash2 与 DSpark 草稿加速单流与多流解码。
 - **高效注意力与 KV 缓存**：WMMA FlashAttention、Split-K 解码与分块 Q8/Q4 KV 压缩，内存约缩减至一半（Q8）或四分之一（Q4）。
 - **低精度量化**：支持 K 系列、IQ4、MXFP4 与 ROCmFP4，横跨 GPU 与 NPU 后端。
-- **多模型 MCP Server**：单一端点开放对话、视觉、OCR、ASR、TTS、决策、向量嵌入、重排与生图模型（[启动与 MCP 配置指南](docs/SETUP_AND_MCP.zh-CN.md)）。
+- **多模型 MCP Server**：单一端点开放对话、视觉、OCR、ASR、TTS、决策、向量嵌入、重排与生图模型（[启动与 MCP 配置指南](docs/RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md)）。
 - **跨芯片与双平台**：原生支持 Linux 与 Windows（`mbufo-tray`），涵盖 Strix Halo、Gorgon Halo、Strix Point 与 Kraken Point / Krackan 及 NPU + CPU 异构计算（[基准测试](docs/BENCHMARKS.md)）。
 
 **目录：** [支持模型](#1-支持模型) · [高并发架构](#2-效能與高并发架构) · [低精度与内存](#3-低精度计算与成本优化) · [启动与 MCP](#5-启动admin-与-mcp-指南) · [性能基准](#性能基准gfx1151-strix-halo) · [构建](#从源码构建) · [文档索引](#文档索引) · [限制](#兼容性与限制)
@@ -292,10 +292,10 @@ Embedding 与重排序（经由 HTTP 服务端的单次请求，长度单位为 
 | 指南 | 内容 |
 | --- | --- |
 | **[模型总清单](docs/MODEL_CATALOG.zh-CN.md)** | 完整 GPU 与 NPU 模型矩阵、双路径说明与支持量化格式 |
-| **[启动、/admin 与 MCP](docs/SETUP_AND_MCP.zh-CN.md)** | 启动参数、`/admin` 控制台、REST API 与 MCP Server 配置 |
+| **[启动、/admin 与 MCP](docs/RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md)** | 启动参数、`/admin` 控制台、REST API 与 MCP Server 配置 |
 | **[Agent 客户端配置](docs/AGENT_CLIENTS.zh-CN.md)** | OpenCode、DSH、Codex 接线、Thinking 控制与防重复循环规范 |
 
-快速启动预览（完整参数与 API 示例请见[启动、`/admin` 与 MCP 配置指南](docs/SETUP_AND_MCP.zh-CN.md)）：
+快速启动预览（完整参数与 API 示例请见[建议配置、双平台启动与 MCP 配置指南](docs/RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md)）：
 
 ```sh
 MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -i 0.0.0.0 -p 8741
@@ -329,7 +329,7 @@ cmake --build --preset release --parallel 4
 | 文档路径 | 说明内容 |
 | --- | --- |
 | [docs/MODEL_CATALOG.zh-CN.md](docs/MODEL_CATALOG.zh-CN.md) | GPU / GGUF / NPU 完整模型清单与支持量化格式总表 |
-| [docs/SETUP_AND_MCP.zh-CN.md](docs/SETUP_AND_MCP.zh-CN.md) | 启动模式、进入与操作 `/admin`、HTTP 端点与 MCP Server 配置指南 |
+| [docs/RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md](docs/RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md) | 启动模式、进入与操作 `/admin`、HTTP 端点与 MCP Server 配置指南 |
 | [docs/AGENT_CLIENTS.zh-CN.md](docs/AGENT_CLIENTS.zh-CN.md) | Agent 客户端配置（OpenCode、DSH、Codex、通用 OpenAI-compatible 工具）：思考模式、采样预设与防循环设置 |
 | [docs/MIXED_BATCH.md](docs/MIXED_BATCH.md) | 混合批处理架构设计、核心不变量与实测矩阵 |
 | [docs/KV-CACHE.md](docs/KV-CACHE.md) | 对话缓存与组件生命周期管理 |

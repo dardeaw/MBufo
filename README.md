@@ -25,7 +25,7 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 - **Speculative decoding**: MTP, DFlash2, and DSpark drafting for faster single- and multi-stream decode.
 - **Efficient attention & KV cache**: WMMA FlashAttention, Split-K decode, and blocked Q8/Q4 KV compression that cuts memory to roughly half (Q8) or a quarter (Q4).
 - **Low-precision quantization**: K-quants, IQ4, MXFP4, and ROCmFP4 across GPU and NPU backends.
-- **Multi-model MCP Server**: expose chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-gen models from one endpoint ([Setup & MCP](docs/SETUP_AND_MCP.md)).
+- **Multi-model MCP Server**: expose chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-gen models from one endpoint ([Setup & MCP](docs/RECOMMENDED_CONFIG_AND_SETUP.md)).
 - **Cross-chip & dual-OS**: native Linux and Windows (`mbufo-tray`) support across Strix Halo, Gorgon Halo, Strix Point, and Kraken Point / Krackan with NPU + CPU heterogeneous execution ([Benchmarks](docs/BENCHMARKS.md)).
 
 **Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#5-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
@@ -284,10 +284,10 @@ Detailed model specifications, `/admin` workflows, MCP Server setup, and Agent c
 | Guide | Description |
 | --- | --- |
 | **[Model Catalog](docs/MODEL_CATALOG.md)** | Full GPU & NPU model matrix and supported quantization formats |
-| **[Setup, /admin & MCP](docs/SETUP_AND_MCP.md)** | Startup flags, `/admin` console, REST API, and MCP Server setup |
+| **[Setup, /admin & MCP](docs/RECOMMENDED_CONFIG_AND_SETUP.md)** | Startup flags, `/admin` console, REST API, and MCP Server setup |
 | **[Agent Clients](docs/AGENT_CLIENTS.md)** | OpenCode, DSH, Codex setup, thinking controls, and anti-loop rules |
 
-Quick launch teaser (see [Setup & MCP Guide](docs/SETUP_AND_MCP.md) for all flags and API examples):
+Quick launch teaser (see [Recommended Configuration & Setup Guide](docs/RECOMMENDED_CONFIG_AND_SETUP.md) for all flags and API examples):
 
 ```sh
 MBUFO_MODELS_DIR=/path/to/models ./build/release/mbufo serve llm --multi-model -i 0.0.0.0 -p 8741
@@ -321,7 +321,7 @@ For container configurations and system tuning, refer to the [upstream build gui
 | File | Summary |
 | --- | --- |
 | [docs/MODEL_CATALOG.md](docs/MODEL_CATALOG.md) | Complete GPU / GGUF / NPU model catalog and supported quantization matrix |
-| [docs/SETUP_AND_MCP.md](docs/SETUP_AND_MCP.md) | Startup modes, entering & using `/admin`, HTTP endpoints, and MCP Server setup |
+| [docs/RECOMMENDED_CONFIG_AND_SETUP.md](docs/RECOMMENDED_CONFIG_AND_SETUP.md) | Startup modes, entering & using `/admin`, HTTP endpoints, and MCP Server setup |
 | [docs/AGENT_CLIENTS.md](docs/AGENT_CLIENTS.md) | Configuring agent clients (OpenCode, DSH, Codex, OpenAI-compatible harnesses): thinking, sampling presets, and loop-safe settings |
 | [docs/MIXED_BATCH.md](docs/MIXED_BATCH.md) | Mixed-batch design invariants, scheduling, and validation |
 | [docs/KV-CACHE.md](docs/KV-CACHE.md) | Conversation cache and component lifecycle |

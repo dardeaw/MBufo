@@ -111,7 +111,7 @@ The one-time procedure for taking any model from a checkout to a served,
 verified model. Per-model specifics (exact commands, numbers, caveats)
 live in the model's own card under `docs/models/<model>/`. Test commands
 are in [TESTING.md](TESTING.md); startup/admin operations in
-[SETUP_AND_MCP.md](SETUP_AND_MCP.md). Skip items only when the model
+[RECOMMENDED_CONFIG_AND_SETUP.md](RECOMMENDED_CONFIG_AND_SETUP.md). Skip items only when the model
 class genuinely lacks them.
 
 ### 1. Weights and derived files
