@@ -1,0 +1,65 @@
+{
+  "schema": "mbufo-devlab/1",
+  "models": [
+    {
+      "id": "qwen3.8-flash-next",
+      "category": "llm",
+      "benchmarks": "docs/models/qwen3.8-flash-next/artifacts/bench.json",
+      "quality": "docs/models/qwen3.8-flash-next/QUALITY.md",
+      "context": 262144,
+      "sessions": 1,
+      "assets": {
+        "gguf": "target GGUF role from bench.json",
+        "mtp": "MTP draft role from bench.json"
+      },
+      "suites": ["discovery", "text", "tools", "cache", "vision", "draft", "admin"],
+      "timing": {
+        "method": "abba",
+        "repeats": 2,
+        "slowdown": 0.05,
+        "noise_ms": 3,
+        "checks": ["startup_ms", "prefill_ms", "decode_ms", "ttft_ms"]
+      }
+    },
+    {
+      "id": "qwen3.8-27b",
+      "category": "llm",
+      "benchmarks": "docs/models/qwen3.8-27b/artifacts/bench.json",
+      "quality": "docs/models/qwen3.8-27b/QUALITY.md",
+      "context": 131072,
+      "sessions": 1,
+      "assets": {
+        "gguf": "target GGUF role from bench.json (q4 or q8 variant)",
+        "draft": "DFlash2 draft role from bench.json"
+      },
+      "suites": ["discovery", "text", "tools", "cache", "draft", "admin"],
+      "timing": {
+        "method": "abba",
+        "repeats": 2,
+        "slowdown": 0.05,
+        "noise_ms": 3,
+        "checks": ["startup_ms", "prefill_ms", "decode_ms", "ttft_ms"]
+      }
+    },
+    {
+      "id": "deepseek-v4-flash",
+      "category": "llm",
+      "benchmarks": "docs/models/deepseek-v4-flash/artifacts/bench.json",
+      "quality": "docs/models/deepseek-v4-flash/QUALITY.md",
+      "context": 131072,
+      "sessions": 1,
+      "assets": {
+        "gguf": "target GGUF role from bench.json",
+        "dspark": "DSpark draft role from bench.json"
+      },
+      "suites": ["discovery", "text", "tools", "cache", "draft", "admin"],
+      "timing": {
+        "method": "abba",
+        "repeats": 2,
+        "slowdown": 0.05,
+        "noise_ms": 3,
+        "checks": ["startup_ms", "prefill_ms", "decode_ms", "ttft_ms"]
+      }
+    }
+  ]
+}

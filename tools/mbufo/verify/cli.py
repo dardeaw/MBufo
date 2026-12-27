@@ -6,6 +6,9 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
+
+from mbufo.quality.verdict import FAILED, INCONCLUSIVE, PASSED, exit_code as verdict_exit_code
 
 from .checks import ALL_SUITES, GateReport, run_live_gate
 from .client import LiveClient
@@ -21,8 +24,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--url",
-        default="http://127.0.0.1:8741",
-        help="Running MBufo server base URL (default: http://127.0.0.1:8741)",
+        default=None,
+        help="Isolated loopback server base URL (required; 8741/8742 are forbidden)",
     )
     parser.add_argument(
         "--model",
@@ -64,6 +67,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-device-free-mib", type=int, default=None)
     parser.add_argument("--max-rss-mib", type=int, default=None)
     parser.add_argument("--out", type=Path, default=None, help="Write JSON report to path")
+    parser.add_argument("--quality", type=Path, default=None,
+                        help="Append verdicts to this QUALITY.md (golden-loop appends each engine)")
+    parser.add_argument("--ledger", type=Path, default=None,
+                        help="Append verdicts to this JSONL ledger")
 
     # Golden-loop mode: start an isolated server per golden engine and write
     # one JSON per engine. --out is then a directory, not a single file.
@@ -121,6 +128,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _validate_isolated_url(value: str | None) -> None:
+    """Only an explicit loopback test server is safe for live verification."""
+    if not value:
+        raise ValueError("--url is required for single-server verification")
+    try:
+        parsed = urlparse(value)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError(f"invalid --url: {exc}") from exc
+    if parsed.scheme not in ("http", "https") or parsed.hostname not in (
+        "127.0.0.1", "localhost", "::1",
+    ):
+        raise ValueError("--url must use http(s) on an isolated loopback host")
+    if port in (8741, 8742):
+        raise ValueError("production/MCP ports 8741 and 8742 are forbidden")
+
+
 def _parse_suites(spec: str) -> tuple[str, ...]:
     if spec.strip().lower() == "all":
         return ALL_SUITES
@@ -138,7 +162,7 @@ def _print_report(report: GateReport) -> None:
             f"  [{item.status:4s}] {item.suite:9s} {item.name:24s} "
             f"{item.elapsed_s:5.2f}s  {item.detail}"
         )
-    verdict = "PASS" if report.passed else "FAIL"
+    verdict = report.status.upper()
     print(
         f"--- SUMMARY {report.model}: {verdict} "
         f"(spec={report.speculative_mode}, vision={report.supports_images}, "
@@ -154,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
 
         return loop.run_from_args(args)
     try:
+        _validate_isolated_url(args.url)
         suites = _parse_suites(args.suites)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -190,12 +215,27 @@ def main(argv: list[str] | None = None) -> int:
         _print_report(report)
         reports.append(report)
 
+    status = reports[0].status if len(reports) == 1 else (
+        FAILED if any(r.status == FAILED for r in reports)
+        else INCONCLUSIVE if any(r.status == INCONCLUSIVE for r in reports) else PASSED
+    )
     if args.out is not None:
         payload = reports[0].to_dict() if len(reports) == 1 else {
             "url": args.url,
-            "passed": all(r.passed for r in reports),
+            "status": status,
+            "verdict": status,
+            "passed": status == PASSED,
             "models": [r.to_dict() for r in reports],
         }
+        args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
-    return 0 if all(r.passed for r in reports) else 1
+    if args.quality is not None or args.ledger is not None:
+        from mbufo.quality.ledger import append_report
+        for report in reports:
+            append_report(
+                report.to_dict(), quality=args.quality, ledger=args.ledger,
+                evidence=args.out if len(reports) == 1 else None,
+                model=report.model,
+            )
+    return verdict_exit_code(status)

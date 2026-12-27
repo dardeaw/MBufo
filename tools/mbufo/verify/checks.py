@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from mbufo import control_tokens
+from mbufo.quality.verdict import FAILED, INCONCLUSIVE, PASSED, combine
 
 from .client import (
     LiveClient,
@@ -100,7 +101,7 @@ class GateResult:
 
     suite: str
     name: str
-    status: str  # PASS | FAIL | SKIP
+    status: str  # PASS | FAIL | SKIP (SKIP is an inconclusive verdict)
     elapsed_s: float
     detail: str
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -119,13 +120,26 @@ class GateReport:
     supports_images: bool | None = None
 
     @property
+    def status(self) -> str:
+        """Three-state verdict; no evidence and skipped checks are inconclusive."""
+        return combine({
+            "PASS": PASSED,
+            "FAIL": FAILED,
+            "SKIP": INCONCLUSIVE,
+        }.get(result.status, INCONCLUSIVE) for result in self.results)
+
+    @property
     def passed(self) -> bool:
-        return all(r.status != "FAIL" for r in self.results)
+        # Backwards-compatible boolean, but only a positive three-state pass
+        # counts.  A SKIP can no longer hide missing verification evidence.
+        return self.status == PASSED
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "url": self.url,
             "model": self.model,
+            "status": self.status,
+            "verdict": self.status,
             "passed": self.passed,
             "speculative_mode": self.speculative_mode,
             "supports_images": self.supports_images,
