@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 #include "src/core/hip/heap_placement.hpp"
 #include "src/core/hip/state_memory.hpp"
@@ -86,6 +87,11 @@ public:
 
 private:
   static Placement Decide(std::uint64_t total_weight_bytes) {
+    const char* force_managed = std::getenv("MBUFO_FORCE_MANAGED_WEIGHTS");
+    if (force_managed != nullptr && force_managed[0] == '1' &&
+        force_managed[1] == '\0') {
+      return Placement::kManaged;
+    }
     std::size_t free_bytes = 0;
     std::size_t total_bytes = 0;
     if (mem::MemGetInfo(&free_bytes, &total_bytes) != hipSuccess)

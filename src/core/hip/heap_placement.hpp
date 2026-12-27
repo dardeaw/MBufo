@@ -18,8 +18,9 @@ inline constexpr std::uint64_t kDispatchReserve = 4ull << 30;
 enum class Placement { kMalloc, kManaged };
 
 [[nodiscard]] inline Placement ChooseWeightPlacement(
-    std::uint64_t free_bytes, std::uint64_t total_weight_bytes) {
-  return HeapFitsAboveReserve(free_bytes, total_weight_bytes)
+    std::uint64_t free_bytes, std::uint64_t total_weight_bytes,
+    bool force_managed = false) {
+  return !force_managed && HeapFitsAboveReserve(free_bytes, total_weight_bytes)
              ? Placement::kMalloc
              : Placement::kManaged;
 }

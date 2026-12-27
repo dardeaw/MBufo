@@ -65,5 +65,12 @@ int main() {
   Expect(ChooseWeightPlacement(kCarveOut, kShardFiles) == Placement::kManaged,
          "the shard-file total would not fit that carve-out");
 
+  Expect(ChooseWeightPlacement(kPagesLimitHeap, kModel, true) ==
+             Placement::kManaged,
+         "an explicit managed override wins over a large device heap");
+  Expect(ChooseWeightPlacement(kStockHeap, kSmallModel, true) ==
+             Placement::kManaged,
+         "an explicit managed override also applies to small models");
+
   std::cout << "Weight placement checks passed.\n";
 }
