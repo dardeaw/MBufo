@@ -147,6 +147,23 @@ class ContractAuditTest(unittest.TestCase):
         self.assertTrue(any("model_mapping.json kv_cache drifted" in e for e in errors), errors)
         self.assertTrue(any("kJsonOpeners regression" in e for e in errors), errors)
 
+    def test_backdoor_registry_catches_regressions(self):
+        report = AUDIT.generate_audit(ROOT)
+        bd = report["backdoor_registry"]
+        self.assertEqual(bd["tool_format_mismatches"], [])
+        self.assertEqual(bd["text_model_runner_hpp_getenv_hits"], [])
+        self.assertTrue(bd["b15_sidecar_known_table"])
+        self.assertTrue(bd["b15_warmup_switch_exhaustive"])
+        report["backdoor_registry"]["tool_format_mismatches"] = ["fake: unknown ToolFormat::kBad"]
+        report["backdoor_registry"]["private_tool_scanner_files"].append("src/models/fake/tool_calls.cpp")
+        report["backdoor_registry"]["text_model_runner_hpp_getenv_hits"] = ["MBUFO_BAD"]
+        report["backdoor_registry"]["b15_warmup_switch_exhaustive"] = False
+        errors = AUDIT.check_invariants(report)
+        self.assertTrue(any("ToolFormat() <-> IChatDialect" in e for e in errors), errors)
+        self.assertTrue(any("private tool_calls.cpp" in e for e in errors), errors)
+        self.assertTrue(any("text_model_runner.hpp" in e for e in errors), errors)
+        self.assertTrue(any("B15 sidecar" in e for e in errors), errors)
+
 
 if __name__ == "__main__":
     unittest.main()

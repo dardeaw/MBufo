@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <string>
 
@@ -30,6 +31,25 @@ struct RuntimeConfig {
   KvRuntimeConfig kv;
   SchedulerRuntimeConfig scheduler;
 };
+
+/// Reads process-level RuntimeConfig defaults once from the environment.
+/// Subsystems consume typed fields from here instead of calling std::getenv
+/// inside core headers or model loops.
+[[nodiscard]] inline const RuntimeConfig& ProcessRuntimeConfig() {
+  static const RuntimeConfig cfg = [] {
+    RuntimeConfig out;
+    if (const char* e = std::getenv("MBUFO_SHARED_CHECKPOINT_SLACK")) {
+      const long n = std::atol(e);
+      if (n >= 0) out.scheduler.shared_checkpoint_slack_tokens = static_cast<std::size_t>(n);
+    }
+    if (const char* e = std::getenv("MBUFO_SHARED_PREFIX_MIN")) {
+      const long n = std::atol(e);
+      if (n >= 1) out.scheduler.shared_prefix_min_tokens = static_cast<std::size_t>(n);
+    }
+    return out;
+  }();
+  return cfg;
+}
 
 }  // namespace mbufo::core::engine
 

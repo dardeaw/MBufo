@@ -152,6 +152,43 @@ FUNC_LOOKALIKE_RE = re.compile(r"\)\s*(?:const|noexcept|override|final|\s)*(?:=\
 MAX_KV_CODEC_GRANDFATHERED = 55
 MAX_BEHAVIORAL_ENV_VARS = 167
 MAX_B19_LEGACY_STAGING_HITS = 14
+MAX_L0_ENGINE_ADAPTERS = 11
+MAX_SNAPSHOT_BLOB_RUNNERS = 10
+MIN_REGISTERED_DRAFT_BACKENDS = 5
+ALLOWED_PRIVATE_SAMPLING_FILES = (
+    "src/models/deepseek41flash/runtime/sampling.cpp",
+    "src/models/deepseek_v4_flash/runtime/sampling.cpp",
+    "src/models/minimax_h3/sampling.cpp",
+    "src/models/qwen3_tts/sampling.cpp",
+)
+ALLOWED_PRIVATE_TOOL_SCANNER_FILES = (
+    "src/models/deepseek41flash/tool_calls.cpp",
+    "src/models/deepseek_v4_flash/tool_calls.cpp",
+    "src/models/hy4_flash/tool_calls.cpp",
+)
+REGISTERED_TOOL_FORMAT_DIALECTS = {
+    "kQwen": "QwenDialect",
+    "kDeepSeek": "DeepSeekDialect",
+    "kGemma": "GemmaDialect",
+    "kAtem": "AtemDialect",
+    "kMistral": "MistralDialect",
+    "kInkling": "InklingDialect",
+    "kHarmony": "HarmonyDialect",
+    "kLlama": "LlamaDialect",
+    "kJson": "JsonDialect",
+}
+ALLOWED_DRAFT_BACKEND_CLASSES = (
+    # Registered via RegisterDraftBackend() (5):
+    "FlashNextMtpDraftBackend",
+    "GemmaMtpDraftBackend",
+    "GlimmerDflashDraftBackend",
+    "QwenDFlashGpuDraftBackend",
+    "QwenMtpGpuDraftBackend",
+    # Known unregistered / session-bound draft backends (3, tracked under B8):
+    "DflyDraftBackend",
+    "DsparkModel",
+    "NemoChonkMtpDraftBackend",
+)
 
 _CPP_COMMENT_OR_STR_RE = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',
@@ -812,6 +849,103 @@ def scan_runner_oop_contracts(repo: Path) -> dict:
     }
 
 
+def scan_backdoor_registry(repo: Path) -> dict:
+    """Enforces regression caps for B8/B9/B10/B11/B15, A4-1 L0 adapters, A4-2 ToolFormat->dialect, and B-2 header env."""
+    runners_dir = repo / "src/cli/serve/runners"
+    dialect_path = repo / "src/cli/serve/chat_dialect.cpp"
+    dialect_text = (
+        _strip_cpp_comments(dialect_path.read_text(encoding="utf-8", errors="replace"))
+        if dialect_path.is_file()
+        else ""
+    )
+    tool_format_mismatches = []
+    snapshot_runners = []
+    tool_format_re = re.compile(
+        r"ToolFormat\(\)\s*const\s*override\s*\{\s*return\s+sampling::JsonConstraint::ToolFormat::(k\w+)\s*;",
+        re.DOTALL,
+    )
+    if runners_dir.is_dir():
+        for p in sorted(runners_dir.glob("*_runner.cpp")):
+            rel = str(p.relative_to(repo)).replace("\\", "/")
+            code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"))
+            if "public ISnapshotCapable" in code:
+                snapshot_runners.append(rel)
+            m = tool_format_re.search(code)
+            if m:
+                fmt = m.group(1)
+                expected_dialect = REGISTERED_TOOL_FORMAT_DIALECTS.get(fmt)
+                if expected_dialect is None:
+                    tool_format_mismatches.append(f"{rel}: unknown ToolFormat::{fmt}")
+                elif expected_dialect not in dialect_text:
+                    tool_format_mismatches.append(
+                        f"{rel}: ToolFormat::{fmt} requires {expected_dialect} in chat_dialect.cpp"
+                    )
+
+    models_dir = repo / "src/models"
+    l0_adapters = []
+    private_sampling = []
+    private_tool_scanners = []
+    registered_drafts = []
+    unregistered_draft_classes = []
+    if models_dir.is_dir():
+        for p in sorted(models_dir.glob("*/engine_adapter.hpp")):
+            l0_adapters.append(str(p.relative_to(repo)).replace("\\", "/"))
+        for p in sorted(
+            list(models_dir.glob("*/sampling.cpp"))
+            + list(models_dir.glob("*/*/sampling.cpp"))
+        ):
+            private_sampling.append(str(p.relative_to(repo)).replace("\\", "/"))
+        for p in sorted(models_dir.glob("*/tool_calls.cpp")):
+            private_tool_scanners.append(str(p.relative_to(repo)).replace("\\", "/"))
+        for p in sorted(models_dir.rglob("*.cpp")):
+            code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"))
+            if "RegisterDraftBackend(" in code:
+                registered_drafts.append(str(p.relative_to(repo)).replace("\\", "/"))
+        for p in sorted(models_dir.rglob("*.hpp")):
+            code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"))
+            for m in re.finditer(
+                r"\bclass\s+(\w*(?:DraftBackend|DsparkModel)\w*)\b(?!\s*;)", code
+            ):
+                cls = m.group(1)
+                if cls not in unregistered_draft_classes:
+                    unregistered_draft_classes.append(cls)
+
+    sidecar_cpp = repo / "src/cli/serve/npu_sidecar_proxy.cpp"
+    sidecar_has_known = False
+    warmup_exhaustive = False
+    if sidecar_cpp.is_file():
+        sc = _strip_cpp_comments(sidecar_cpp.read_text(encoding="utf-8", errors="replace"))
+        sidecar_has_known = "KnownSidecars()" in sc
+        wm = re.search(
+            r"WarmupRequestFor\s*\([^)]*\)\s*\{(?P<body>.*?)^\}",
+            sc,
+            re.DOTALL | re.MULTILINE,
+        )
+        if wm:
+            body = wm.group("body")
+            warmup_exhaustive = "switch (spec.kind)" in body and "default:" not in body
+
+    runner_hdr = repo / "src/cli/serve/text_model_runner.hpp"
+    runner_hdr_getenv_hits = []
+    if runner_hdr.is_file():
+        rh = _strip_cpp_comments(runner_hdr.read_text(encoding="utf-8", errors="replace"))
+        for m in re.finditer(r"std::getenv\s*\(\s*\"(MBUFO_[^\"]+)\"\s*\)", rh):
+            runner_hdr_getenv_hits.append(m.group(1))
+
+    return {
+        "tool_format_mismatches": tool_format_mismatches,
+        "l0_engine_adapters": l0_adapters,
+        "snapshot_blob_runners": snapshot_runners,
+        "private_sampling_files": sorted(set(private_sampling)),
+        "private_tool_scanner_files": sorted(set(private_tool_scanners)),
+        "registered_draft_backend_files": sorted(set(registered_drafts)),
+        "draft_backend_classes": sorted(unregistered_draft_classes),
+        "b15_sidecar_known_table": sidecar_has_known,
+        "b15_warmup_switch_exhaustive": warmup_exhaustive,
+        "text_model_runner_hpp_getenv_hits": runner_hdr_getenv_hits,
+    }
+
+
 def generate_audit(repo: Path) -> dict:
     kv = scan_kv_codec(repo)
     hdr_ifdefs = scan_header_ifdef_members(repo)
@@ -823,6 +957,7 @@ def generate_audit(repo: Path) -> dict:
     a2_attn = scan_a2_attention_golden(repo)
     a3_exec = scan_a3_execution(repo)
     runner_oop = scan_runner_oop_contracts(repo)
+    backdoors = scan_backdoor_registry(repo)
     return {
         "schema_version": 2,
         "phase": "A3",
@@ -833,6 +968,7 @@ def generate_audit(repo: Path) -> dict:
         "a2_attention": a2_attn,
         "a3_execution": a3_exec,
         "runner_oop_audit": runner_oop,
+        "backdoor_registry": backdoors,
         "p0_tables": {
             "exceptions_and_refused": p0_exc,
             "env_vars": p0_env,
@@ -961,6 +1097,51 @@ def check_invariants(report: dict) -> list[str]:
         errors.append("B has-a capability interfaces or RunnerPlan incomplete in text_model_runner.hpp (A3)")
     if not a3.get("probe_runner_defined") or not a3.get("scheduler_uses_runner_plan"):
         errors.append("ProbeRunner or scheduler runner_plan wiring missing (A3)")
+    bd = report.get("backdoor_registry", {})
+    if bd.get("tool_format_mismatches"):
+        errors.append(
+            f"ToolFormat() <-> IChatDialect mismatch (A4-2): {bd['tool_format_mismatches']}"
+        )
+    if len(bd.get("l0_engine_adapters", [])) > MAX_L0_ENGINE_ADAPTERS:
+        errors.append(
+            f"L0 engine_adapter.hpp count grew above {MAX_L0_ENGINE_ADAPTERS}: "
+            f"got {len(bd['l0_engine_adapters'])}"
+        )
+    if len(bd.get("snapshot_blob_runners", [])) > MAX_SNAPSHOT_BLOB_RUNNERS:
+        errors.append(
+            f"ISnapshotCapable blob runner count grew above {MAX_SNAPSHOT_BLOB_RUNNERS}: "
+            f"got {len(bd['snapshot_blob_runners'])}"
+        )
+    if len(bd.get("registered_draft_backend_files", [])) < MIN_REGISTERED_DRAFT_BACKENDS:
+        errors.append(
+            f"registered draft backends fell below {MIN_REGISTERED_DRAFT_BACKENDS}: "
+            f"got {len(bd.get('registered_draft_backend_files', []))}"
+        )
+    unexpected_drafts = [
+        c for c in bd.get("draft_backend_classes", [])
+        if c not in ALLOWED_DRAFT_BACKEND_CLASSES
+    ]
+    if unexpected_drafts:
+        errors.append(f"unexpected draft backend class not registered/listed (B8): {unexpected_drafts}")
+    unexpected_sampling = [
+        f for f in bd.get("private_sampling_files", [])
+        if f not in ALLOWED_PRIVATE_SAMPLING_FILES
+    ]
+    if unexpected_sampling:
+        errors.append(f"new private sampling.cpp fork (B10): {unexpected_sampling}")
+    unexpected_scanners = [
+        f for f in bd.get("private_tool_scanner_files", [])
+        if f not in ALLOWED_PRIVATE_TOOL_SCANNER_FILES
+    ]
+    if unexpected_scanners:
+        errors.append(f"new private tool_calls.cpp scanner (B11): {unexpected_scanners}")
+    if not bd.get("b15_sidecar_known_table") or not bd.get("b15_warmup_switch_exhaustive"):
+        errors.append("B15 sidecar KnownSidecars()/exhaustive WarmupRequestFor() contract broken")
+    if bd.get("text_model_runner_hpp_getenv_hits"):
+        errors.append(
+            f"direct std::getenv(MBUFO_*) returned in text_model_runner.hpp (B-2): "
+            f"{bd['text_model_runner_hpp_getenv_hits']}"
+        )
     return errors
 
 
@@ -993,6 +1174,7 @@ def format_summary(report: dict) -> str:
         f"P0-3 inference_backend.cpp scattered branches: {p0a['branch_count']}, kArchLoaders entries: {p0a['table_count']} ({len(p0a['distinct_arches'])} arches)",
         f"B1  EngineRegistry::Create prod calls: {len(b1['engine_registry_create_prod_calls'])}; EnforceMoeContract: {len(b1['enforce_moe_contract_prod_calls'])}; ValidateAttention: {len(b1['validate_attention_prod_calls'])}; ValidateContinuation: {len(b1['validate_continuation_prod_calls'])}",
         f"ReasoningBudgetTags base={rb['base_default']}, runner overrides={rb['runner_override_count']}",
+        f"Backdoor registry: L0_adapters={len(report.get('backdoor_registry', {}).get('l0_engine_adapters', []))}/{MAX_L0_ENGINE_ADAPTERS}, snapshots={len(report.get('backdoor_registry', {}).get('snapshot_blob_runners', []))}/{MAX_SNAPSHOT_BLOB_RUNNERS}, drafts_reg={len(report.get('backdoor_registry', {}).get('registered_draft_backend_files', []))}, B10_sampling={len(report.get('backdoor_registry', {}).get('private_sampling_files', []))}, B11_scanners={len(report.get('backdoor_registry', {}).get('private_tool_scanner_files', []))}, B15_exhaustive={report.get('backdoor_registry', {}).get('b15_warmup_switch_exhaustive', False)}",
         f"Matrix coverage: {len(report['llm_matrix'])} LLM engines + {len(report['non_llm_modalities'])} non-LLM modalities",
     ]
     return "\n".join(lines)
