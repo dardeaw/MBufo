@@ -37,18 +37,18 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
 - **Explicit KV 4-bit Options & `RuntimeConfig`**: `ResolveArchKv()` passes
   explicit `ModelOptions::kv_key_4bit`/`kv_value_4bit`
   (`kv_grid_env_mutations = 0`). `src/core/engine/runtime_config.hpp` defines
-  `RuntimeConfig` and `ProcessRuntimeConfig()`; both `text_model_runner.hpp`
-  (`SharedCheckpointSlack`, `SharedPrefixMinTokens`) and
-  `text_generation_scheduler.cpp` (`PeerPrefillTokens`, `mixed_mtp`,
-  `mixed_batch`) now have **0** direct behavioral `std::getenv(MBUFO_*)` calls.
+  `RuntimeConfig` and `ProcessRuntimeConfig()` (centralizing 9 behavioral flags
+  across `text_model_runner.hpp`, `text_generation_scheduler.cpp`,
+  `text_model_runner.cpp`, `inkling_runner.cpp`, and
+  `qwen38_flash_next/kernels/rocm/batch.cpp`).
 - **Backdoor Registry Hard Caps (`contract_audit.py`)**:
   - **L0 Adapters (`A4-1`/`A4-4`)**: capped at `11/11` `engine_adapter.hpp`
     files (`hy4_flash` included; `0` production `EngineRegistry::Create()` calls).
-  - **B8 Draft Backends**: `5` registered (`FlashNextMtpDraftBackend`,
+  - **B8 Draft Backends**: `7` registered (`FlashNextMtpDraftBackend`,
     `GemmaMtpDraftBackend`, `GlimmerDflashDraftBackend`,
-    `QwenDFlashGpuDraftBackend`, `QwenMtpGpuDraftBackend`); `3` known
-    unregistered/session-bound classes locked (`DflyDraftBackend`,
-    `DsparkModel`, `NemoChonkMtpDraftBackend`).
+    `QwenDFlashGpuDraftBackend`, `QwenMtpGpuDraftBackend`,
+    `nemochonk-mtp`, `hy4-dfly`); `1` target-coupled class remains
+    (`inkling::DsparkModel`).
   - **B9 Snapshots**: capped at `10/10` `ISnapshotCapable` blob runners.
   - **B10 Private Sampling (functionally closed)**: locked to `4` files —
     `deepseek41flash/runtime/sampling.cpp` and
@@ -73,5 +73,5 @@ enforced checks run in `tools/ci/contract_audit.py --check`,
 | B-3 (`mmq/` 4-way fork) | Formally exempted | See [MMQ_FORK_AUDIT.md](MMQ_FORK_AUDIT.md): 0/45 byte-identical files, 16 diverged, 29 unique. |
 | A4-4/5 (L0 `engine_adapter.*` / `EngineRegistry` retirement) | Deferred (capped `11/11`) | `EngineRegistry::Create()` has **0** production callers; `inference_backend.cpp` only uses `Describe*` helpers and 39 unused cross-model includes were removed from runners. Adapters remain for 7 `registry_pilot_test` targets and `continuation_contract_test`. |
 | B-2 (remaining 163 behavioral `MBUFO_*` env vars) | Capped | Locked against growth (`MAX_BEHAVIORAL_ENV_VARS = 163`, `DBG` debug prints reclassified diagnostic); `ResolveArchKv`, `text_model_runner.hpp`, and `text_generation_scheduler.cpp` migrated. `attention_dispatcher.hpp` stays dynamic for in-process test harnesses. |
-| B-4 (`B8`/`B9`/`B10`/`B11` private internals) | Capped & audited | `B10` functionally closed (thin C-ABI wrappers over `BuildDistribution`); `B13` closed (`kNemoChonk` verified live); `B15` exhaustive contract verified; `B8`/`B9`/`B11` regression-locked in `contract_audit.py`. |
-| Live GPU parity matrix (L4/L5) | Verified on all available weights | **100% PASS (7 engines)**: `gemma4` (`k8v4`), `laguna` (`k8v4`), `glimmer` (`k8v4`), `qwen` (`k8v4`), `qwen38_flash_next` (`k8v4`, MTP 66/43), `nemochonk` (`k8v4`, MTP 1467/979, vision, `kNemoChonk` metadata), `inkling` (`k8v4`, text 8/8, tools 4/4, cache 0.0%, DSpark 2784/1300 & 57/35, vision `'Left: red; right: blue.'`). **Partial**: `hy4_flash` (`f16`, text 8/8, tools 4/4 zero `<tool_call:opensource>` leaks, vision, admin PASS after `PreparePrompt` fix; cache 100% recompute because `prefix_reuse=false`), `gptoss` (`k8v4` vs `f16` A/B confirmed identical Harmony greedy reasoning repetition: `f16` 0.81/0.85 vs `k8v4` 0.93/0.84, zero KV regression). **Negative tests**: `inkling k4v8`/`q4` rejected, `hy4.1-flash k8v4` rejected, `deepseek41` returned HTTP 409 OOM (need ~142 GiB, host ~123 GiB free). **No GGUF on disk**: `lfm3`, `llama`, `deepseek_v4_flash` (4.0). |
+| B-4 (`B8`/`B9`/`B10`/`B11` private internals) | Capped & audited | `B8` now has `7` registered draft backends (`nemochonk-mtp`, `hy4-dfly` added; only `inkling::DsparkModel` remains target-coupled); `B10` functionally closed (thin C-ABI wrappers over `BuildDistribution`); `B13` closed (`kNemoChonk` verified live); `B15` exhaustive contract verified; `B9`/`B11` locked (`deepseek41flash` vs `deepseek_v4_flash` use distinct DSML wire-format spacing). |
+| Live GPU 5-mode KV matrix (L4/L5) | Verified on all non-MLA engines | **5/5 KV modes (`f16`/`q8`/`k8v4`/`k4v8`/`q4`) verified live**: `gemma4`, `laguna`, `glimmer`, `qwen`, `qwen38_flash_next`, `nemochonk`, `lfm3` (fixed `kLinearRecurrent` conv layers in `60bff09a`; vision PASS), `llama` (`f16` vs `k8v4` A/B confirmed identical 8B math/JSON quirk, zero KV regression). **`gptoss`**: `f16`/`q8`/`k8v4`/`q4` PASS (`f16` vs `k8v4` A/B confirmed Harmony greedy repetition is not a KV regression; `k4v8` leaked `'commentary<\|message\|>'` at 256 tok). **`inkling`**: **3/3 PASS** (`f16`/`q8`/`k8v4`, vision, DSpark 2784/1300 & 57/35, negative `k4v8`/`q4` rejected). **`hy4_flash`** (`f16`, MLA exempt): text 8/8, tools 4/4 zero `<tool_call:opensource>` leaks, vision, admin PASS after `04e8154e` bugfix; negative `k8v4` rejected; cache 100% recompute (`prefix_reuse=false`). **`deepseek41`**: HTTP 409 OOM (need ~142 GiB, host ~123 GiB free). **`deepseek_v4_flash` (4.0)**: MLA `f16` exempt (not run). Temporary NAS copies (`lfm3`, `llama`) removed after testing. |
