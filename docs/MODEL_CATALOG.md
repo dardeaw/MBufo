@@ -14,6 +14,7 @@ Routing is strictly **artifact-driven** (`gpu_hip` / `npu` / `npu_sidecar`); see
 | Model | Parameters | Speculative Draft | Backend / Format | Supported Quantization |
 | --- | --- | --- | --- | --- |
 | **Hy4.1-Flash 220B-A12B** | 220B-A12B MoE + Engram | DFly2-B6 (DFly2.1-B8 ready) | `gpu_hip` GGUF + `mmproj` | Q4_K, Q6_K, Q8_0, BF16, F32, F8_E4M3 |
+| **Flint v1.1** | 39.8B-A2.5B MoE (text-only) | DFlash2 | `gpu_hip` GGUF | BF16, Q8_0, Q4_K, Q5_K, Q6_K (certified: UD-Q4_K_XL) |
 | **Hy4-Flash 220B-A12B** | 220B-A12B MoE + Engram | DFly2-B6 | `gpu_hip` GGUF + `mmproj` | Q4_K, Q6_K, Q8_0, BF16, F32, F8_E4M3 |
 | **Mistral 5 Nano 95B-A7B** | 95B-A7B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q4_K, Q6_K, F16, F32, MXFP4 |
 | **Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |

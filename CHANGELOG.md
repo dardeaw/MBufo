@@ -3,6 +3,40 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.4 (2026-12-28) - Flint v1.1 engine, merged DFlash2 batched decoding, and FlashWmmaDbl32
+
+Patch release since v1.9.3. Adds the Flint v1.1 (39.8B-A2.5B) engine with
+DFlash2 speculative decoding and merged batched verification, double-buffered
+`FlashWmmaDbl32Kernel` prefill attention for `gfx1151`, shared DFlash2
+`PrimeRowsBatch` / `ScoreLattices` head GEMM acceleration, and concurrent
+draft verification gating. Also includes the G1-G10 quality verification gates
+merged on `main`.
+
+### New features
+
+- **Flint v1.1 engine (`flint`)** (`src/models/flint/`, `src/cli/serve/runners/flint_runner.cpp`, `src/cli/serve/inference_backend.{hpp,cpp}`, `src/cli/serve/chat_generation.cpp`, `src/core/reasoning.hpp`, `model_mapping.json`):
+  - Adds hybrid MoE serving (2 dense + 47 sigmoid-routed MoE layers, 256 experts top-6 + shared, 35 SWA-513/RoPE + 14 Full/NoPE GQA layers with learned per-head attention sinks) across all 5 KV modes (`f16`, `q8`, `k8v4`, `k4v8`, `q4`).
+  - Wires OOP contract declarations (`AttentionDeclaration`, `ContractDeclarations`, `ReasoningFamily::kFlint`), component prompt caching (`snapshot`, `prefix_reuse`, `fork`), XML tool-call parsing (`ParseFlintCalls`), and `kArchLoaders[]` registration.
+  - Adds optimized `gfx1151` decode kernels (`Q80DecodeTriple16B`, `Q80DecodeAdd16B`, `Q80DecodeGated16B`, `F16RouterFused256Kernel`, `MoeDecodeGateUpQ4K2048Kernel`, `MoeDecodeDownQ5K512Kernel`).
+  - Adds **DFlash2** speculative decoding (`--speculative dflash2 --dflash-model <path>`) reusing `mbufo::models::glimmer::draft`, with unique-expert `Q4_K`/`Q5_K` verify kernels, `F16AttentionSinkVerify128Kernel`, batched `FlashSinkDecode`, and 2-stage `ArgmaxBatch`.
+  - Adds model cards and catalog listings (`docs/models/flint-v1.1/{README,BENCHMARKS,QUALITY}.md`, `README*.md`, `docs/models/README.md`, `docs/MODEL_CATALOG*.md`).
+- **DFlash2 shared drafter fixes** (`src/models/glimmer/draft_engine.cpp`, `src/models/glimmer/draft_model.cpp`):
+  - Forces `selector_predecessor.weight` and `selector_successor.weight` to F16 so packed `Q4_K_M` DFlash2 drafts do not fault in `Dflash2LatticeKernel`.
+  - Sizes `preq_bytes` for `kMaxScoreRows` and passes prequant scratch into `GemvDecode` during lattice scoring.
+
+### Fixes
+
+- Fixes `FlintTextRunner::DecodeSpeculativeImpl` EOS truncation off-by-one (`visible = L + 1U + result.selections.size()`) and hardens `ReconcileComponentState` for `speculative_pending_`.
+- Adds native XML tool-call constraint `ToolFormat::kFlint` (`src/core/json_constraint.{hpp,cpp}`, `src/cli/serve/chat_generation.cpp`, `src/cli/serve/runners/flint_runner.cpp`, `tools/ci/contract_audit.py`), fixing XML delimiter leakage and `k=4/5` duplicate tool loops (`verify_suite.py` `9/9` tool ladder and end-to-end `opencode` CLI `9/9` unittest pass).
+- Fixes concurrent `mixed-w1` HTTP 500 (`text runner cannot decode a step with a pending token`) by serializing `StepDecodeBatch` and guarding `TryStepMixed` in `src/cli/serve/text_generation_scheduler.cpp` when `multi_token_decode && !batched_multi_token_decode` (plus defensive `speculative_pending_` guards in `flint_runner.cpp`).
+- Adds coalesced 4-warp / 8 KB LDS `FlashSinkVerifySplitKernel128` (`src/core/compute/attention/flash_sink.hip.cpp`) so `n <= 8` verify tokens share one K/V cache read (`~13.4K`: `68.0 -> 47.9 ms/round`, `~21.2K`: `86.1 -> 53.9 ms/round`).
+- Rewrites `docs/models/flint-v1.1/BENCHMARKS.md` to the standard card format with full `v2fast_bench.py --phase all` (`2K-258K` prefill, 5 decode scenarios plain vs DFlash2), `serving_bench.py throughput` (`C1-C8` plain vs DFlash2), cold load/GTT memory, and `verify_suite.py` results, and adds Flint v1.1 to `docs/BENCHMARKS.md` and `README*.md` performance tables.
+- Adds double-buffered `FlashWmmaDbl32Kernel` (`src/core/compute/attention/flash_wmma_gqa.hip.cpp`) for `head_dim=128`, `qpg % 4 == 0`, `n_tokens >= 1024` on `gfx1151` (`K=32`, `v_exp_f32`, `permlanex16`, `amdgpu_waves_per_eu(8, 8)` -> `regs=190`, `spill=0`, 32 waves/WGP). Sustained attention compute rises from `28.1` to `36.8 TFLOP/s` (+30.9%), lifting Flint v1.1 prefill at `64K` `1,836 -> 2,026`, `128K` `1,177 -> 1,353` (+15.0%), and `250K` `739 (246K) -> 827 tok/s (258K)`.
+- Fixes DFlash2 pending-anchor `start_pos` off-by-one in `src/cli/serve/runners/flint_runner.cpp` (`L - 1 -> L`, `Rewind(L)`, `PrimeRows(..., L)`). Stops overwriting row `L - 1`'s target features and shifting draft RoPE by one position, lifting `Flint-DFlash2-Q4_K_M` acceptance from 11-27% to 42-54% (`json`: `85.2 -> 124.7`, `fib`: `64.1 -> 110.3`, `code`: `72.8 -> 86.7`, `serving_bench C1`: `91.4 -> 114.9`, `avl_512`: `83.6 -> 116.3 tok/s`).
+- Implements true batched multi-stream decode (`ForwardBatch` in `src/models/flint/engine.cpp` + `BatchedDecodeCapable` in `src/cli/serve/runners/flint_runner.cpp`), sharing dense weights once across all concurrent lanes and unioning MoE routed experts via `MoeVerifyQ4KQ5KUnique`. `C8` aggregate output jumps from `71.9 -> 192.7 tok/s` (+168% / 2.68x, DFlash2) and `63.7 -> 187.6 tok/s` (+195% / 2.95x, plain), cutting `C8` ITL p50 from `92.3 / 122.2 ms` to `37.4 / 39.4 ms`.
+- Adds merged/batched DFlash2 speculative decoding for concurrent Flint v1.1 requests (`Session::VerifyBatch` in `src/models/flint/engine.{hpp,cpp}`, `TrySpeculativeBatch` in `src/cli/serve/runners/flint_runner.cpp`, `DraftSession::PrimeRowsBatch` in `src/models/glimmer/draft_engine.{hpp,cpp}`), capping 2-lane drafts at `k=3` so `C2` stays on `MoeVerifyQ4KQ5KUnique` (`total_rows <= 8`). Fixes `ScoreLattices`/`ScoreRows` falling back to per-row `GemvBatched(1)` above 8 rows by routing through `QuantGemmPrefill` (reusing `prime_x16`) with 8-row `GemvDecode` chunk fallback, cutting `ProposeBlocks` latency by 4.6x-7.3x (`C4 k=3`: `20.9 -> 4.6 ms`, `C8 k=3`: `40.8 -> 7.1 ms`, `C8 k=7`: `91.2 -> 12.5 ms`), and lowers `VerifyBatch` `use_tiled`/`use_w8a8` threshold from `>=16` to `>8`. Removes per-layer `hipStreamSynchronize` in `DraftSession::InjectFused`. Lifts Flint v1.1 throughput over plain `ForwardBatch` to `C1=113.5`, `C2=129.4` (+31.7%, ITL `19.0 -> 13.7 ms`), `C4=180.1` (+25.8%, ITL `25.3 -> 19.4 ms`), and `C8=218.0 tok/s` (+15.2%, ITL `38.0 -> 31.0 ms`).
+- Adds `concurrent_draft_execution` to `tools/mbufo/verify/checks.py` (`run_draft`), firing 2 concurrent requests when speculative decoding is active and failing if either lane silently drops below `max(1, completion_tokens // 4)` draft tokens.
+
 ## v1.9.3 (2026-12-27) - hy4_flash prompt cache (13/13 LLM runners) and CI contract gate
 
 Patch release since v1.9.2. Wires `hy4_flash` onto the component prompt cache

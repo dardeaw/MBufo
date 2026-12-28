@@ -20,6 +20,7 @@
 #include "src/models/glimmer/engine.hpp"
 #include "src/models/gptoss/engine.hpp"
 #include "src/models/inkling/engine.hpp"
+#include "src/models/flint/engine.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/lfm3/engine.hpp"
 #include "src/models/llama/engine.hpp"
@@ -75,6 +76,11 @@ DescribeDeepSeek41AttentionKernels();
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeGptOssRunner(
     std::shared_ptr<models::gptoss::Model> model, std::uint32_t max_context);
+
+[[nodiscard]] std::shared_ptr<TextModelRunner> MakeFlintRunner(
+    std::shared_ptr<models::flint::Model> model, std::uint32_t max_context,
+    const std::shared_ptr<void>& shared_draft = {},
+    std::uint32_t max_draft_tokens = 0);
 
 [[nodiscard]] std::shared_ptr<TextModelRunner> MakeLagunaRunner(
     std::shared_ptr<models::laguna::Model> model, std::uint32_t max_context);

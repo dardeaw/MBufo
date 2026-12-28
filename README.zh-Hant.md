@@ -41,7 +41,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 | 類別 | 模型（新 → 舊） |
 | --- | --- |
-| **對話／程式／推理** | Neutrino-2 (26B-A5.4B, trellis-packed)<br>Hy4.1-Flash / Hy4-Flash (220B-A12B)<br>Mistral 5 Nano (95B-A7B)<br>Muse Glimmer 1.5 (30B)<br>Qwen4-35B-A3B<br>Swift Qwen4-35B-A3B<br>Agent-Venus (125BA6B / 35BA3B)<br>Inkling-2-Mini (26B-A5.4B)<br>DeepSeek V4.1 / V4 Flash<br>Tiel-Coder / Cyber-Tiel-Coder (35B-A3B)<br>Ornith-1.5-35B-A3B<br>Qwen3.8 Flash-Next (125B-A6B)<br>Qwen3.8 27B<br>Laguna 2.1 (XS / S)<br>Qwen3.6-35B-A3B<br>Gemma 4 (26B-A4B / 12B / E4B / E2B)<br>Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B)<br>GPT-OSS (120B / 20B)<br>Llama-3.1-8B |
+| **對話／程式／推理** | Flint v1.1 (39.8B-A2.5B MoE)<br>Neutrino-2 (26B-A5.4B, trellis-packed)<br>Hy4.1-Flash / Hy4-Flash (220B-A12B)<br>Mistral 5 Nano (95B-A7B)<br>Muse Glimmer 1.5 (30B)<br>Qwen4-35B-A3B<br>Swift Qwen4-35B-A3B<br>Agent-Venus (125BA6B / 35BA3B)<br>Inkling-2-Mini (26B-A5.4B)<br>DeepSeek V4.1 / V4 Flash<br>Tiel-Coder / Cyber-Tiel-Coder (35B-A3B)<br>Ornith-1.5-35B-A3B<br>Qwen3.8 Flash-Next (125B-A6B)<br>Qwen3.8 27B<br>Laguna 2.1 (XS / S)<br>Qwen3.6-35B-A3B<br>Gemma 4 (26B-A4B / 12B / E4B / E2B)<br>Qwen3.5 (35B-A3B / 9B / 4B / 2B / 0.8B)<br>GPT-OSS (120B / 20B)<br>Llama-3.1-8B |
 | **視覺（VLM）** | LFM3-VL-2B *(GGUF + mmproj)* |
 | **向量嵌入與重排** | EmbeddingGemma 2<br>Qwen3-Embedding 0.6B<br>Qwen3-Reranker 0.6B<br>bge-reranker-v2-m3<br>bge-m3 |
 | **圖像／影音／音樂** | Qwen-Image-2.1<br>YuE2-3B<br>MiniMax H3 |
@@ -72,25 +72,27 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 ### Prefill 吞吐量（tok/s，越高越好）
 
-| Token 規模 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 564 | 1733 | 1719 | 3050.8 | **3074.0** | 2040 | 886 | 550 | 2091 |
-| **8K** | 582 | 1708 | 1678 | **3082.4** | 3066.7 | 1982 | 950 | 565 | 1820 |
-| **32K** | 529 | 1679 | 1672 | **2949.8** | 2936.6 | 2012 | 934 | 551 | 1779 |
-| **64K** | 476 | 1643 | 1637 | **2848.3** | 2847.3 | 2147 | 898 | 512 | 1630 |
-| **128K** | 391 | 1585 | 1587 | **2734.6** | 2732.4 | 2079 | 842 | 459 | 1333 |
-| **250K** | — | 1512 | 1518 | 2598.2 | **2598.9** | 1957 | 762 | 361 | 1019 |
+| Token 規模 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 564 | 1733 | 1719 | 3050.8 | 3074.0 | **3393** | 2040 | 886 | 550 | 2091 |
+| **8K** | 582 | 1708 | 1678 | 3082.4 | 3066.7 | **3351** | 1982 | 950 | 565 | 1820 |
+| **32K** | 529 | 1679 | 1672 | **2949.8** | 2936.6 | 2666 | 2012 | 934 | 551 | 1779 |
+| **64K** | 476 | 1643 | 1637 | **2848.3** | 2847.3 | 2026 | 2147 | 898 | 512 | 1630 |
+| **128K** | 391 | 1585 | 1587 | **2734.6** | 2732.4 | 1353 | 2079 | 842 | 459 | 1333 |
+| **250K** | — | 1512 | 1518 | 2598.2 | **2598.9** | 827 | 1957 | 762 | 361 | 1019 |
 
 
 ### Decode 速度（tok/s，開啟投機解碼）
 
-| 測試場景 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 散文生成 (temp 0.4) | 21.5 | 54.4 | 52.1 | **87.1** | 81.0 | 37.0* | 21.1 | 18.6 | 32.6 |
-| 費氏數列生成 (temp 0.4) | 50.6 | 59.2 | 56.0 | 102.5 | **105.0** | 37.0* | 48.2 | 68.2 | 45.6 |
-| JSON 結構生成 (temp 0) | 42.0 | 63.6 | 64.2 | 105.7 | **110.0** | 78.5 | 26.2 | 54.6 | 51.5 |
-| 程式碼貪婪生成 /128 (temp 0) | 52.6 | 50.6 | 52.7 | **116.8** | 103.8 | 72.9 | 50.1 | 33.3 | 47.6 |
-| 重複文本生成 /256 (temp 0) | 54.2 | 78.0 | 81.7 | 69.1 | **218.5** | 67.3 | 57.4 | 42.3 | 63.5 |
+| 測試場景 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 散文生成 (temp 0.4) | 21.5 | 54.4 | 52.1 | **87.1** | 81.0 | 62.9* | 37.0* | 21.1 | 18.6 | 32.6 |
+| 費氏數列生成 (temp 0.4) | 50.6 | 59.2 | 56.0 | 102.5 | 105.0 | **110.3** | 37.0* | 48.2 | 68.2 | 45.6 |
+| JSON 結構生成 (temp 0) | 42.0 | 63.6 | 64.2 | 105.7 | 110.0 | **124.7** | 78.5 | 26.2 | 54.6 | 51.5 |
+| 程式碼貪婪生成 /128 (temp 0) | 52.6 | 50.6 | 52.7 | **116.8** | 103.8 | 86.7 | 72.9 | 50.1 | 33.3 | 47.6 |
+| 重複文本生成 /256 (temp 0) | 54.2 | 78.0 | 81.7 | 69.1 | **218.5** | 70.6 | 67.3 | 57.4 | 42.3 | 63.5 |
+
+*Flint v1.1（`UD-Q4_K_XL` + DFlash2 `k=7`，一般解碼 65.9–66.9 tok/s）：`v2fast_bench.py` 以伺服器預設 temp 0 執行（已修正 `lane.start_pos = L` 對齊）；詳見 [docs/models/flint-v1.1/BENCHMARKS.md](docs/models/flint-v1.1/BENCHMARKS.md)。
 
 27B 與 Muse Glimmer 1.5 的解碼一律用模型官方預設取樣（temp 1.0），不是表中左欄標的溫度。Inkling-2-Mini 預設使用 Eagle3 草稿；思考模式固定開啟，解碼速度包含思考 token。
 
@@ -102,12 +104,12 @@ Mistral 5 Nano（MXFP4_MOE、MTP 開啟、`-c 262144`）：預填在 2K–246K �
 
 ### 併發總吞吐（tok/s，草稿開啟）
 
-| 同時請求數 | Qwen4-35B Q4_K_M | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
-|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1** | 123.1 | 68.6 | 29.3 | 48.1 | 64.0 | 46.3 | 34.6 |
-| **2** | 138.7 | 102.2 | 36.7 | 65.3 | 83.3 | 52.2 | 45.1 |
-| **4** | 167.4 | 121.8 | 53.4 | 84.8 | 99.5 | 64.1 | 62.6 |
-| **8** | 191.9 | 152.1 | 64.2 | 91.1 | 112.5 | 104.8 | 79.0 |
+| 同時請求數 | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **1** | 123.1 | 113.5 | 68.6 | 29.3 | 48.1 | 64.0 | 46.3 | 34.6 |
+| **2** | 138.7 | 129.4 | 102.2 | 36.7 | 65.3 | 83.3 | 52.2 | 45.1 |
+| **4** | 167.4 | 180.1 | 121.8 | 53.4 | 84.8 | 99.5 | 64.1 | 62.6 |
+| **8** | 191.9 | 218.0 | 152.1 | 64.2 | 91.1 | 112.5 | 104.8 | 79.0 |
 
 所有請求合計的輸出速度，每個回覆 256 token，題目為先抄寫程式碼再寫文章（`tools/bench/serving_bench.py throughput`）。
 

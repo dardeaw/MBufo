@@ -121,6 +121,25 @@
       "meets_kv_baseline": true
     },
     {
+      "engine": "flint",
+      "arch": "flint",
+      "geometry_kinds": [
+        "softmax-gqa"
+      ],
+      "decode_origin": "core",
+      "prefill_origin": "core",
+      "split_k_origin": "core",
+      "kv_native_modes": [
+        "f16",
+        "q8",
+        "k8v4",
+        "k4v8",
+        "q4"
+      ],
+      "kv_default_fallback": "k8v4",
+      "meets_kv_baseline": true
+    },
+    {
       "engine": "laguna",
       "arch": "laguna",
       "geometry_kinds": [

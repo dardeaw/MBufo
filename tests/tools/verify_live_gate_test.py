@@ -248,7 +248,11 @@ class VerifyLiveGateTests(unittest.TestCase):
         report = run_live_gate(FakeClient(speculative_mode="mtp", draft_tokens=0), "demo-model")
         self.assertFalse(report.passed)
         failed = [r for r in report.results if r.status == "FAIL"]
-        self.assertEqual([r.suite for r in failed], ["draft"])
+        self.assertEqual(
+            [r.name for r in failed],
+            ["speculative_execution", "concurrent_draft_execution"],
+        )
+        self.assertTrue(all(r.suite == "draft" for r in failed))
 
     def test_cache_gate_fails_when_no_reuse(self) -> None:
         report = run_live_gate(FakeClient(cached_tokens=0), "demo-model", suites=("discovery", "cache"))

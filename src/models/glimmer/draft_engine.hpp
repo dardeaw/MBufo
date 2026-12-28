@@ -134,6 +134,17 @@ class DraftSession final {
   [[nodiscard]] bool PrimeRows(std::span<const float> feats, std::uint32_t n,
                                std::uint32_t start_pos,
                                std::string* error_msg = nullptr);
+  /// One session's committed fused-feature rows in a joint prime pass.
+  struct PrimeLane {
+    DraftSession* session{nullptr};
+    std::span<const float> feats;  ///< [count][feat_width]
+    std::uint32_t count{0};
+    std::uint32_t start_pos{0};
+  };
+  /// Fuses and injects multiple lanes' committed rows in one shared pass over
+  /// fc/wk/wv with a single stream synchronization.
+  [[nodiscard]] static bool PrimeRowsBatch(std::span<const PrimeLane> lanes,
+                                           std::string* error_msg = nullptr);
   /// One session's block [anchor, <mask> * count] of a joint proposal.
   struct BlockLane {
     DraftSession* session{nullptr};

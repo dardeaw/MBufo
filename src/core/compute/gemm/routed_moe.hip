@@ -947,7 +947,7 @@ __launch_bounds__(256) __global__
   // One wave writes a complete 128-byte line of F16 output. Padding the
   // shared row by two floats also makes the accumulator scatter conflict-free.
   // Narrow buckets keep the lighter wave-local epilogue below.
-  if constexpr (BN >= 48) {
+  if constexpr (!kPair && BN >= 48) {
     static_assert(kLdsBytes >= 16 * (BM + 2) * sizeof(float));
     if (out_half != nullptr) {
       constexpr unsigned stride = BM + 2;
@@ -1105,7 +1105,7 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
   const dim3 grid(static_cast<unsigned int>((m + kBM - 1) / kBM), n_tiles);
   switch (type) {
     case WeightType::kQ4_K:
-      if constexpr (BN > 48) {
+      if constexpr (BN > 64) {
         return false;
       } else {
         hipLaunchKernelGGL(
@@ -1145,7 +1145,7 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
           rows_out, swiglu_gate, out, out_half, m, k, nullptr, d_n_tiles);
       return true;
     case WeightType::kQ5_K:
-      if constexpr (BN > 48) {
+      if constexpr (BN > 64) {
         return false;
       } else {
         hipLaunchKernelGGL(
@@ -1223,6 +1223,45 @@ bool RoutedF16Gemm(const void* w, WeightType type, const __half* x,
     default:
       return false;
   }
+}
+
+
+bool RoutedF16PairGemm(const void* w_gate, const void* w_up, WeightType type,
+                       const __half* x, const std::int32_t* tiles,
+                       std::uint32_t n_tiles, std::uint32_t tile_rows,
+                       const std::int32_t* pad_bounds,
+                       const std::int32_t* rows_in,
+                       const std::int32_t* rows_out, __half* out_half,
+                       std::size_t m, std::size_t k, hipStream_t stream,
+                       const std::uint32_t* d_n_tiles) {
+  if (type != WeightType::kQ4_K || w_gate == nullptr || w_up == nullptr ||
+      x == nullptr || out_half == nullptr || m == 0 || m % 64 != 0 ||
+      k == 0 || k % 256 != 0 || n_tiles == 0) {
+    return false;
+  }
+  const dim3 grid(static_cast<unsigned int>(m / 64), n_tiles);
+  if (tile_rows == 16) {
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel<WeightType::kQ4_K, 128, 16, 2, true>), grid,
+        dim3(kThreads), 0, stream, w_gate, x, tiles, pad_bounds, rows_in,
+        rows_out, nullptr, nullptr, out_half, m, k, w_up, d_n_tiles);
+    return true;
+  }
+  if (tile_rows == 48) {
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel<WeightType::kQ4_K, 128, 48, 2, true>), grid,
+        dim3(kThreads), 0, stream, w_gate, x, tiles, pad_bounds, rows_in,
+        rows_out, nullptr, nullptr, out_half, m, k, w_up, d_n_tiles);
+    return true;
+  }
+  if (tile_rows == 64) {
+    hipLaunchKernelGGL(
+        (RoutedF16GEMMKernel<WeightType::kQ4_K, 128, 64, 2, true>), grid,
+        dim3(kThreads), 0, stream, w_gate, x, tiles, pad_bounds, rows_in,
+        rows_out, nullptr, nullptr, out_half, m, k, w_up, d_n_tiles);
+    return true;
+  }
+  return false;
 }
 
 

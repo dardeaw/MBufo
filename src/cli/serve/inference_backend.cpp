@@ -63,6 +63,8 @@
 #include "src/models/gptoss/engine.hpp"
 #include "src/models/lfm3/engine.hpp"
 #include "src/models/llama/engine.hpp"
+#include "src/models/flint/contract_descriptors.hpp"
+#include "src/models/flint/engine.hpp"
 #include "src/models/laguna/engine.hpp"
 #include "src/models/inkling/engine.hpp"
 #include "src/models/deepseek41flash/continuation_adapter.hpp"
@@ -307,6 +309,7 @@ struct InferenceBackend::Impl {
   static bool LoadBertArch(ArchLoadContext& ctx);
   static bool LoadNemoChonkArch(ArchLoadContext& ctx);
   static bool LoadGlimmerArch(ArchLoadContext& ctx);
+  static bool LoadFlintArch(ArchLoadContext& ctx);
   static bool LoadLagunaArch(ArchLoadContext& ctx);
   static bool LoadInkling2Arch(ArchLoadContext& ctx);
   static bool LoadLlamaArch(ArchLoadContext& ctx);
@@ -1271,6 +1274,50 @@ bool InferenceBackend::Impl::LoadGlimmerArch(ArchLoadContext& ctx) {
       ctx.vision_model_path);
 }
 
+bool InferenceBackend::Impl::LoadFlintArch(ArchLoadContext& ctx) {
+  std::string resolved_kv;
+  core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
+  if (!ResolveArchKv(ctx, models::flint::DescribeKvSupport(), &resolved_kv,
+                     /*pass_q8_for_4bit=*/true, &effective_kv)) {
+    return false;
+  }
+  if (!ctx.vision_model_path.empty()) {
+    SetError(ctx.error, "Flint HTTP models do not support --mmproj");
+    return false;
+  }
+  if (ctx.speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      ctx.speculative_config.backend != TextSpeculativeBackend::kDFlash) {
+    SetError(ctx.error,
+             "Flint HTTP models support only DFlash speculative decoding "
+             "(pass --speculative off or --speculative dflash --dflash-model)");
+    return false;
+  }
+  if (ctx.Cancelled()) {
+    SetError(ctx.error, "load cancelled");
+    return false;
+  }
+  auto model = models::flint::Model::Load(
+      ctx.model_path,
+      models::flint::ModelOptions{
+          .max_context = ctx.max_context,
+          .kv_cache_quant = resolved_kv,
+          .kv_key_4bit = (effective_kv == core::engine::KvMode::kK4V8 ||
+                          effective_kv == core::engine::KvMode::kQ4),
+          .kv_value_4bit = (effective_kv == core::engine::KvMode::kK8V4 ||
+                            effective_kv == core::engine::KvMode::kQ4),
+          .load_cancel = ctx.load_cancel,
+      },
+      &ctx.load_error);
+  if (model == nullptr) {
+    SetError(ctx.error, "Failed to create Flint model: " + ctx.load_error);
+    return false;
+  }
+  return ctx.backend.load(
+      std::move(model), ctx.error, ctx.max_context, ctx.session_count,
+      ctx.prefill_policy, ctx.scheduler_policy, ctx.speculative_config,
+      std::move(ctx.resolved_disk_cache_config), ctx.ram_cache_config);
+}
+
 bool InferenceBackend::Impl::LoadLagunaArch(ArchLoadContext& ctx) {
   std::string resolved_kv;
   core::engine::KvMode effective_kv = core::engine::KvMode::kF16;
@@ -1580,6 +1627,7 @@ const InferenceBackend::Impl::ArchSpec* InferenceBackend::Impl::FindArchSpec(
       {"gemma4", false, false, &LoadGemma4Arch},
       {"gpt-oss", false, false, &LoadGptOssArch},
       {"inkling2", false, false, &LoadInkling2Arch},
+      {"flint", false, false, &LoadFlintArch},
       {"laguna", false, false, &LoadLagunaArch},
       {"lfm3", false, false, &LoadLfm3Arch},
       {"llama", false, false, &LoadLlamaArch},
@@ -2432,6 +2480,91 @@ bool InferenceBackend::load(
         scheduler_policy, std::nullopt, ram_cache_config, error);
   } catch (const std::exception& exception) {
     SetError(error, exception.what());
+    return false;
+  }
+}
+
+bool InferenceBackend::load(
+    std::shared_ptr<models::flint::Model> model, std::string* error,
+    std::uint32_t max_context, std::size_t session_count,
+    TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    TextSpeculativeConfig speculative_config,
+    TextDiskCacheConfig disk_cache_config,
+    TextRunnerRamCacheOptions ram_cache_config) {
+  if (model == nullptr) {
+    SetError(error, "Flint model must not be null");
+    return false;
+  }
+  if (max_context == 0) max_context = model->MaxContext();
+  if (session_count == 0) {
+    SetError(error, "HTTP session count must be at least one");
+    return false;
+  }
+  if (max_context == 0 || max_context > model->MaxContext()) {
+    SetError(error, "HTTP context exceeds the loaded Flint model context");
+    return false;
+  }
+  std::shared_ptr<models::glimmer::draft::DraftModel> draft_model;
+  std::uint32_t max_draft_tokens = 0;
+  if (speculative_config.backend == TextSpeculativeBackend::kDFlash) {
+    if (speculative_config.draft_model_path.empty()) {
+      SetError(error, "Flint DFlash speculative decoding requires --dflash-model");
+      return false;
+    }
+    models::glimmer::draft::DraftModelOptions draft_opts;
+    draft_opts.max_context = max_context;
+    std::string draft_error;
+    draft_model = models::glimmer::draft::DraftModel::Load(
+        speculative_config.draft_model_path, draft_opts, {}, &draft_error);
+    if (draft_model == nullptr) {
+      SetError(error, "Failed to load Flint DFlash draft: " + draft_error);
+      return false;
+    }
+    const auto& fw = model->weights();
+    const auto& tc = fw.config;
+    if (tc.hidden_size != draft_model->HiddenSize()) {
+      SetError(error, "Flint DFlash hidden size mismatch");
+      return false;
+    }
+    if (draft_model->MaskTokenId() == 0 ||
+        draft_model->MaskTokenId() >= tc.vocab_size) {
+      SetError(error, "Flint DFlash mask token id is invalid");
+      return false;
+    }
+    models::glimmer::draft::TargetHead head;
+    head.output.data = fw.output.data;
+    head.output.device = fw.output.device;
+    head.output.size_bytes = fw.output.size_bytes;
+    head.output.type = fw.output.type;
+    head.output.cols = fw.output.cols;
+    head.output.rows = fw.output.rows;
+    head.logit_scale = 1.0F;
+    head.final_logit_softcapping = 0.0F;
+    head.vocab_size = tc.vocab_size;
+    draft_model->SetTargetHead(head);
+    models::glimmer::draft::TargetEmbed embed;
+    embed.device = fw.token_embd.device;
+    embed.type = fw.token_embd.type;
+    draft_model->SetTargetEmbed(embed);
+    max_draft_tokens = speculative_config.max_draft_tokens;
+  } else if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
+    SetError(error, "Flint HTTP models support only DFlash speculative decoding");
+    return false;
+  }
+  try {
+    auto new_state = std::make_shared<Impl::State>();
+    new_state->sampling_defaults.model = sampling::TextModelPreset::kUnspecified;
+    new_state->sampling_defaults.supplied = {};
+    new_state->supports_images = false;
+    std::shared_ptr<void> shared_alias = draft_model;
+    auto runner = MakeFlintRunner(std::move(model), max_context, shared_alias,
+                                  max_draft_tokens);
+    new_state->max_context = max_context;
+    return impl_->PublishLoadedTextRunner(
+        std::move(new_state), std::move(runner), session_count, prefill_policy,
+        scheduler_policy, std::nullopt, ram_cache_config, error);
+  } catch (const std::exception& e) {
+    SetError(error, std::string("Failed to initialize Flint runner: ") + e.what());
     return false;
   }
 }

@@ -555,6 +555,7 @@ add_subdirectory(src/models/embeddinggemma2)
 add_subdirectory(src/models/bge_reranker)
 add_subdirectory(src/models/qwen_reranker)
 add_subdirectory(src/models/llama)
+add_subdirectory(src/models/flint)
 add_subdirectory(src/models/laguna)
 add_subdirectory(src/models/inkling)
 add_subdirectory(src/models/glimmer)
@@ -721,7 +722,7 @@ add_library(mbufo_llm_cli STATIC
   src/cli/prompt/prompt.cpp)
 target_link_libraries(mbufo_llm_cli PUBLIC mbufo_core mbufo_qwen38_flash_next)
 if(ENGINE_ENABLE_HIP)
-  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_hy4_flash mbufo_gemma4 mbufo_llama mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
+  target_link_libraries(mbufo_llm_cli PUBLIC mbufo_deepseek_v4_flash mbufo_deepseek41flash mbufo_hy4_flash mbufo_gemma4 mbufo_llama mbufo_flint mbufo_laguna mbufo_inkling mbufo_glimmer mbufo_nemochonk mbufo_gptoss mbufo_lfm3)
 endif()
 
 add_library(mbufo_logging STATIC src/cli/serve/logging.cpp src/cli/serve/trace.cpp)
@@ -826,6 +827,7 @@ add_executable(mbufo
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/hy4_flash_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/flash_next_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/gptoss_runner.cpp>
+  $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/flint_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/laguna_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/inkling_runner.cpp>
   $<$<BOOL:${ENGINE_ENABLE_HIP}>:src/cli/serve/runners/llama_runner.cpp>
@@ -859,6 +861,7 @@ if (ENGINE_ENABLE_HIP)
     src/cli/serve/runners/hy4_flash_runner.cpp
     src/cli/serve/runners/flash_next_runner.cpp
     src/cli/serve/runners/gptoss_runner.cpp
+    src/cli/serve/runners/flint_runner.cpp
     src/cli/serve/runners/laguna_runner.cpp
     src/cli/serve/runners/inkling_runner.cpp
     src/cli/serve/runners/llama_runner.cpp

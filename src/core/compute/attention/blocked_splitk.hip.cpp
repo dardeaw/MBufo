@@ -720,7 +720,8 @@ template <std::uint32_t kD, std::uint32_t kQ>
 __launch_bounds__(32 * kMwWaves) __global__ void AttentionBlockedSinkRowChunkKernel(
     const float* __restrict__ q, const std::uint8_t* __restrict__ k_cache, const std::uint8_t* __restrict__ v_cache,
     const float* __restrict__ sinks, float* __restrict__ partials, std::uint32_t start_pos, std::uint32_t heads,
-    std::uint32_t kv_heads, std::uint32_t window, float score_scale, std::uint32_t splits, std::uint32_t chunk_base) {
+    std::uint32_t kv_heads, std::uint32_t window, float score_scale, std::uint32_t splits, std::uint32_t chunk_base,
+    std::uint32_t key_block_bytes, std::uint32_t value_block_bytes) {
   constexpr std::uint32_t kU = kD / 64, kNB = kD / 32, kBlk = 34;
   constexpr std::uint32_t kDw = kNB * kBlk / 4;
   static_assert(kNB * kBlk % 4 == 0, "a key row of one kv head must be a whole number of dwords");
@@ -735,8 +736,12 @@ __launch_bounds__(32 * kMwWaves) __global__ void AttentionBlockedSinkRowChunkKer
   const std::uint32_t k_beg = k_lo + rel;
   std::uint32_t k_end = k_beg + chunk;
   if (k_end > n_kv) k_end = n_kv;
-  const std::size_t k_stride = static_cast<std::size_t>(kv_heads) * kNB * kBlk;
-  const std::size_t head_off = static_cast<std::size_t>(kvh) * kNB * kBlk;
+  const std::size_t k_row_bytes = static_cast<std::size_t>(kNB) * key_block_bytes;
+  const std::size_t v_row_bytes = static_cast<std::size_t>(kNB) * value_block_bytes;
+  const std::size_t k_stride = static_cast<std::size_t>(kv_heads) * k_row_bytes;
+  const std::size_t v_stride = static_cast<std::size_t>(kv_heads) * v_row_bytes;
+  const std::size_t k_head_off = static_cast<std::size_t>(kvh) * k_row_bytes;
+  const std::size_t v_head_off = static_cast<std::size_t>(kvh) * v_row_bytes;
   const std::size_t h_base = static_cast<std::size_t>(t) * heads + kvh * kQ;
 
   __shared__ __attribute__((aligned(16))) float qsm[kQ][kD];
@@ -773,15 +778,36 @@ __launch_bounds__(32 * kMwWaves) __global__ void AttentionBlockedSinkRowChunkKer
       float dot[kQ];
 #pragma unroll
       for (std::uint32_t hh = 0; hh < kQ; ++hh) dot[hh] = 0.0F;
-      const unsigned* krow = reinterpret_cast<const unsigned*>(k_cache + static_cast<std::size_t>(j) * k_stride + head_off);
-      unsigned w[kDw];
+      const std::uint8_t* kbytes = k_cache + static_cast<std::size_t>(j) * k_stride + k_head_off;
+      if (key_block_bytes == 34) {
+        const unsigned* krow = reinterpret_cast<const unsigned*>(kbytes);
+        unsigned w[kDw];
 #pragma unroll
-      for (std::uint32_t i = 0; i < kDw; ++i) w[i] = krow[i];
-      DotBlock<kQ, 0, kDw, kD>(w, qsm, dot);
-      DotBlock<kQ, 1, kDw, kD>(w, qsm, dot);
-      if constexpr (kNB > 2) {
-        DotBlock<kQ, 2, kDw, kD>(w, qsm, dot);
-        DotBlock<kQ, 3, kDw, kD>(w, qsm, dot);
+        for (std::uint32_t i = 0; i < kDw; ++i) w[i] = krow[i];
+        DotBlock<kQ, 0, kDw, kD>(w, qsm, dot);
+        DotBlock<kQ, 1, kDw, kD>(w, qsm, dot);
+        if constexpr (kNB > 2) {
+          DotBlock<kQ, 2, kDw, kD>(w, qsm, dot);
+          DotBlock<kQ, 3, kDw, kD>(w, qsm, dot);
+        }
+      } else {
+        float kv[32];
+        for (std::uint32_t b = 0; b < kNB; ++b) {
+          DecodeKeyBlock32(kbytes + b * key_block_bytes, key_block_bytes, kv);
+#pragma unroll
+          for (std::uint32_t hh = 0; hh < kQ; ++hh) {
+            float a = dot[hh];
+#pragma unroll
+            for (int e = 0; e < 32; e += 4) {
+              const float4 qq = *reinterpret_cast<const float4*>(&qsm[hh][b * 32 + e]);
+              a = fmaf(qq.x, kv[e], a);
+              a = fmaf(qq.y, kv[e + 1], a);
+              a = fmaf(qq.z, kv[e + 2], a);
+              a = fmaf(qq.w, kv[e + 3], a);
+            }
+            dot[hh] = a;
+          }
+        }
       }
 #pragma unroll
       for (std::uint32_t hh = 0; hh < kQ; ++hh) score[hh] = dot[hh] * score_scale;
@@ -808,9 +834,9 @@ __launch_bounds__(32 * kMwWaves) __global__ void AttentionBlockedSinkRowChunkKer
 #pragma unroll
       for (std::uint32_t k4 = 0; k4 < 4; ++k4) {
         if (jj + k4 < cnt) {
-          const std::uint8_t* vrow = v_cache + static_cast<std::size_t>(base + jj + k4) * k_stride + head_off;
+          const std::uint8_t* vrow = v_cache + static_cast<std::size_t>(base + jj + k4) * v_stride + v_head_off;
 #pragma unroll
-          for (std::uint32_t u = 0; u < kU; ++u) vv[k4][u] = DecodeValuePair(vrow, kBlk, 2 * lane + 64 * u);
+          for (std::uint32_t u = 0; u < kU; ++u) vv[k4][u] = DecodeValuePair(vrow, value_block_bytes, 2 * lane + 64 * u);
         }
       }
 #pragma unroll
@@ -1100,11 +1126,13 @@ template <typename Codec, std::uint32_t kHeadDim>
 bool AttentionBlockedSinkRowChunk(const float* q, const std::uint8_t* k_cache, const std::uint8_t* v_cache, const float* sinks,
                                   float* out, std::uint32_t n_tokens, std::uint32_t start_pos, std::uint32_t heads,
                                   std::uint32_t kv_heads, std::uint32_t d, std::uint32_t window, hipStream_t stream,
-                                  float score_scale, float* partials, std::size_t partials_bytes, std::uint32_t chunk_base) {
+                                  float score_scale, float* partials, std::size_t partials_bytes, std::uint32_t chunk_base,
+                                  std::uint32_t key_block_bytes, std::uint32_t value_block_bytes) {
   static_assert(kHeadDim == 64 || kHeadDim == 128, "sink row-chunk decode is d=64/128 only");
   if (kHeadDim != d || heads == 0 || kv_heads == 0 || heads % kv_heads != 0 || n_tokens == 0 ||
       n_tokens > kBlockedSplitKMaxTokens || q == nullptr || k_cache == nullptr || v_cache == nullptr || out == nullptr ||
-      partials == nullptr || chunk_base < 32 || chunk_base % 32 != 0) {
+      partials == nullptr || chunk_base < 32 || chunk_base % 32 != 0 ||
+      (key_block_bytes != 34 && key_block_bytes != 18) || (value_block_bytes != 34 && value_block_bytes != 18)) {
     return false;
   }
   const std::uint32_t qpg = heads / kv_heads;
@@ -1122,7 +1150,7 @@ bool AttentionBlockedSinkRowChunk(const float* q, const std::uint8_t* k_cache, c
   case Q:                                                                                                                \
     hipLaunchKernelGGL((AttentionBlockedSinkRowChunkKernel<kHeadDim, Q>), dim3(kv_heads, n_tokens, splits),            \
                        dim3(32 * kMwWaves), 0, stream, q, k_cache, v_cache, sinks, partials, start_pos, heads, kv_heads, \
-                       window, score_scale, splits, chunk_base);                                                         \
+                       window, score_scale, splits, chunk_base, key_block_bytes, value_block_bytes);                     \
     break;
   switch (qpg) {
     MBUFO_SINK_CASE(1)
@@ -1141,11 +1169,11 @@ bool AttentionBlockedSinkRowChunk(const float* q, const std::uint8_t* k_cache, c
 template bool AttentionBlockedSinkRowChunk<KvCodecQ8, 64>(const float*, const std::uint8_t*, const std::uint8_t*,
                                                           const float*, float*, std::uint32_t, std::uint32_t, std::uint32_t,
                                                           std::uint32_t, std::uint32_t, std::uint32_t, hipStream_t, float,
-                                                          float*, std::size_t, std::uint32_t);
+                                                          float*, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t);
 template bool AttentionBlockedSinkRowChunk<KvCodecQ8, 128>(const float*, const std::uint8_t*, const std::uint8_t*,
                                                            const float*, float*, std::uint32_t, std::uint32_t, std::uint32_t,
                                                            std::uint32_t, std::uint32_t, std::uint32_t, hipStream_t, float,
-                                                           float*, std::size_t, std::uint32_t);
+                                                           float*, std::size_t, std::uint32_t, std::uint32_t, std::uint32_t);
 
 template bool AttentionBlockedSplitK<KvCodecQ8, 256>(
     const float*, const std::uint8_t*, const std::uint8_t*, float*,
