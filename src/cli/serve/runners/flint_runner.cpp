@@ -399,7 +399,7 @@ class FlintTextRunner final : public HipTextModelRunner {
 
   [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
       const override {
-    return sampling::JsonConstraint::ToolFormat::kJson;
+    return sampling::JsonConstraint::ToolFormat::kFlint;
   }
 
   [[nodiscard]] bool UsesComponentCache() const override { return true; }
@@ -702,6 +702,15 @@ class FlintTextRunner final : public HipTextModelRunner {
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& st = RequireFlintState(state);
+    if (st.speculative_pending()) {
+      std::string err;
+      if (!st.session().Evaluate(st.pending_token(), &err)) {
+        throw std::runtime_error("Flint flush pending failed: " + err);
+      }
+      st.set_speculative_pending(false);
+      st.set_draft_primed(false);
+      st.set_position(st.session().Length());
+    }
     if (st.position() >= max_context_) {
       return {.stop = true, .piece = {}};
     }
@@ -997,6 +1006,9 @@ class FlintTextRunner final : public HipTextModelRunner {
       tokens.reserve(advances.size());
       for (const auto& adv : advances) {
         auto& st = RequireFlintState(adv.state.get());
+        if (st.speculative_pending()) {
+          return core::engine::BatchExecStatus::kRefused;
+        }
         sessions.push_back(&st.session());
         tokens.push_back(static_cast<std::int32_t>(adv.token));
       }
@@ -1044,7 +1056,11 @@ class FlintTextRunner final : public HipTextModelRunner {
       sessions.reserve(advances.size());
       tokens.reserve(advances.size());
       for (const auto& adv : advances) {
-        sessions.push_back(&RequireFlintState(adv.state.get()).session());
+        auto& ast = RequireFlintState(adv.state.get());
+        if (ast.speculative_pending()) {
+          return core::engine::BatchExecStatus::kRefused;
+        }
+        sessions.push_back(&ast.session());
         tokens.push_back(static_cast<std::int32_t>(adv.token));
       }
       const auto prefix = ToEngineTokens(prompt.first(offset + chunk_len));

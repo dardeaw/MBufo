@@ -406,6 +406,154 @@ bool FlashSinkPrefill(const float* q, const __half* k_cache,
   return true;
 }
 
+// Coalesced multi-token verify split kernel (d == 128, 2 <= n_tokens <= 8).
+// 4 warps/block (128 threads) share one 16-key K/V tile in LDS (8 KB total),
+// loaded ONCE from DRAM with coalesced uint4 reads for all n_tokens Q rows.
+// Each warp serves at most 2 tokens (low VGPRs, high occupancy on gfx1151).
+template <std::uint32_t kRowsPerWarp>
+__global__ void __launch_bounds__(128) FlashSinkVerifySplitKernel128(
+    const float* __restrict__ q, const __half* __restrict__ k_cache,
+    const __half* __restrict__ v_cache, float* __restrict__ partials,
+    const float* __restrict__ sinks, std::uint32_t start_pos,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t splits, std::uint32_t chunk, std::uint32_t window,
+    float score_scale) {
+  constexpr std::uint32_t kD = 128;
+  constexpr std::uint32_t kTile = 16;
+  const std::uint32_t h = blockIdx.x;
+  const std::uint32_t s = blockIdx.y;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t warp = tid >> 5;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t kvh = h / (heads / kv_heads);
+
+  const std::uint32_t last_n_kv = start_pos + n_tokens;
+  const std::uint32_t g_k0 =
+      (window != 0 && last_n_kv > window) ? (last_n_kv - window) : 0;
+  const std::uint32_t my_lo = g_k0 + s * chunk;
+  std::uint32_t my_hi = my_lo + chunk;
+  if (my_hi > last_n_kv) my_hi = last_n_kv;
+  if (my_lo >= my_hi) {
+    for (std::uint32_t rw = 0; rw < kRowsPerWarp; ++rw) {
+      const std::uint32_t t = warp + rw * 4u;
+      if (t >= n_tokens) continue;
+      float* dst = partials +
+                   ((static_cast<std::size_t>(t) * heads + h) * splits + s) *
+                       (kD + 2);
+      if (lane == 0) {
+        dst[0] = -INFINITY;
+        dst[1] = 0.0f;
+      }
+      *reinterpret_cast<float4*>(dst + 2 + lane * 4u) =
+          make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    return;
+  }
+
+  float4 qv[kRowsPerWarp];
+  float m[kRowsPerWarp];
+  float l[kRowsPerWarp];
+  float4 acc[kRowsPerWarp];
+  std::uint32_t k0[kRowsPerWarp];
+  std::uint32_t k_end[kRowsPerWarp];
+  const bool has_sink = (s == 0) && (sinks != nullptr);
+  const float sink_val = has_sink ? sinks[h] : -INFINITY;
+#pragma unroll
+  for (std::uint32_t rw = 0; rw < kRowsPerWarp; ++rw) {
+    const std::uint32_t t = warp + rw * 4u;
+    if (t < n_tokens) {
+      qv[rw] = *reinterpret_cast<const float4*>(
+          q + (static_cast<std::size_t>(t) * heads + h) * kD + lane * 4u);
+      const std::uint32_t nkv = start_pos + t + 1u;
+      k_end[rw] = nkv;
+      k0[rw] = (window != 0 && nkv > window) ? (nkv - window) : 0u;
+    } else {
+      qv[rw] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      k_end[rw] = 0u;
+      k0[rw] = 1u;
+    }
+    m[rw] = sink_val;
+    l[rw] = has_sink ? 1.0f : 0.0f;
+    acc[rw] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+
+  __shared__ __attribute__((aligned(16))) __half s_k[kTile][kD];
+  __shared__ __attribute__((aligned(16))) __half s_v[kTile][kD];
+  const std::size_t kv_stride = static_cast<std::size_t>(kv_heads) * kD;
+  const std::size_t kv_h_base = static_cast<std::size_t>(kvh) * kD;
+
+  // Each thread loads 2 uint4s (8 halfs each) per tile: tid in [0..127],
+  // 16 uint4s/row -> row = i >> 4, col = (i & 15) * 8.
+  for (std::uint32_t base = my_lo; base < my_hi; base += kTile) {
+    const std::uint32_t cnt =
+        (my_hi - base < kTile) ? (my_hi - base) : kTile;
+#pragma unroll
+    for (std::uint32_t pass = 0; pass < 2; ++pass) {
+      const std::uint32_t idx = tid + pass * 128u;
+      const std::uint32_t tr = idx >> 4;
+      const std::uint32_t tc = (idx & 15u) << 3;
+      if (tr < cnt) {
+        const std::size_t off =
+            static_cast<std::size_t>(base + tr) * kv_stride + kv_h_base + tc;
+        *reinterpret_cast<uint4*>(&s_k[tr][tc]) =
+            *reinterpret_cast<const uint4*>(k_cache + off);
+        *reinterpret_cast<uint4*>(&s_v[tr][tc]) =
+            *reinterpret_cast<const uint4*>(v_cache + off);
+      }
+    }
+    __syncthreads();
+
+    for (std::uint32_t tr = 0; tr < cnt; ++tr) {
+      const std::uint32_t j = base + tr;
+      const __half2* kh =
+          reinterpret_cast<const __half2*>(&s_k[tr][lane * 4u]);
+      const float2 kf0 = __half22float2(kh[0]);
+      const float2 kf1 = __half22float2(kh[1]);
+      const __half2* vh =
+          reinterpret_cast<const __half2*>(&s_v[tr][lane * 4u]);
+      const float2 vf0 = __half22float2(vh[0]);
+      const float2 vf1 = __half22float2(vh[1]);
+#pragma unroll
+      for (std::uint32_t rw = 0; rw < kRowsPerWarp; ++rw) {
+        const std::uint32_t t = warp + rw * 4u;
+        if (t < n_tokens && j >= k0[rw] && j < k_end[rw]) {
+          float dot = qv[rw].x * kf0.x + qv[rw].y * kf0.y +
+                      qv[rw].z * kf1.x + qv[rw].w * kf1.y;
+          dot = WaveSum(dot) * score_scale;
+          const float m_new = m[rw] > dot ? m[rw] : dot;
+          const float corr = (m[rw] == -INFINITY) ? 0.0f : __expf(m[rw] - m_new);
+          const float w = __expf(dot - m_new);
+          acc[rw].x = fmaf(w, vf0.x, acc[rw].x * corr);
+          acc[rw].y = fmaf(w, vf0.y, acc[rw].y * corr);
+          acc[rw].z = fmaf(w, vf1.x, acc[rw].z * corr);
+          acc[rw].w = fmaf(w, vf1.y, acc[rw].w * corr);
+          l[rw] = l[rw] * corr + w;
+          m[rw] = m_new;
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (std::uint32_t rw = 0; rw < kRowsPerWarp; ++rw) {
+    const std::uint32_t t = warp + rw * 4u;
+    if (t >= n_tokens) continue;
+    const std::uint32_t t_lo = my_lo > k0[rw] ? my_lo : k0[rw];
+    const std::uint32_t t_hi = my_hi < k_end[rw] ? my_hi : k_end[rw];
+    const bool live = t_lo < t_hi;
+    float* dst = partials +
+                 ((static_cast<std::size_t>(t) * heads + h) * splits + s) *
+                     (kD + 2);
+    if (lane == 0) {
+      dst[0] = live ? m[rw] : -INFINITY;
+      dst[1] = live ? l[rw] : 0.0f;
+    }
+    *reinterpret_cast<float4*>(dst + 2 + lane * 4u) =
+        live ? acc[rw] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+}
+
 bool FlashSinkDecode(const float* q, const __half* k_cache,
                      const __half* v_cache, const float* sinks, float* out,
                      std::uint32_t n_tokens, std::uint32_t start_pos,
@@ -425,10 +573,7 @@ bool FlashSinkDecode(const float* q, const __half* k_cache,
     return false;
   }
   // Splits sized so each chunk scans ~32 keys (one lane-per-key tile) of the
-  // longest causal extent, capped at kFlashSinkMaxSplits. One wave per
-  // (head, split) is latency-bound (each tile is load K -> reduce -> load V),
-  // so short contexts want many small blocks in flight rather than one long
-  // serial scan per head.
+  // longest causal extent, capped at kFlashSinkMaxSplits.
   std::uint32_t longest = 0;
   for (std::uint32_t t = 0; t < n_tokens; ++t) {
     const std::uint32_t n_kv = start_pos + t + 1;
@@ -440,8 +585,25 @@ bool FlashSinkDecode(const float* q, const __half* k_cache,
   if (splits < 1) splits = 1;
   if (splits > kFlashSinkMaxSplits) splits = kFlashSinkMaxSplits;
   const std::uint32_t chunk = (longest + splits - 1) / splits;
-  const dim3 grid(heads, n_tokens, splits);
   const dim3 mgrid(heads, n_tokens);
+  if (d == 128 && n_tokens >= 2 && n_tokens <= 8) {
+    const dim3 vgrid(heads, splits);
+    if (n_tokens <= 4) {
+      hipLaunchKernelGGL((FlashSinkVerifySplitKernel128<1>), vgrid, dim3(128),
+                         0, stream, q, k_cache, v_cache, partials, sinks,
+                         start_pos, n_tokens, heads, kv_heads, splits, chunk,
+                         window, score_scale);
+    } else {
+      hipLaunchKernelGGL((FlashSinkVerifySplitKernel128<2>), vgrid, dim3(128),
+                         0, stream, q, k_cache, v_cache, partials, sinks,
+                         start_pos, n_tokens, heads, kv_heads, splits, chunk,
+                         window, score_scale);
+    }
+    hipLaunchKernelGGL((FlashSinkMergeKernel<128>), mgrid, dim3(128), 0, stream,
+                       partials, out, n_tokens, heads, splits);
+    return true;
+  }
+  const dim3 grid(heads, n_tokens, splits);
   if (d == 64) {
     hipLaunchKernelGGL((FlashSinkSplitKernel<64>), grid, dim3(kThreadsSplit), 0,
                        stream, q, k_cache, v_cache, partials, sinks, start_pos,

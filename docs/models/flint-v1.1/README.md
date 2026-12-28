@@ -42,10 +42,9 @@ Place target and draft files under your local models directory (for example
   - Role markers: `<|system|>`, `<|developer|>`, `<|user|>`, `<|assistant|>`,
     `<|observation|>`.
   - Reasoning tags: `<think>` / `</think>` (`ReasoningFamily::kFlint`).
-  - Tool parsing: XML `<tool_call>...<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`
-    via `ParseFlintCalls`. Note: `ToolFormat()` currently returns
-    `JsonConstraint::ToolFormat::kJson`, so constrained decoding emits JSON
-    inside `<tool_call>` tags (tracked in [QUALITY.md](QUALITY.md)).
+  - Tool calls: native XML `<tool_call>...<arg_key>...</arg_key><arg_value>...</arg_value></tool_call>`
+    constraint (`ToolFormat::kFlint`) and parser (`ParseFlintCalls`), verified
+    across `k=4, 5, 7` and `verify_suite.py` (`9/9` tool ladder).
 - **Vision:** Text-only; image requests are rejected cleanly with HTTP `400`.
 - **Speculative Decoding (`--speculative dflash2`):**
   - Uses the shared `mbufo::models::glimmer::draft` DFlash2 implementation
@@ -55,7 +54,9 @@ Place target and draft files under your local models directory (for example
     `mask_token_id = 150019`, 0-based target tap layers `[5, 15, 26, 36, 46]`).
   - Multi-token verify uses unique-expert `Q4_K`/`Q5_K` kernels
     (`MoeVerifyQ4KQ5KUnique`), single-launch `F16AttentionSinkVerify128Kernel`
-    for short/mid contexts, and batched `FlashSinkDecode` for longer contexts.
+    for short/mid contexts, and coalesced 4-warp / 8 KB LDS
+    `FlashSinkVerifySplitKernel128` for longer contexts (`n <= 8` share one K/V
+    read).
 
 ## Launch Examples
 

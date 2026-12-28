@@ -12,6 +12,7 @@ server port (`-c 32768 --sessions 2 --think off`).
 | `python -m unittest tests.tools.contract_audit_test -v` | **PASS** (`6/6 OK`) |
 | `python tools/ci/check-kv-codec.py` | **PASS** (`0` violations, `55` grandfathered hits suppressed) |
 | `python tools/ci/check-docs.py` | **PASS** |
+| `tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder --tool-lengths 0,2048,8192` | **PASS** (`semantic 3/3`, `tools_noop 3/3`, `tool_ladder 9/9`, RAM cache `6/6`, DFlash2 `k=7`, `ToolFormat::kFlint`) |
 
 ## 5-Mode KV Cache Verification Matrix (`spec=off`)
 
@@ -35,25 +36,11 @@ Verified via `python -m mbufo.verify --suites discovery,text,tools,cache,vision,
 
 ## Known Gaps & Caveats
 
-1. **Tool-call constraint vs XML preamble mismatch:**
-   - `FlintTextRunner::ToolFormat()` currently returns
-     `JsonConstraint::ToolFormat::kJson`, forcing JSON (`{"name":...,"arguments":...}`)
-     inside `<tool_call>` tags, whereas `RenderToolPreamble` and
-     `ParseFlintCalls` use XML `<arg_key>/<arg_value>` syntax.
-   - Right after `"}}`, the model assigns low probability to `</tool_call>`
-     (`logprob = -8.22`) versus the 5-token literal sequence `<` `/` `tool`
-     `_call` `>` (`logprob = -8.06`). On `f16` with `k=4` or `k=5`, a small FP
-     difference selects `'<'`, skipping the special closing token and repeating
-     the tool call until `finish=length`. (`k=0,1,2,3,6,7` and `k8v4 k=4` stop
-     cleanly.)
-   - Under `opencode` CLI (~10K-token multi-tool prompt, `f16`, `dflash2 k=7`),
-     this same mismatch leaked literal XML delimiters
-     (`</arg_value><arg_key>...</arg_key></tool_call><tool_call>`) into tool
-     arguments when writing two files back-to-back (`lru_ttl.py` and
-     `test_lru_ttl.py`). When extracted and given the missing `import time`
-     line, the generated Python code itself passed `8/8` `unittest` cases in
-     `0.005s`. Adding an XML `<arg_key>/<arg_value>` constraint format is the
-     proper fix.
+1. **Literal `<think>` block with `--think off`:**
+   - Although `FlintTextRunner::InitialOutputState` returns `kContent` when
+     `reasoning_effort="off"` is requested, `FlintRenderPrompt` does not
+     prefill an empty `<think></think>` block, so the model still emits literal
+     `<think>...</think>` inside `content`.
 2. **Unrotated 4-bit Key precision (`k4v8`, `q4`):**
    - Full-attention NoPE layers suffer digit loss on long-range 10-digit needle
      recall under unrotated 4-bit Keys. Prefer `f16`, `q8`, or `k8v4` for
@@ -72,3 +59,28 @@ Verified via `python -m mbufo.verify --suites discovery,text,tools,cache,vision,
    - `n=1` (`MoeDecode*Fast`) and `n=4/8` (`MoeVerify*Unique`) accumulate in
      different FP orders, so near-tie logits may diverge occasionally on long
      greedy outputs.
+6. **Concurrent multi-token decode serialization:**
+   - Flint does not yet implement `batched_multi_token_decode`, so overlapping
+     requests serialize per-request decode steps cleanly (verified via
+     `serving_bench.py throughput` `C1-C8` with zero HTTP 500 errors).
+
+## Resolved Fixes (Verified Post-Fix)
+
+- **Native XML tool-call constraint (`ToolFormat::kFlint`):**
+  - Replaced `ToolFormat::kJson` with native `<arg_key>/<arg_value>` XML
+    constrained decoding in `json_constraint.{hpp,cpp}`, `chat_generation.cpp`
+    (`ParseStructuredGeneration`), `flint_runner.cpp`, and `contract_audit.py`.
+  - Verified `-0.0` logprobs across `k=4, 5, 7`, `verify_suite.py` `9/9` tool
+    ladder pass, and end-to-end `opencode` CLI multi-file generation
+    (`lru_ttl.py` + `test_lru_ttl.py`: zero XML delimiter leakage, self-verified
+    `9/9` `unittest` pass in `0.206s`).
+- **Concurrent `mixed-w1` / pending-token crash:**
+  - Serialized `StepDecodeBatch` and guarded `TryStepMixed` in
+    `text_generation_scheduler.cpp` when
+    `multi_token_decode && !batched_multi_token_decode`, plus defensive
+    `speculative_pending_` handling in `flint_runner.cpp`. Zero HTTP 500 errors
+    under concurrent `C1-C8` load.
+- **Coalesced `FlashSinkVerifySplitKernel128` attention:**
+  - Added 4-warp / 8 KB LDS multi-token verify kernel (`n <= 8` share one K/V
+    read), cutting ~13.4K round latency from `68.0` to `47.9 ms` (`41.1 tok/s`)
+    and ~21.2K from `86.1` to `53.9 ms` (`42.8 tok/s`).

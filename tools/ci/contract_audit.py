@@ -190,6 +190,7 @@ REGISTERED_TOOL_FORMAT_DIALECTS = {
     "kHarmony": "HarmonyDialect",
     "kLlama": "LlamaDialect",
     "kJson": "JsonDialect",
+    "kFlint": "QwenDialect",
 }
 ALLOWED_DRAFT_BACKEND_CLASSES = (
     # Registered via RegisterDraftBackend() (5):

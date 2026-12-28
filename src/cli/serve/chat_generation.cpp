@@ -110,6 +110,8 @@ ToolMarkerSet ToolMarkers(
   if (*format == Format::kInkling)
     // (Phase 2: served by InklingDialect.)
     return InklingDialectInstance().Markers().openers;
+  if (*format == Format::kFlint)
+    return QwenDialectInstance().Markers().openers;
   // (Phase 2: served by QwenDialect.)
   return QwenDialectInstance().Markers().openers;
 }
@@ -171,6 +173,8 @@ ToolCloserSet ToolClosers(
   if (*format == Format::kInkling)
     // (Phase 2: served by InklingDialect — empty.)
     return InklingDialectInstance().Markers().closers;
+  if (*format == Format::kFlint)
+    return QwenDialectInstance().Markers().closers;
   // (Phase 2: served by QwenDialect.)
   return QwenDialectInstance().Markers().closers;
 }
@@ -3714,9 +3718,22 @@ ParsedGeneration ParseStructuredGeneration(
       ctx.partial = partial;
       ctx.markers = markers;
       ctx.text_from_marker = content;
-      SelectToolDialect(markers, dialect_text, true)
-          .ParseCalls(content, ctx, &call.tool_calls,
-                      tool_only ? &spans : nullptr);
+      if (dialect_text.find("<tool_call>") != std::string_view::npos &&
+          dialect_text.find("<arg_key>") != std::string_view::npos) {
+        std::vector<std::pair<std::size_t, std::size_t>> rel_spans;
+        ParseFlintCalls(dialect_text, tools, &call.tool_calls,
+                        tool_only ? &rel_spans : nullptr, partial);
+        if (tool_only) {
+          const std::size_t base_off =
+              static_cast<std::size_t>(dialect_text.data() - content.data());
+          for (const auto& [b, e] : rel_spans)
+            spans.emplace_back(base_off + b, base_off + e);
+        }
+      } else {
+        SelectToolDialect(markers, dialect_text, true)
+            .ParseCalls(content, ctx, &call.tool_calls,
+                        tool_only ? &spans : nullptr);
+      }
     }
     if (tool_only) {
       std::size_t cursor = 0;

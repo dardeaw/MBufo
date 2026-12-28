@@ -20,6 +20,10 @@ Format: `version.txt` is the version; pushes go to the fork only, never upstream
 ### Fixes
 
 - Fixes `FlintTextRunner::DecodeSpeculativeImpl` EOS truncation off-by-one (`visible = L + 1U + result.selections.size()`) and hardens `ReconcileComponentState` for `speculative_pending_`.
+- Adds native XML tool-call constraint `ToolFormat::kFlint` (`src/core/json_constraint.{hpp,cpp}`, `src/cli/serve/chat_generation.cpp`, `src/cli/serve/runners/flint_runner.cpp`, `tools/ci/contract_audit.py`), fixing XML delimiter leakage and `k=4/5` duplicate tool loops (`verify_suite.py` `9/9` tool ladder and end-to-end `opencode` CLI `9/9` unittest pass).
+- Fixes concurrent `mixed-w1` HTTP 500 (`text runner cannot decode a step with a pending token`) by serializing `StepDecodeBatch` and guarding `TryStepMixed` in `src/cli/serve/text_generation_scheduler.cpp` when `multi_token_decode && !batched_multi_token_decode` (plus defensive `speculative_pending_` guards in `flint_runner.cpp`).
+- Adds coalesced 4-warp / 8 KB LDS `FlashSinkVerifySplitKernel128` (`src/core/compute/attention/flash_sink.hip.cpp`) so `n <= 8` verify tokens share one K/V cache read (`~13.4K`: `68.0 -> 47.9 ms/round`, `~21.2K`: `86.1 -> 53.9 ms/round`).
+- Rewrites `docs/models/flint-v1.1/BENCHMARKS.md` to the standard card format with full `v2fast_bench.py --phase all` (`2K-246K` prefill, 5 decode scenarios plain vs DFlash2), `serving_bench.py throughput` (`C1-C8` plain vs DFlash2), cold load/GTT memory, and `verify_suite.py` results, and adds Flint v1.1 to `docs/BENCHMARKS.md` and `README*.md` performance tables.
 
 ## v1.9.3 (2026-12-27) - hy4_flash prompt cache (13/13 LLM runners) and CI contract gate
 

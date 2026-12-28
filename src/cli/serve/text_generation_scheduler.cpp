@@ -1905,6 +1905,13 @@ struct TextGenerationScheduler::Impl {
       StepDecode(requests.front());
       return;
     }
+    if (multi_token_decode) {
+      for (const auto& request : requests) {
+        if (!IsTerminal(request))
+          StepDecode(request);
+      }
+      return;
+    }
 
     consecutive_active_prefill_chunks = 0;
     struct PreparedRequest {
@@ -2487,6 +2494,8 @@ struct TextGenerationScheduler::Impl {
           (batched_multi_token_decode_max_width == 0 ||
            plan.physical_width <= batched_multi_token_decode_max_width))
         return TryStepMixedMtp(prefilling, decoding, capturing);
+      if (multi_token_decode)
+        return false;
     }
     // Prepare plain decodes (same loop as StepDecodeBatch; sampling runs once
     // and is never redone on fallback).

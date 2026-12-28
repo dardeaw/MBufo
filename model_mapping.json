@@ -1637,7 +1637,7 @@
    ],
    "status": "experimental",
    "default_subdir": "flint-v1.1",
-   "notes": "2 dense + 47 MoE layers (256 experts top-6 + shared), 35 SWA-513/RoPE + 14 Full/NoPE with learned per-head sinks, DFlash2 speculative draft (incoai/Flint-DFlash2-GGUF), XML tool-call parsing (JSON constraint currently active), component prompt cache.",
+   "notes": "2 dense + 47 MoE layers (256 experts top-6 + shared), 35 SWA-513/RoPE + 14 Full/NoPE with learned per-head sinks, DFlash2 speculative draft (incoai/Flint-DFlash2-GGUF), native XML tool-call constraint and parser (ToolFormat::kFlint / ParseFlintCalls), component prompt cache.",
    "certified_quants": [
     "UD-Q4_K_XL"
    ]

@@ -1,62 +1,123 @@
-# Flint v1.1 Benchmarks
+# Flint v1.1 (39.8B-A2.5B) benchmarks
 
-Measured on AMD Strix Halo (`gfx1151`, 120 GiB unified GTT memory, ROCm 7.2.4)
-with `Flint-v1.1-UD-Q4_K_XL.gguf` (23.38 GiB) and optional
-`Flint-DFlash2-Q4_K_M.gguf` (229 MB), `-c 32768`, `--sessions 2`, `--think off`,
-no profiler instrumentation.
+AMD Strix Halo `gfx1151`, 128 GiB unified memory (120 GiB GTT addressable).
+`tools/bench/v2fast_bench.py` for one stream and
+`tools/bench/serving_bench.py throughput` for several. Weights:
+`Flint-v1.1-UD-Q4_K_XL.gguf` (23.38 GiB) with the
+`Flint-DFlash2-Q4_K_M.gguf` (229 MB) drafter (`--draft-tokens 7`),
+`--kv-quant f16`, `--think off`.
 
-## Hardware Ceiling & Load Time
+## llama.cpp comparison
 
-- **Measured DRAM bandwidth ceiling:** `237.5 GB/s` (`lm_head` 326 MB achieves
-  `236.8 GB/s`).
-- **Active decode weight bytes/token (`UD-Q4_K_XL`):** `~2.296 GB`, placing the
-  theoretical single-token AR decode floor at `~9.7 ms/tok` (`~102 tok/s` with
-  zero KV or launch overhead).
-- **Cold server load:** `2.0 s` (`spec=off`), `2.5 s` (with
-  `Flint-DFlash2-Q4_K_M.gguf`; `Q4_K_M` stays packed at 229 MB vs `Q8_0`
-  dequantizing to F16 at ~800 MB).
+Not supported by llama.cpp.
 
-## Baseline (`spec=off`) Across KV Modes
+## Correctness smoke
 
-Measured via `tools.mbufo.verify` follow-up benchmark (~3,200 words / ~6K prompt
-tokens, `max_tokens = 256`, `temperature = 0`):
+| Prompt | UD-Q4_K_XL (DFlash2 k=7) |
+| --- | --- |
+| Capital of France / Japan, one sentence | correct |
+| Python IPv4 validator | valid code |
+| Traditional-Chinese MoE explanation, 3 sentences | correct, 3 sentences |
 
-| KV Mode | 6K Prefill | 6K Decode | Notes |
-| --- | ---: | ---: | --- |
-| `f16` | 3,534–3,679 tok/s | 58.3–59.3 tok/s | `n=2048` single chunk reaches 3,840–3,916 tok/s |
-| `k8v4` | 3,382–3,387 tok/s | 50.0–51.8 tok/s | Default fallback |
-| `k4v8` | — | 53.6 tok/s | Decode from verify run |
-| `q4` | — | 54.3 tok/s | Decode from verify run |
+Note: Flint v1.1 still emits literal `<think>...</think>` inside `content`
+when `--think off` / `reasoning_effort="off"` is requested, because the prompt
+renderer does not prefill an empty `<think></think>` block. Smoke checks ran
+with `max_tokens=1024` so thinking finished cleanly.
 
-Short-prompt baseline (`math512` / `code512`, `f16`, `max_tokens = 512`):
-`66.0–66.9 tok/s` (`~15.1 ms/tok`).
+## Cold load and memory footprint
 
-## DFlash2 Speculative Decoding (`Flint-DFlash2-Q4_K_M.gguf`, `f16`)
+| Config | Engine load | Ready (`/health`) | GTT used delta | RSS |
+| --- | ---: | ---: | ---: | ---: |
+| `--sessions 1 -c 262144` (DFlash2 k=7) | 2.76 s | 3.13 s | 29.77 GiB | 27,102 MiB |
+| `--sessions 8 -c 32768` (DFlash2 k=7) | 3.02 s | 3.39 s | 36.39 GiB | 27,285 MiB |
 
-| Scenario | Config | Decode | Acceptance | Notes |
-| --- | --- | ---: | ---: | --- |
-| `quicksort` (32t burst) | `k=7` | **155.2 tok/s** | 25 / 36 (69.4%) | Single 7/7 round reaches `210 tok/s` |
-| `avl_1024` (1024t) | `spec=off` | 65.3 tok/s | — | Reference (`15.3 ms/tok`) |
-| `avl_1024` (1024t) | `k=3` | **79.7 tok/s** | 590 / 1,297 (45.5%) | `2.36` emit/round, `29.7 ms/round` |
-| `avl_1024` (1024t) | `k=7` | **83.6 tok/s** | 700 / 2,252 (31.1%) | `3.17` emit/round, `37.9 ms/round` |
-| `math_512` (512t) | `spec=off` | 66.0 tok/s | — | Reference |
-| `math_512` (512t) | `k=3` | 66.5 tok/s | — | `30.4 ms/round` |
-| `math_512` (512t) | `k=4` | **72.2 tok/s** | 291 / 875 (33.3%) | `2.33` emit/round, `32.2 ms/round` |
-| `math_512` (512t) | `k=7` | **74.8 tok/s** | 330 / 1,260 (26.2%) | Smoke run |
-| `code_512` (512t) | `spec=off` | 66.1 tok/s | — | Reference |
-| `code_512` (512t) | `k=4` | 62.7 tok/s | 256 / 1,016 (25.2%) | Low acceptance falls below AR baseline |
-| `code_512` (512t) | `k=7` | 60.5 tok/s | 284 / 1,583 (17.9%) | Smoke run (`k8v4`: `47.9 tok/s`, 275 / 1,637) |
+## Single-stream cold prefill, 2K to 246K (`v2fast_bench.py`, `-c 262144`, `--sessions 1`)
 
-### Per-Stage Verify Profile (`n = 8`, `Q4_K_M`)
+Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
+`prompt_tokens_per_second`, one request per rung:
 
-| Stage | Latency / round | Notes |
-| --- | ---: | --- |
-| Draft (`Q4_K_M`, 5L) | 3.71–3.82 ms | Down from `10.4 ms` on `Q8_0` |
-| Target verify (`n=8`) | 31.2–32.8 ms | `moe=15.99–17.26`, `qkv=3.20`, `shexp=2.85`, `wo=2.53`, `rtr=1.62`, `lm=1.45`, `attn=0.88–1.36 ms` |
-| Commit / prime | 0.38–0.41 ms | Down from `1.23 ms` |
+| Target | Actual tokens | Prefill | Wall |
+| --- | ---: | ---: | ---: |
+| 2048 | 1,503 | 3,471 tok/s | 0.6 s |
+| 4096 | 4,241 | 3,376 tok/s | 1.4 s |
+| 8192 | 8,338 | 3,317 tok/s | 2.6 s |
+| 16384 | 16,144 | 3,124 tok/s | 5.3 s |
+| 32768 | 33,298 | 2,498 tok/s | 13.5 s |
+| 65536 | 65,544 | 1,836 tok/s | 35.9 s |
+| 131072 | 133,121 | 1,177 tok/s | 115.3 s |
+| 250000 | 246,227 | 739 tok/s | 334.1 s |
 
-## Upstream Reference (Not Directly Comparable)
+Prefill peaks at 3.3-3.5K tok/s from 2K to 16K tokens, then scales down linearly
+with context length (2.5K at 32K, 1.8K at 64K, 1.2K at 128K, 739 tok/s at 246K)
+due to the 14 Full/NoPE attention layers' quadratic prefill cost.
 
-Published `incoai/Flint-DFlash2` SGLang BF16 (`block_size = 8`, 4096 tokens)
-mean acceptance lengths: GSM8K `4.23`, MATH-500 `4.28`, HumanEval `4.53`,
-MBPP `4.33`, MT-Bench `3.49`.
+## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
+
+Server-side `completion_tokens_per_second` (server default temperature `0`),
+DFlash2 (`k=7`) vs plain decode (`spec=off`):
+
+| Scenario | Temp | Tokens | DFlash2 k=7 | Plain (`spec=off`) | Draft accepted / proposed |
+| --- | ---: | ---: | ---: | ---: | --- |
+| prose | 0 | 256 | 47.9 tok/s | 66.8 tok/s | 106 / 1,020 |
+| fib | 0 | 256 | 60.9 tok/s | 66.6 tok/s | 140 / 802 |
+| json | 0 | 75 | **85.5 tok/s** | 66.9 tok/s | 50 / 182 |
+| code | 0 | 128 | 61.7 tok/s | 65.9 tok/s | 67 / 408 |
+| repeat | 0 | 256 | 54.8 tok/s | 66.7 tok/s | 123 / 900 |
+
+Plain decode is flat at 65.9-66.9 tok/s across all five scenarios. Because
+`v2fast_bench.py` hits the literal `<think>` preamble on `prose`, `fib`,
+`code`, and `repeat` (lower draft acceptance than structured `json` or direct
+code), DFlash2 trails plain decode on those four short-cap runs while reaching
+85.5 tok/s on `json`. On targeted non-`v2fast` prompts without the preamble
+mismatch, DFlash2 reached 74.8 tok/s (`math_512`), 83.6 tok/s (`avl_1024`),
+and 155.2 tok/s (`quicksort` 32t burst; single 7/7 round 210 tok/s).
+
+## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
+
+Server: `--sessions 8 -c 32768`, kv f16, default prompt (repeat code, then
+write an article), 256 output tokens, temp 0, 1 warm-up and 2 repetitions per
+level.
+
+With DFlash2 (`k=7`) on:
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 2 | 81.7 | 86.9 | 11.6 / 12.6 ms | 3.13 / 3.37 s | 1,276 |
+| 2 | 4 | 88.8 | 100.8 | 19.3 / 22.3 ms | 5.26 / 6.01 s | 1,274 |
+| 4 | 8 | 77.1 | 75.7 | 48.6 / 49.8 ms | 13.12 / 13.37 s | 1,238 |
+| 8 | 16 | 71.9 | 79.9 | 92.3 / 113.9 ms | 25.14 / 29.84 s | 1,259 |
+
+Draft acceptance across `C1-C8`: `354 / 1,075` (C1), `737 / 1,946` (C2),
+`1,381 / 4,512` (C4), `2,668 / 9,749` (C8).
+
+With plain decode (`spec=off`) on:
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 2 | 63.3 | 65.7 | 15.3 / 15.4 ms | 4.04 / 4.07 s | 1,282 |
+| 2 | 4 | 63.6 | 33.0 | 30.7 / 31.0 ms | 8.04 / 8.05 s | 1,312 |
+| 4 | 8 | 63.5 | 16.4 | 61.6 / 62.4 ms | 16.10 / 16.14 s | 1,259 |
+| 8 | 16 | 63.7 | 8.3 | 122.2 / 122.9 ms | 31.93 / 32.19 s | 1,033 |
+
+Note: Flint does not yet implement `batched_multi_token_decode`, so concurrent
+requests serialize per-request decode steps cleanly (zero HTTP 500 errors).
+DFlash2 outperforms plain decode at every concurrency level (peak 88.8 tok/s at
+C2, 71.9 vs 63.7 tok/s at C8).
+
+## Long-context verify attention (`FlashSinkVerifySplitKernel128`)
+
+Coalesced 4-warp / 8 KB LDS multi-token verify attention (`n <= 8` tokens share
+one K/V cache read) reduced round latency on real ~11K-21K OpenCode-length
+prompts:
+
+| Prompt length | v1 (1-warp, no LDS) | v2 (4-warp, 8 KB LDS) |
+| --- | ---: | ---: |
+| ~13.4K (`p=13,424`) | 68.0 ms/round (`28.7 tok/s`) | **47.9 ms/round (`41.1 tok/s`)** |
+| ~21.2K (`p=21,224`) | 86.1 ms/round (`20.9 tok/s`) | **53.9 ms/round (`42.8 tok/s`)** |
+
+## Verification suite
+
+`tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder
+--tool-lengths 0,2048,8192` passes (semantic 3/3, tools no-op 3/3, tool ladder
+9/9, RAM prefix cache 6/6) with DFlash2 (`k=7`) and native
+`ToolFormat::kFlint` XML tool-call constraints on.
