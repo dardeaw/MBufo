@@ -18,6 +18,7 @@
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/engine/attention_contract.hpp"
 #include "src/core/engine/moe_contract.hpp"
+#include "src/core/gguf_identity.hpp"
 #include "src/core/reasoning.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/hy4_flash/chat_template.hpp"
@@ -81,6 +82,51 @@ struct Hy4ImageContext final : TextPromptContext {
 
 inline constexpr std::string_view kHy4FlashStateAbi =
     "hy4flash-gfx1151-state-v1";
+
+// The target GGUF covers its embedded tokenizer and chat template. DFly2 and
+// vision are separate artifacts and therefore need their own SHA-256 keys.
+std::vector<std::uint8_t> Hy4CompatibilityIdentity(
+    std::string_view artifact_fingerprint, std::string_view draft_fingerprint,
+    std::string_view vision_fingerprint, std::uint32_t max_context,
+    std::uint32_t max_draft_tokens, int kv_mode, bool has_drafter,
+    bool has_vision, bool draft_from_anchor, bool draft_confidence) {
+  if (!IsSha256Hex(artifact_fingerprint)) {
+    throw std::invalid_argument(
+        "Hy4 disk cache requires a target artifact fingerprint");
+  }
+  if (has_drafter && !IsSha256Hex(draft_fingerprint)) {
+    throw std::invalid_argument(
+        "Hy4 disk cache requires a DFly2 artifact fingerprint");
+  }
+  if (has_vision && !IsSha256Hex(vision_fingerprint)) {
+    throw std::invalid_argument(
+        "Hy4 disk cache requires a vision artifact fingerprint");
+  }
+  std::ostringstream identity;
+  identity << "schema=mbufo-text-continuation-v2\n"
+           << "model_kind=hy4_flash\n"
+           << "artifact_id=" << core::kGgufIdentityScheme << ':'
+           << artifact_fingerprint << '\n'
+           << "tokenizer=embedded-in-artifact\n"
+           << "chat_template=embedded-in-artifact\n"
+           << "state_abi=" << kHy4FlashStateAbi << '\n'
+           << "payload_layout=hy4-component-layout-v4\n"
+           << "context_tokens=" << max_context << '\n'
+           << "kv_mode=" << kv_mode << '\n'
+           << "adapters=none\n";
+  if (has_drafter) {
+    identity << "draft_backend=hy4-dfly2\n"
+             << "draft_artifact_id=sha256:" << draft_fingerprint << '\n'
+             << "draft_max_tokens=" << max_draft_tokens << '\n'
+             << "draft_from_anchor=" << draft_from_anchor << '\n'
+             << "draft_confidence=" << draft_confidence << '\n';
+  }
+  if (has_vision) {
+    identity << "vision_artifact_id=sha256:" << vision_fingerprint << '\n';
+  }
+  const std::string canonical = identity.str();
+  return {canonical.begin(), canonical.end()};
+}
 
 class Hy4FlashDecodeKernel final
     : public core::compute::flash_sink::IFlashDecodeKernel {
@@ -270,23 +316,44 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   Hy4FlashTextRunner(
       std::shared_ptr<hy4::ServingModel> model, std::uint32_t max_context,
       std::optional<core::engine::AttentionGeometry> attention_geometry,
-      std::optional<core::engine::MoeGeometry> moe_geometry)
+      std::optional<core::engine::MoeGeometry> moe_geometry,
+      std::string artifact_fingerprint, std::string draft_fingerprint)
       : model_(std::move(model)),
         max_context_(max_context),
         attention_geometry_(std::move(attention_geometry)),
         moe_geometry_(std::move(moe_geometry)),
         batched_decode_(*this),
-        batched_advance_(*this) {
-    std::ostringstream identity;
-    identity << "schema=mbufo-process-text-continuation-v1\n"
-             << "engine=hy4_flash\n"
-             << "model_instance=" << model_.get() << '\n'
-             << "context_tokens=" << max_context_ << '\n'
-             << "kv_mode=" << model_->Target().KvMode() << '\n'
-             << "drafter=" << model_->HasDrafter() << '\n'
-             << "vision=" << model_->HasVision() << '\n';
-    const auto canonical = identity.str();
-    component_identity_.assign(canonical.begin(), canonical.end());
+        batched_advance_(*this),
+        mixed_batch_(*this) {
+    if (!artifact_fingerprint.empty()) {
+      const std::string vision_fingerprint =
+          model_->HasVision() ? model_->Vision()->Identity() : std::string{};
+      persistence_ = TextRunnerPersistenceDescriptor{
+          .compatibility_identity = Hy4CompatibilityIdentity(
+              artifact_fingerprint,
+              model_->HasDrafter() ? draft_fingerprint : std::string{},
+              vision_fingerprint, max_context_, model_->MaxDraftTokens(),
+              model_->Target().KvMode(), model_->HasDrafter(),
+              model_->HasVision(),
+              model_->HasDrafter() && model_->Draft()->SamplesFromAnchor(),
+              model_->HasDrafter() && model_->Draft()->HasConfidenceHead()),
+          .payload_version = 4u,
+      };
+      component_identity_ = persistence_->compatibility_identity;
+    } else {
+      // Without file fingerprints the loaded model is the identity; this is
+      // valid only inside this process and is used when disk cache is off.
+      std::ostringstream identity;
+      identity << "schema=mbufo-process-text-continuation-v1\n"
+               << "engine=hy4_flash\n"
+               << "model_instance=" << model_.get() << '\n'
+               << "context_tokens=" << max_context_ << '\n'
+               << "kv_mode=" << model_->Target().KvMode() << '\n'
+               << "drafter=" << model_->HasDrafter() << '\n'
+               << "vision=" << model_->HasVision() << '\n';
+      const auto canonical = identity.str();
+      component_identity_.assign(canonical.begin(), canonical.end());
+    }
   }
 
   [[nodiscard]] bool UsesComponentCache() const override { return true; }
@@ -344,6 +411,11 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
     return &batched_advance_;
   }
 
+  [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
+      const noexcept override {
+    return &mixed_batch_;
+  }
+
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     const bool has_draft = model_->HasDrafter();
     return {
@@ -362,7 +434,9 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
                 .batched_multi_token_decode_max_width =
                     static_cast<std::size_t>(hy4::Model::kVecMax),
                 .prefix_reuse = true,
+                .mixed_prefill_decode = true,
             },
+        .persistence = persistence_,
     };
   }
 
@@ -597,16 +671,9 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       sampling::SamplerState& sampler) const override {
     auto& st = RequireHy4State(state);
     if (!model_->HasDrafter() || max_tokens == 0 || !st.session().TapsReady()) {
-      auto sel = SelectNext(state, sampler);
-      TextDecodeStep step;
-      step.execution_plan = {.kind = TextExecutionPlanKind::kSerial,
-                             .physical_width = 1u};
-      if (sel.stop) {
-        step.stop = true;
-      } else {
-        step.selections.push_back(std::move(sel));
-      }
-      return step;
+      // Restored sessions have no draft taps until a new decode pass. The
+      // shared fallback samples and advances exactly one token.
+      return DecodeSingleStep(state, sampler);
     }
     const TextRunnerDecode req{
         .state = state,
@@ -826,7 +893,11 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
           }
         }
         out.draft_accepted_tokens = n_acc;
-        st.session().Keep(keep);
+        // A zero-draft lane uses Step(), not Verify(); Keep() requires a
+        // multi-token Verify pass and its pass_pos0_ row set.
+        if (!drafts.empty()) {
+          st.session().Keep(keep);
+        }
       }
       return core::engine::BatchExecStatus::kExecuted;
     }
@@ -874,10 +945,101 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   mutable hy4::ImageCache image_cache_;
   std::uint32_t max_context_{0};
   cache::Identity component_identity_;
+  std::optional<TextRunnerPersistenceDescriptor> persistence_;
   std::optional<core::engine::AttentionGeometry> attention_geometry_;
   std::optional<core::engine::MoeGeometry> moe_geometry_;
+  class MixedBatchOp final : public MixedBatchCapable {
+   public:
+    explicit MixedBatchOp(const Hy4FlashTextRunner& owner) : owner_(owner) {}
+
+    [[nodiscard]] core::engine::BatchExecStatus AdvanceBatchWithPrefillChunk(
+        std::span<const TextRunnerAdvance> advances,
+        std::span<std::exception_ptr> advance_failures,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step) const override {
+      if (advances.empty() || advances.size() > static_cast<std::size_t>(hy4::Model::kVecMax) ||
+          advance_failures.size() != advances.size() ||
+          offset >= prompt.size() || max_input_tokens == 0) {
+        return core::engine::BatchExecStatus::kRefused;
+      }
+      auto& prefill_st = RequireHy4State(prefill_state);
+      if (offset != prefill_st.position() || !prefill_st.valid()) {
+        return core::engine::BatchExecStatus::kRefused;
+      }
+      for (std::size_t i = 0; i < advances.size(); ++i) {
+        auto* st = &advances[i].state.get();
+        if (st == &prefill_state) {
+          return core::engine::BatchExecStatus::kRefused;
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+          if (&advances[j].state.get() == st) {
+            return core::engine::BatchExecStatus::kRefused;
+          }
+        }
+      }
+      const auto adv_status = owner_.batched_advance_.AdvanceBatch(advances);
+      if (adv_status != core::engine::BatchExecStatus::kExecuted) {
+        return adv_status;
+      }
+      for (auto& f : advance_failures) f = nullptr;
+      chunk_step = owner_.Prefill(prefill_state, prompt, offset, max_input_tokens);
+      return core::engine::BatchExecStatus::kExecuted;
+    }
+
+    [[nodiscard]] core::engine::BatchExecStatus DecodeBatchWithPrefillChunk(
+        std::span<const TextRunnerDecode> decodes,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step,
+        std::vector<TextDecodeStep>* steps_out) const override {
+      if (!owner_.model_->HasDrafter() || steps_out == nullptr ||
+          decodes.empty() ||
+          decodes.size() > static_cast<std::size_t>(hy4::Model::kVecMax) ||
+          offset >= prompt.size() || max_input_tokens == 0) {
+        return core::engine::BatchExecStatus::kRefused;
+      }
+      auto& prefill_st = RequireHy4State(prefill_state);
+      if (offset != prefill_st.position() || !prefill_st.valid()) {
+        return core::engine::BatchExecStatus::kRefused;
+      }
+      for (std::size_t i = 0; i < decodes.size(); ++i) {
+        auto* st = &decodes[i].state.get();
+        if (st == &prefill_state || decodes[i].max_tokens == 0) {
+          return core::engine::BatchExecStatus::kRefused;
+        }
+        auto& hst = RequireHy4State(*st);
+        if (!hst.session().TapsReady()) {
+          return core::engine::BatchExecStatus::kRefused;
+        }
+        for (std::size_t j = 0; j < i; ++j) {
+          if (&decodes[j].state.get() == st) {
+            return core::engine::BatchExecStatus::kRefused;
+          }
+        }
+      }
+      std::vector<TextDecodeStep> steps;
+      const auto dec_status = owner_.batched_decode_.DecodeBatch(decodes, &steps);
+      if (dec_status != core::engine::BatchExecStatus::kExecuted) {
+        return dec_status;
+      }
+      for (auto& step : steps) {
+        step.execution_plan = {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = decodes.size() + 1};
+      }
+      *steps_out = std::move(steps);
+      chunk_step = owner_.Prefill(prefill_state, prompt, offset, max_input_tokens);
+      return core::engine::BatchExecStatus::kExecuted;
+    }
+
+   private:
+    const Hy4FlashTextRunner& owner_;
+  };
+
   BatchedDecodeOp batched_decode_;
   BatchedAdvanceOp batched_advance_;
+  MixedBatchOp mixed_batch_;
 };
 
 }  // namespace
@@ -886,10 +1048,12 @@ std::shared_ptr<TextModelRunner> MakeHy4FlashRunner(
     std::shared_ptr<models::hy4_flash::ServingModel> model,
     std::uint32_t max_context,
     std::optional<core::engine::AttentionGeometry> attention_geometry,
-    std::optional<core::engine::MoeGeometry> moe_geometry) {
+    std::optional<core::engine::MoeGeometry> moe_geometry,
+    std::string artifact_fingerprint, std::string draft_fingerprint) {
   return std::make_shared<Hy4FlashTextRunner>(
       std::move(model), max_context, std::move(attention_geometry),
-      std::move(moe_geometry));
+      std::move(moe_geometry), std::move(artifact_fingerprint),
+      std::move(draft_fingerprint));
 }
 
 }  // namespace mbufo::server

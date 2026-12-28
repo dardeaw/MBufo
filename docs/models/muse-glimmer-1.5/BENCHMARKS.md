@@ -77,3 +77,10 @@ default batch size and draft length.
 | Decode, Python class | 39.5 tok/s | 28.0 tok/s | +41% |
 | Decode, JSON array | 102.4 tok/s | 35.4 tok/s | +189% |
 | Decode, three requests together | 40.4 tok/s | 29.5 tok/s | +37% |
+
+## Verification suite
+
+`tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder --tool-lengths 0,2048`
+passes (`semantic` 3/3, `tools_noop` 3/3, `tool_ladder` 6/6) with DFlash and speculative-mixed
+batching enabled. Four-way concurrent greedy parity (`MBUFO_MIXED_BATCH=1` vs `0`) matches
+4/4 exact byte-identical outputs.

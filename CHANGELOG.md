@@ -27,6 +27,11 @@ merged on `main`.
   - Emits `mixed_attempts`, `mixed_hits`, `mixed_refusals`, `mixed_hit_pct`, and `draft_batch_max_width` when non-zero.
   - Excludes `YieldDecodeRound` wall time from layered-prefill `step_ms` so reported `prefill_tps` reflects actual prefill work (Mistral 5 Nano C8: 398 → 787 tok/s reported).
   - Populates `steps[i].execution_plan` in `NemoRunner::BatchedDecodeImpl::DecodeBatch` so logs accurately report `plan=batched-w8 batch_width=8` instead of `serial-fallback`.
+- **Hy4.1-Flash mixed batching and quality verification** (`src/cli/serve/runners/hy4_flash_runner.cpp`, `src/cli/serve/inference_backend.cpp`, `tools/bench/v2fast_bench.py`, `README.md`, `docs/BENCHMARKS.md`, `docs/models/hy4.1-flash/BENCHMARKS.md`, `docs/models/qwen3.8-27b/BENCHMARKS.md`, `docs/models/muse-glimmer-1.5/BENCHMARKS.md`):
+  - Adds `MixedBatchOp` (`AdvanceBatchWithPrefillChunk` + `DecodeBatchWithPrefillChunk`) and enables `mixed_prefill_decode = true` for `hy4_flash` (`A3 mixed=11/15`, `mixed_hit_pct=100.0`, `draft_batch_max_width=6`).
+  - Fixes `tools/bench/v2fast_bench.py` to retry without `"reasoning_effort": "off"` on HTTP 400 so always-thinking models (`can_disable=false`, such as Mistral 5 Nano) run cleanly.
+  - Verifies `verify_suite.py --suites semantic,tools_noop,tool_ladder --tool-lengths 0,2048` PASS and 4-way concurrent greedy `MBUFO_MIXED_BATCH=1` vs `0` 4/4 exact byte-identical parity on both Muse Glimmer 1.5 and Hy4.1-Flash.
+  - Refreshes multi-stream C1–C8 (`temp=0`) throughput tables: Hy4.1-Flash `29.4 / 38.3 / 54.2 / 64.1` (aggregate `53.8 / 69.4 / 98.7 / 116.1`, ITL p95 down across C1–C8) and Qwen3.8-27B `33.5 / 49.1 / 67.3 / 78.9`.
 - **Benchmark refreshes (`serving_bench.py throughput`, C1–C8, temp 0)** (`README.md`, `docs/BENCHMARKS.md`, `docs/models/mistral-5-nano/BENCHMARKS.md`, `docs/models/muse-glimmer-1.5/BENCHMARKS.md`):
   - Mistral 5 Nano (`MXFP4_MOE` + MTP): 98.2 / 131.1 / 143.1 / 145.2 tok/s (aggregate 174.2 / 233.5 / 254.9 / 258.7).
   - Muse Glimmer 1.5 30B (`UD-Q4_K_XL` + DFlash): 54.7 / 64.2 / 83.5 / 91.6 tok/s (aggregate 108.8 / 111.3 / 143.4 / 156.7).

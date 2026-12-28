@@ -49,13 +49,21 @@ def post(url, model, prompt, max_tokens, temperature):
             "reasoning_effort": "off", "stream": False}
     if temperature is not None:
         body["temperature"] = temperature
-    data = json.dumps(body).encode()
-    req = urllib.request.Request(url, data=data,
-                                 headers={"Content-Type": "application/json"})
-    t0 = time.perf_counter()
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-        obj = json.loads(r.read().decode("utf-8", "ignore"))
-    return obj, time.perf_counter() - t0
+    def _send(payload):
+        data = json.dumps(payload).encode()
+        req = urllib.request.Request(url, data=data,
+                                     headers={"Content-Type": "application/json"})
+        t0 = time.perf_counter()
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            obj = json.loads(r.read().decode("utf-8", "ignore"))
+        return obj, time.perf_counter() - t0
+    try:
+        return _send(body)
+    except urllib.error.HTTPError as e:
+        if e.code != 400:
+            raise
+        body.pop("reasoning_effort", None)
+        return _send(body)
 
 
 def usage_of(obj):

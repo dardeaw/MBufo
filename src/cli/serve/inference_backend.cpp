@@ -39,6 +39,7 @@
 #include "src/cli/serve/text_generation_scheduler.hpp"
 #include "src/cli/serve/text_model_runner.hpp"
 #include "src/core/engine/moe_contract.hpp"  // HIP-free; used unguarded below.
+#include "src/core/crypto/sha256.hpp"
 #include "src/core/gguf_identity.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/json.hpp"
@@ -582,6 +583,28 @@ bool InferenceBackend::Impl::LoadHy4FlashArch(ArchLoadContext& ctx) {
     SetError(ctx.error,
              "Failed to load Hy4-Flash model: " + ctx.load_error);
     return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      ctx.resolved_disk_cache_config.model_artifact_fingerprint.empty() &&
+      !FingerprintArtifact(
+          "Hy4-Flash", *ctx.reader,
+          &ctx.resolved_disk_cache_config.model_artifact_fingerprint,
+          ctx.error)) {
+    return false;
+  }
+  if (DiskCacheEnabled(ctx.resolved_disk_cache_config) &&
+      model->HasDrafter() &&
+      ctx.resolved_disk_cache_config.draft_model_artifact_fingerprint.empty()) {
+    try {
+      // DFly2 is a safetensors artifact, unlike the target GGUF.
+      ctx.resolved_disk_cache_config.draft_model_artifact_fingerprint =
+          crypto::Sha256FileHex(ctx.speculative_config.draft_model_path);
+    } catch (const std::exception& exception) {
+      SetError(ctx.error,
+               "Failed to fingerprint Hy4-Flash DSpark draft: " +
+                   std::string(exception.what()));
+      return false;
+    }
   }
   return ctx.backend.load(
       std::move(model), ctx.error, ctx.max_context, ctx.session_count,
@@ -2064,7 +2087,8 @@ std::shared_ptr<TextModelRunner> MakeHy4FlashRunner(
     std::shared_ptr<models::hy4_flash::ServingModel> model,
     std::uint32_t max_context,
     std::optional<core::engine::AttentionGeometry> attention_geometry,
-    std::optional<core::engine::MoeGeometry> moe_geometry);
+    std::optional<core::engine::MoeGeometry> moe_geometry,
+    std::string artifact_fingerprint, std::string draft_fingerprint);
 
 bool InferenceBackend::load(
     std::shared_ptr<models::hy4_flash::ServingModel> model, std::string* error,
@@ -2084,16 +2108,34 @@ bool InferenceBackend::load(
     SetError(error, "HTTP session count must be at least one");
     return false;
   }
+  if (DiskCacheEnabled(disk_cache_config) &&
+      (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
+       (model->HasDrafter() &&
+        !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
+       disk_cache_config.capacity_bytes == 0)) {
+    SetError(error,
+             "Hy4-Flash persistent disk cache configuration is invalid");
+    return false;
+  }
   try {
     auto new_state = std::make_shared<Impl::State>();
     new_state->max_context = max_context;
     new_state->supports_images = model->HasVision();
     auto runner = MakeHy4FlashRunner(
         std::move(model), max_context, std::move(attention_geometry),
-        std::move(moe_geometry));
+        std::move(moe_geometry), disk_cache_config.model_artifact_fingerprint,
+        disk_cache_config.draft_model_artifact_fingerprint);
+    std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;
+    if (DiskCacheEnabled(disk_cache_config)) {
+      runner_disk_cache = TextRunnerDiskCacheOptions{
+          .directory = std::move(disk_cache_config.directory),
+          .capacity_bytes = disk_cache_config.capacity_bytes,
+          .staging_capacity_bytes = disk_cache_config.staging_capacity_bytes,
+      };
+    }
     return impl_->PublishLoadedTextRunner(
         std::move(new_state), std::move(runner), session_count, prefill_policy,
-        scheduler_policy, std::nullopt, ram_cache_config, error);
+        scheduler_policy, std::move(runner_disk_cache), ram_cache_config, error);
   } catch (const std::exception& e) {
     SetError(error, std::string("Failed to initialize Hy4-Flash runner: ") + e.what());
     return false;

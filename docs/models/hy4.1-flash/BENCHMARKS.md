@@ -79,10 +79,10 @@ prompt (repeat code, then write an article), 256 output tokens, temp 0, 1 warm-u
 
 | Concurrency | Requests | Output tok/s (aggregate) | Aggregate tok/s (incl. prompt) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 3 | 29.33 | 52.58 | 28.37 | 34.98 / 35.00 ms | 9.56 / 9.62 s | 388.31 | 533 / 1163 (45.8%) |
-| 2 | 6 | 36.66 | 65.74 | 20.38 | 48.74 / 51.35 ms | 13.65 / 14.33 s | 378.71 | 1021 / 2550 (40.0%) |
-| 4 | 12 | 53.42 | 95.78 | 15.68 | 67.46 / 69.64 ms | 18.63 / 19.71 s | 379.93 | 1933 / 3456 (55.9%) |
-| 8 | 24 | 64.24 | 115.19 | 9.51 | 111.68 / 119.29 ms | 31.56 / 32.47 s | 386.55 | 2674 / 3611 (74.1%) |
+| 1 | 2 | 29.43 | 53.81 | 31.52 | 31.20 / 32.37 ms | 8.70 / 8.99 s | 382.68 | 358 / 762 (47.0%) |
+| 2 | 4 | 38.31 | 69.44 | 21.65 | 45.81 / 49.32 ms | 12.92 / 13.81 s | 384.91 | 710 / 1551 (45.8%) |
+| 4 | 8 | 54.22 | 98.70 | 15.91 | 62.50 / 66.00 ms | 18.37 / 19.28 s | 382.74 | 1308 / 2231 (58.6%) |
+| 8 | 16 | 64.07 | 116.13 | 9.22 | 108.45 / 111.42 ms | 31.34 / 32.06 s | 341.49 | 1872 / 2327 (80.4%) |
 
 ## Hy4 family side-by-side (`Q4_K_M`, DFly2-B6)
 
@@ -104,8 +104,15 @@ prompt (repeat code, then write an article), 256 output tokens, temp 0, 1 warm-u
 | C1 output / agg | 25.53 / 45.58 tok/s | **29.33 / 52.58 tok/s** |
 | C2 output / agg | 32.33 / 57.72 tok/s | **36.66 / 65.74 tok/s** |
 | C4 output / agg | 43.82 / 78.23 tok/s | **53.42 / 95.78 tok/s** |
-| C8 output / agg | 59.69 / 106.55 tok/s | **64.24 / 115.19 tok/s** |
+| C8 output / agg | 59.69 / 106.55 tok/s | **64.07 / 116.13 tok/s** |
 
 *Hy4-Flash values are from its original benchmark run prior to the shared `KLoop::kAhead = 1`,
 double-buffered `regw_q8_ag_kernel`, `dense_q8_wo_kernel`, fused-Q `MlaPrefill32_T32_2WG`,
 and balanced chunking optimizations measured on Hy4.1-Flash.*
+
+## Verification suite
+
+`tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder --tool-lengths 0,2048`
+passes (`semantic` 3/3, `tools_noop` 3/3, `tool_ladder` 6/6, `cache=ram` 3/3) with DFly2-B6
+and mixed batching enabled. Four-way concurrent greedy parity (`MBUFO_MIXED_BATCH=1` vs `0`)
+matches 4/4 exact byte-identical outputs.
