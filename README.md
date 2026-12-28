@@ -99,17 +99,17 @@ official sampling (temp 1.0) in every row, not the temperature in the first colu
 
 | Clients | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1** | 123.1 | 113.5 | 68.6 | 29.3 | 48.1 | 64.0 | 46.3 | 34.6 |
-| **2** | 138.7 | 129.4 | 102.2 | 36.7 | 65.3 | 83.3 | 52.2 | 45.1 |
-| **4** | 167.4 | 180.1 | 121.8 | 53.4 | 84.8 | 99.5 | 64.1 | 62.6 |
-| **8** | 191.9 | 218.0 | 152.1 | 64.2 | 91.1 | 112.5 | 104.8 | 79.0 |
+| **1** | 123.1 | 113.5 | 98.2 | 29.3 | 54.7 | 64.0 | 46.3 | 34.6 |
+| **2** | 138.7 | 129.4 | 131.1 | 36.7 | 64.2 | 83.3 | 52.2 | 45.1 |
+| **4** | 167.4 | 180.1 | 143.1 | 53.4 | 83.5 | 99.5 | 64.1 | 62.6 |
+| **8** | 191.9 | 218.0 | 145.2 | 64.2 | 91.6 | 112.5 | 104.8 | 79.0 |
 
 Total output of all clients together, 256 tokens per reply, prompt: copy code, then write an article (`tools/bench/serving_bench.py throughput`).
 
 ### Recommended Configurations
 
 - **Qwen4-35B-A3B** (Q4_K_M + DFlash2): fastest single-stream prefill and decode, and the highest total throughput at every client count (192 tok/s with eight clients).
-- **Mistral 5 Nano** (MXFP4_MOE + MTP): 152 tok/s in total with eight clients.
+- **Mistral 5 Nano** (MXFP4_MOE + MTP): 145 tok/s in total with eight clients (98 tok/s at C1, 131 at C2, 143 at C4).
 - **Qwen3.8 Flash-Next** (ROCmFP4 + MTP): flat ~1.5-1.7K tok/s prefill out to 250K in a ~94 GB footprint.
 
 In high-concurrency serving, raw throughput is only half the equation. Usability under sustained load depends on two crucial metrics:

@@ -122,6 +122,9 @@ class GlimmerDflashDraftBackend final : public speculative::IDraftBackend {
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens) override;
 
+  [[nodiscard]] std::vector<speculative::DraftProposal> ProposeBatch(
+      std::span<const speculative::DraftProposalRequest> requests) override;
+
   /// One session's part of a joint pending-anchor proposal.
   struct PendingProposal {
     GlimmerDflashDraftBackend* backend{nullptr};

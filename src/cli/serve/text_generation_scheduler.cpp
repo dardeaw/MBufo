@@ -1478,10 +1478,16 @@ struct TextGenerationScheduler::Impl {
           !decoding->empty() &&
           runner_plan.cooperative != nullptr &&
           runner_plan.cooperative->SupportsYield();
+      double yield_ms = 0.0;
       if (layered) {
-        request->runner_request.SetPrefillYield(8, [this, decoding, capturing] {
-          YieldDecodeRound(*decoding, *capturing);
-        });
+        request->runner_request.SetPrefillYield(
+            8, [this, decoding, capturing, &yield_ms] {
+              const auto yield_start = Clock::now();
+              YieldDecodeRound(*decoding, *capturing);
+              yield_ms += std::chrono::duration<double, std::milli>(
+                              Clock::now() - yield_start)
+                              .count();
+            });
       }
       const auto start = Clock::now();
       if (polled) {
@@ -1517,9 +1523,10 @@ struct TextGenerationScheduler::Impl {
         request->runner_request.SetPrefillYield(1, {});
       if (polled)
         request->runner_request.SetPrefillPoll({});
-      const double step_ms =
+      const double wall_ms =
           std::chrono::duration<double, std::milli>(Clock::now() - start)
               .count();
+      const double step_ms = std::max(0.0, wall_ms - yield_ms);
       FinishPrefillStep(request, step, step_ms, decoder_runnable, peer_waiting);
     } catch (...) {
       const auto failure = std::current_exception();
@@ -2255,6 +2262,9 @@ struct TextGenerationScheduler::Impl {
     const auto start = Clock::now();
     std::vector<TextDecodeStep> steps;
     std::optional<TextPrefillStep> chunk;
+    ++prefill_req->result.mixed_step_attempts;
+    for (const auto& item : prepared)
+      ++item.request->result.mixed_step_attempts;
     try {
       chunk = prefill_req->runner_request.PrefillWithDecoders(
           budget, runner_requests, max_tokens, steps);
@@ -2272,9 +2282,18 @@ struct TextGenerationScheduler::Impl {
       return true;
     }
     if (!chunk.has_value()) {
+      ++prefill_req->result.mixed_step_refusals;
+      for (const auto& item : prepared)
+        ++item.request->result.mixed_step_refusals;
       for (auto& request : taken)
         requeue(std::move(request));
       return false;
+    }
+    ++prefill_req->result.mixed_step_hits;
+    for (const auto& item : prepared) {
+      ++item.request->result.mixed_step_hits;
+      item.request->result.max_draft_batch_width = std::max(
+          item.request->result.max_draft_batch_width, prepared.size());
     }
     for (auto& step : steps) {
       if (step.failure)
@@ -2527,6 +2546,9 @@ struct TextGenerationScheduler::Impl {
     }
     const auto start = Clock::now();
     std::optional<TextPrefillStep> step;
+    ++prefill_req->result.mixed_step_attempts;
+    for (const auto& item : prepared)
+      ++item.request->result.mixed_step_attempts;
     try {
       step = prefill_req->runner_request.PrefillWithCoworkers(
           budget, decode_reqs, failures);
@@ -2541,6 +2563,9 @@ struct TextGenerationScheduler::Impl {
       return true;
     }
     if (!step.has_value()) {
+      ++prefill_req->result.mixed_step_refusals;
+      for (const auto& item : prepared)
+        ++item.request->result.mixed_step_refusals;
       // Legacy fallback on the same prepared list (no re-sampling), then the
       // prefill chunk alone: today's tick-tock for one round.
       ExecutePreparedDecodeBatch(prepared);
@@ -2572,6 +2597,9 @@ struct TextGenerationScheduler::Impl {
         return true;
       }
     }
+    ++prefill_req->result.mixed_step_hits;
+    for (const auto& item : prepared)
+      ++item.request->result.mixed_step_hits;
     const std::string execution_plan =
         "mixed-w" + std::to_string(plan.physical_width);
     if (MixedTraceEnabled())

@@ -12,6 +12,25 @@ DFlash2 speculative decoding and merged batched verification, double-buffered
 draft verification gating. Also includes the G1-G10 quality verification gates
 merged on `main`.
 
+### Batching, speculative-mixed, and observability
+
+- **Mandatory full-batching contract** (`docs/NEW_ENGINE_GUIDE.md` §2.11, `tools/ci/contract_audit.py`):
+  - Documents unconditional L0–L3 batching requirements for all LLM engines and L4 draft-batching requirements for speculative engines, plus L5 `serving_bench.py throughput` / `v2fast_bench.py` reporting conventions.
+  - Adds `scan_draft_propose_batch` to `contract_audit.py` reporting `ProposeBatch` override coverage across registered `IDraftBackend` subclasses (`7/7`).
+- **Draft `ProposeBatch` coverage (7/7)** (`src/models/glimmer/draft_backend.{hpp,cpp}`, `src/models/gemma4/draft_backend.{hpp,cpp}`, `src/models/qwen/hip/mtp.hpp`, `src/models/qwen/hip/mtp/backend.cpp`):
+  - Implements `GlimmerDflashDraftBackend::ProposeBatch` over `draft::DraftSession::ProposeBlocks`.
+  - Adds explicit `ProposeBatch` overrides for `GemmaMtpDraftBackend` and `QwenMtpGpuDraftBackend` validating batch invariants and delegating cleanly until shared multi-session MTP kernels land.
+- **Glimmer speculative-mixed and tap capture (L2.3 + L3.4)** (`src/models/glimmer/engine.{hpp,cpp}`, `src/cli/serve/runners/glimmer_runner.cpp`):
+  - Adds per-lane `TapSink*` support to `GlimmerSession::ChunkItem` and `PrefillBatch`.
+  - Enables `mixed_prefill_decode = true` and `MixedBatchOps()` with DFlash attached, implementing `MixedBatchImpl::DecodeBatchWithPrefillChunk` with refusal-safe preconditions and full draft tap capture.
+- **Batching observability and scheduler timing (L0.3)** (`src/cli/serve/text_generation_backend.hpp`, `src/cli/serve/generation_metrics.hpp`, `src/cli/serve/text_generation_scheduler.cpp`, `src/cli/serve/runners/nemochonk_runner.cpp`):
+  - Emits `mixed_attempts`, `mixed_hits`, `mixed_refusals`, `mixed_hit_pct`, and `draft_batch_max_width` when non-zero.
+  - Excludes `YieldDecodeRound` wall time from layered-prefill `step_ms` so reported `prefill_tps` reflects actual prefill work (Mistral 5 Nano C8: 398 → 787 tok/s reported).
+  - Populates `steps[i].execution_plan` in `NemoRunner::BatchedDecodeImpl::DecodeBatch` so logs accurately report `plan=batched-w8 batch_width=8` instead of `serial-fallback`.
+- **Benchmark refreshes (`serving_bench.py throughput`, C1–C8, temp 0)** (`README.md`, `docs/BENCHMARKS.md`, `docs/models/mistral-5-nano/BENCHMARKS.md`, `docs/models/muse-glimmer-1.5/BENCHMARKS.md`):
+  - Mistral 5 Nano (`MXFP4_MOE` + MTP): 98.2 / 131.1 / 143.1 / 145.2 tok/s (aggregate 174.2 / 233.5 / 254.9 / 258.7).
+  - Muse Glimmer 1.5 30B (`UD-Q4_K_XL` + DFlash): 54.7 / 64.2 / 83.5 / 91.6 tok/s (aggregate 108.8 / 111.3 / 143.4 / 156.7).
+
 ### New features
 
 - **Flint v1.1 engine (`flint`)** (`src/models/flint/`, `src/cli/serve/runners/flint_runner.cpp`, `src/cli/serve/inference_backend.{hpp,cpp}`, `src/cli/serve/chat_generation.cpp`, `src/core/reasoning.hpp`, `model_mapping.json`):

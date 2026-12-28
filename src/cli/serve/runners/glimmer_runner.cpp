@@ -791,7 +791,7 @@ public:
                 .batched_multi_token_decode_max_width =
                     shared_draft_ != nullptr ? std::size_t{8} : std::size_t{0},
                 .prefix_reuse = false,
-                .mixed_prefill_decode = shared_draft_ == nullptr,
+                .mixed_prefill_decode = true,
             },
         .persistence = std::nullopt,
     };
@@ -1408,7 +1408,7 @@ public:
 
   [[nodiscard]] const MixedBatchCapable* MixedBatchOps()
       const noexcept override {
-    return shared_draft_ == nullptr ? &mixed_batch_ : nullptr;
+    return &mixed_batch_;
   }
   [[nodiscard]] const JointPrefillCapable* JointPrefillOps()
       const noexcept override {
@@ -1709,13 +1709,80 @@ public:
       return BatchExecStatus::kExecuted;
     }
 
-    // The DFlash verify path is per-session (draft rounds are sequential per
-    // lane), so it cannot host a chunk.
+    // Speculative-mixed step (L3.4) for Glimmer DFlash: runs the active
+    // speculative decode lanes (SpeculativeStepBatch for 2+ lanes, or the
+    // single-lane speculative round for 1) and the prefill chunk with full
+    // TapSink feature capture so draft priming remains exact. Refuses cleanly
+    // with nothing mutated when preconditions do not hold.
     [[nodiscard]] BatchExecStatus DecodeBatchWithPrefillChunk(
-        std::span<const TextRunnerDecode>, TextRunnerState&,
-        std::span<const TextRunnerToken>, std::size_t, std::size_t,
-        TextPrefillStep&, std::vector<TextDecodeStep>*) const override {
-      return BatchExecStatus::kRefused;
+        std::span<const TextRunnerDecode> decodes,
+        TextRunnerState& prefill_state, std::span<const TextRunnerToken> prompt,
+        std::size_t offset, std::size_t max_input_tokens,
+        TextPrefillStep& chunk_step,
+        std::vector<TextDecodeStep>* steps_out) const override {
+      static const bool trace =
+          std::getenv("MBUFO_GLIMMER_MIXED_TRACE") != nullptr;
+      const auto refuse = [&](const char* why) {
+        if (trace)
+          std::fprintf(stderr, "[glimmer-mixed-spec] refused: %s\n", why);
+        return BatchExecStatus::kRefused;
+      };
+      if (owner->shared_draft_ == nullptr || steps_out == nullptr ||
+          decodes.empty() || decodes.size() > kGlimmerMaxBatchLanes)
+        return refuse("unsupported shape or draft disabled");
+      auto& chunk_state = RequireGlimmerState(prefill_state);
+      if (chunk_state.has_images() || offset != chunk_state.position() ||
+          offset >= prompt.size() || max_input_tokens == 0)
+        return refuse("prefill chunk preconditions unmet");
+      const std::size_t chunk_cap = std::min<std::size_t>(
+          {max_input_tokens, prompt.size() - offset, kGlimmerMaxChunkRows});
+      if (offset + chunk_cap > owner->max_context_)
+        return refuse("prefill chunk exceeds served context");
+      for (std::size_t i = 0; i < decodes.size(); ++i) {
+        auto* st = &decodes[i].state.get();
+        if (st == nullptr || st == &prefill_state)
+          return refuse("invalid or shared decode session");
+        for (std::size_t j = 0; j < i; ++j) {
+          if (&decodes[j].state.get() == st)
+            return refuse("duplicate decode session");
+        }
+      }
+      // Run decoders first so any eligibility refusal leaves prefill untouched.
+      if (decodes.size() >= 2) {
+        std::vector<TextDecodeStep> steps;
+        if (!owner->TrySpeculativeBatch(decodes, steps))
+          return refuse("TrySpeculativeBatch refused");
+        for (auto& step : steps) {
+          step.execution_plan = {
+              .kind = TextExecutionPlanKind::kBatched,
+              .physical_width = decodes.size() + 1};
+        }
+        *steps_out = std::move(steps);
+      } else {
+        auto& g = RequireGlimmerState(decodes[0].state.get());
+        auto& s = decodes[0].sampler.get();
+        if (g.prime_pending())
+          (void)g.TryPrimeFromRestore();
+        if (decodes[0].max_tokens == 0 || !g.speculative_enabled() ||
+            !g.speculative_primed() || s.ForcedToken().has_value() ||
+            s.config().constraint != nullptr || s.NeedsConstraintMask() ||
+            s.config().logprobs.has_value() || g.position() >= owner->max_context_)
+          return refuse("single decode lane ineligible");
+        std::vector<TextDecodeStep> steps(1);
+        steps[0] = owner->DecodeSpeculativeImpl(decodes[0].state.get(),
+                                                decodes[0].max_tokens, s);
+        steps[0].execution_plan = {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = 2};
+        *steps_out = std::move(steps);
+      }
+      chunk_step = owner->Prefill(prefill_state, prompt, offset, chunk_cap);
+      if (trace) {
+        std::fprintf(stderr,
+                     "[glimmer-mixed-spec] lanes=%zu chunk=%zu offset=%zu\n",
+                     decodes.size(), chunk_step.consumed_tokens, offset);
+      }
+      return BatchExecStatus::kExecuted;
     }
   };
 

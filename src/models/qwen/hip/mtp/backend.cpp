@@ -161,6 +161,14 @@ speculative::DraftProposal QwenMtpGpuDraftBackend::Propose(
   return proposal;
 }
 
+std::vector<speculative::DraftProposal> QwenMtpGpuDraftBackend::ProposeBatch(
+    std::span<const speculative::DraftProposalRequest> requests) {
+  // Qwen dense MTP executor has no multi-session fused draft kernel yet;
+  // validate batch invariants and delegate through IDraftBackend::ProposeBatch
+  // so every runner keeps a single uniform draft batching contract.
+  return speculative::IDraftBackend::ProposeBatch(requests);
+}
+
 void QwenMtpGpuDraftBackend::AcceptFeedback(
     std::span<const tokenization::TokenId> accepted,
     tokenization::TokenId correction_token) {

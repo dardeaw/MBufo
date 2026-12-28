@@ -1036,6 +1036,38 @@ def scan_backdoor_registry(repo: Path) -> dict:
     }
 
 
+def scan_draft_propose_batch(repo: Path) -> dict:
+    """Track ProposeBatch override coverage across IDraftBackend subclasses."""
+    models_dir = repo / "src/models"
+    backends: dict[str, bool] = {}
+    if models_dir.is_dir():
+        for p in sorted(models_dir.rglob("*.hpp")):
+            code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"))
+            for m in re.finditer(
+                r"\bclass\s+(\w*DraftBackend)\b\s*(?:final\s*)?:\s*public\s+[\w:]*IDraftBackend",
+                code,
+            ):
+                cls = m.group(1)
+                backends[cls] = False
+        for p in sorted(models_dir.rglob("*.hpp")):
+            code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"))
+            for cls in list(backends):
+                if f"class {cls}" in code and "ProposeBatch(" in code:
+                    backends[cls] = True
+        for p in sorted(models_dir.rglob("*.cpp")):
+            code = _strip_cpp_comments(p.read_text(encoding="utf-8", errors="replace"))
+            for cls in list(backends):
+                if f"{cls}::ProposeBatch(" in code:
+                    backends[cls] = True
+    overridden = sorted(k for k, v in backends.items() if v)
+    missing = sorted(k for k, v in backends.items() if not v)
+    return {
+        "total": len(backends),
+        "overridden": overridden,
+        "missing": missing,
+    }
+
+
 def generate_audit(repo: Path) -> dict:
     kv = scan_kv_codec(repo)
     hdr_ifdefs = scan_header_ifdef_members(repo)
@@ -1048,6 +1080,7 @@ def generate_audit(repo: Path) -> dict:
     a3_exec = scan_a3_execution(repo)
     runner_oop = scan_runner_oop_contracts(repo)
     backdoors = scan_backdoor_registry(repo)
+    draft_batch = scan_draft_propose_batch(repo)
     return {
         "schema_version": 2,
         "phase": "A3",
@@ -1059,6 +1092,7 @@ def generate_audit(repo: Path) -> dict:
         "a3_execution": a3_exec,
         "runner_oop_audit": runner_oop,
         "backdoor_registry": backdoors,
+        "draft_propose_batch": draft_batch,
         "p0_tables": {
             "exceptions_and_refused": p0_exc,
             "env_vars": p0_env,
@@ -1275,6 +1309,7 @@ def format_summary(report: dict) -> str:
         f"B1  EngineRegistry::Create prod calls: {len(b1['engine_registry_create_prod_calls'])}; EnforceMoeContract: {len(b1['enforce_moe_contract_prod_calls'])}; ValidateAttention: {len(b1['validate_attention_prod_calls'])}; ValidateContinuation: {len(b1['validate_continuation_prod_calls'])}",
         f"ReasoningBudgetTags base={rb['base_default']}, runner overrides={rb['runner_override_count']}",
         f"Backdoor registry: L0_adapters={len(report.get('backdoor_registry', {}).get('l0_engine_adapters', []))}/{MAX_L0_ENGINE_ADAPTERS}, snapshots={len(report.get('backdoor_registry', {}).get('snapshot_blob_runners', []))}/{MAX_SNAPSHOT_BLOB_RUNNERS}, drafts_reg={len(report.get('backdoor_registry', {}).get('registered_draft_backend_files', []))}, B10_sampling={len(report.get('backdoor_registry', {}).get('private_sampling_files', []))}, B11_scanners={len(report.get('backdoor_registry', {}).get('private_tool_scanner_files', []))}, B15_exhaustive={report.get('backdoor_registry', {}).get('b15_warmup_switch_exhaustive', False)}",
+        f"L4  Draft ProposeBatch overrides: {len(report.get('draft_propose_batch', {}).get('overridden', []))}/{report.get('draft_propose_batch', {}).get('total', 0)} (missing: {', '.join(report.get('draft_propose_batch', {}).get('missing', [])) or 'none'})",
         f"Matrix coverage: {len(report['llm_matrix'])} LLM engines + {len(report['non_llm_modalities'])} non-LLM modalities",
     ]
     return "\n".join(lines)

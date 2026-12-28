@@ -687,6 +687,69 @@ build, registration, smoke on an isolated port, docs, known gaps) and add:
 - [ ] GPU/host memory cleared between model loads; production 8741 is healthy before and after; all test servers are terminated and no stray PID remains.
 - [ ] Q1–Q4 remain separate work items; completing this checklist does not implicitly approve or complete them.
 
+### 2.11 Mandatory full-batching and high-concurrency contract
+
+Every LLM engine added or updated in this repository must satisfy the
+full-batching contract below with no permanent exemptions. The CI guard
+(`tools/ci/contract_audit.py --check` in `.github/workflows/oop-contracts.yml`)
+enforces structural consistency, and live serving verification proves numeric
+parity and concurrent throughput.
+
+**All LLM engines (L0–L3, unconditional):**
+
+- **Capabilities and plan parity (L0.1):** Declare `mixed_prefill_decode`,
+  `shared_prefill_chunks`, and `prefill_chunks_at_frontier` accurately in
+  `Descriptor().capabilities`; every enabled flag must match its `*Ops()`
+  accessor probed into `RunnerPlan`.
+- **Session residency and observability (L0.2–L0.3):** Support multi-session
+  residency (LLM HTTP default `--sessions 4`). Emit `execution_plan`,
+  `batch_width`, `active_decode_prefill_chunks`, `mixed_attempts`,
+  `mixed_hits`, `mixed_refusals`, and `draft_batch_max_width` through
+  `TextGenerationBackend::Result` and `generation_metrics.hpp`.
+- **Prefix reuse and joint prefill (L1):** Implement continuation restore /
+  shared-prefix parking, frontier-aligned prefill chunking
+  (`prefill_chunks_at_frontier`), and `JointPrefillCapable` (`PrefillChunks`)
+  when concurrent cold prefill improves or preserves throughput. Do not leave
+  untested or silently broken stubs; unsupported cases must return
+  `BatchExecStatus::kRefused` without mutating state.
+- **Chunked and mixed prefill (L2):** Honor decode-active chunk budgets, reuse
+  the shared `mixed_batch_attn` core (`src/core/compute/attention/mixed_batch_attn.hpp`)
+  for ragged rows instead of duplicating ad-hoc kernels, and support
+  `shared_prefill_chunks` where weights can be shared across prefill lanes.
+- **Batched and mixed decode (L3):** Implement `BatchedAdvanceOps()` /
+  `BatchedDecodeOps()` and `AdvanceBatchWithPrefillChunk` (`MixedBatchOps()`).
+  Any refusal must return `BatchExecStatus::kRefused` with zero state damage
+  and without resampling prepared decodes.
+
+**Engines with speculative decoding (L4, required whenever draft / MTP / DFlash / DMTP / DSpark / DFly is present):**
+
+- **Draft batching:** Override `IDraftBackend::ProposeBatch`; the runner must
+  route multi-lane speculative steps through `SpeculativeVerifier::VerifyBatch`
+  (or equivalent batched proposal path) rather than bypassing `ProposeBatch`
+  with per-lane `Propose()` loops.
+- **Taps in joint/mixed prefill:** If the draft backend consumes target hidden
+  taps, support per-lane tap row gathering inside joint/mixed prefill passes,
+  or explicitly return `BatchExecStatus::kRefused` before mutating state.
+- **Speculative-mixed decode:** Support speculative verify + prefill chunk in
+  one pass (`TryStepMixedMtp` / `PrefillWithDecoders`), preserving exact
+  greedy parity and bounded fairness (`max_consecutive_active_prefill_chunks`).
+- **Batch accept parity:** Batched accept/reject logic must match sequential
+  token-by-token verification.
+
+**Acceptance and benchmark docs (L5):**
+
+- **Parity:** Run `MBUFO_MIXED_CHECK=1` and the model's unit/mixed tests; greedy
+  output must be byte-identical and sampled distributions must match within
+  floating-point reordering noise.
+- **Fairness and fallback:** Verify `max_consecutive_active_prefill_chunks == 1`
+  under active decode and test forced refusal fallback paths.
+- **Concurrent throughput benchmark:** Run `tools/bench/v2fast_bench.py` for
+  single-stream prefill/decode and `tools/bench/serving_bench.py throughput`
+  at `C1 / C2 / C4 / C8` with speculative decoding enabled (see
+  `docs/models/mistral-5-nano/BENCHMARKS.md` for the table format). Update the
+  current-state numbers in `README.md` and `docs/models/<model>/BENCHMARKS.md`
+  only; record historical evolution in `CHANGELOG.md`.
+
 ## 7. Model notes
 
 ### Muse Glimmer 1.5 (30B, `muse-glimmer` architecture)

@@ -148,6 +148,7 @@ class Session final {
     Session* session{nullptr};
     std::span<const std::int32_t> prompt;
     std::size_t offset{0};
+    TapSink* tap{nullptr};
   };
 
   /// Layer-synchronous batch step whose per-item arithmetic is bit-identical

@@ -43,6 +43,14 @@ speculative::DraftProposal GemmaMtpDraftBackend::Propose(
   return out;
 }
 
+std::vector<speculative::DraftProposal> GemmaMtpDraftBackend::ProposeBatch(
+    std::span<const speculative::DraftProposalRequest> requests) {
+  // Gemma 4 MTP cross-attends each session's live KV without a shared
+  // multi-session draft kernel yet; validate batch invariants and delegate to
+  // the base per-lane path so callers share one unified ProposeBatch contract.
+  return speculative::IDraftBackend::ProposeBatch(requests);
+}
+
 void GemmaMtpDraftBackend::AcceptFeedback(
     std::span<const tokenization::TokenId> accepted,
     tokenization::TokenId correction_token) {

@@ -303,6 +303,10 @@ public:
     std::size_t resident_requests_at_admission{0};
     std::size_t requested_logical_concurrency{1};
     std::size_t physical_execution_width{1};
+    std::size_t mixed_step_attempts{0};
+    std::size_t mixed_step_hits{0};
+    std::size_t mixed_step_refusals{0};
+    std::size_t max_draft_batch_width{0};
     std::size_t max_buffered_output_bytes{0};
     double queue_ms{0.0};
     /// Part of queue_ms spent waiting for a concurrent request to publish

@@ -59,10 +59,10 @@ default prompt (repeat code, then write an article), 256 output tokens, temp 0,
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | 48.1 | 56.5 | 17.8 / 18.0 ms | 5.32 / 5.38 s | 240 |
-| 2 | 4 | 65.3 | 43.1 | 23.3 / 25.2 ms | 7.58 / 7.99 s | 236 |
-| 4 | 8 | 84.8 | 30.2 | 39.0 / 39.9 ms | 11.68 / 12.31 s | 237 |
-| 8 | 16 | 91.1 | 16.8 | 71.6 / 76.6 ms | 21.87 / 22.44 s | 236 |
+| 1 | 2 | 54.7 | 67.0 | 15.0 / 15.0 ms | 4.68 / 4.75 s | 292 |
+| 2 | 4 | 64.2 | 41.5 | 24.2 / 25.6 ms | 7.79 / 8.10 s | 237 |
+| 4 | 8 | 83.5 | 27.9 | 39.4 / 41.5 ms | 12.17 / 12.28 s | 230 |
+| 8 | 16 | 91.6 | 14.8 | 71.6 / 76.7 ms | 22.02 / 22.45 s | 201 |
 
 ## Against llama.cpp, both engines at their defaults
 

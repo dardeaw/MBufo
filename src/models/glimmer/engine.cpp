@@ -1918,7 +1918,10 @@ core::engine::BatchExecStatus Session::PrefillBatch(
   std::uint32_t total = 0;
   for (std::size_t i = 0; i < count; ++i) {
     Session* s = chunks[i].session;
-    if (s == nullptr || s->model_.get() != model || !s->impl_->tap_layers_.empty())
+    if (s == nullptr || s->model_.get() != model ||
+        (!s->impl_->tap_layers_.empty() &&
+         (chunks[i].tap == nullptr || !chunks[i].tap->fn ||
+          chunks[i].tap->layers != s->impl_->tap_layers_)))
       return refuse("glimmer prefill batch session invalid");
     if (!s->impl_->input_rows.empty())
       return refuse("glimmer prefill batch session carries image rows");
@@ -2023,6 +2026,17 @@ core::engine::BatchExecStatus Session::PrefillBatch(
       }
     }
     ForwardLayerPost(*chunks[0].session, il, total, i0.length, stream, nullptr);
+    for (std::size_t i = 0; i < count; ++i) {
+      TapSink* tap = chunks[i].tap;
+      if (tap == nullptr || !tap->fn)
+        continue;
+      for (const std::uint32_t tapped : tap->layers) {
+        if (tapped == il) {
+          tap->fn(il, i0.hidden + static_cast<std::size_t>(off[i]) * hidden,
+                  rows[i], chunks[i].session->impl_->length);
+        }
+      }
+    }
   }
   for (std::size_t i = 0; i < count; ++i) {
     auto& impl = *chunks[i].session->impl_;

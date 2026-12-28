@@ -267,6 +267,74 @@ speculative::DraftProposal GlimmerDflashDraftBackend::Propose(
   return out;
 }
 
+std::vector<speculative::DraftProposal> GlimmerDflashDraftBackend::ProposeBatch(
+    std::span<const speculative::DraftProposalRequest> requests) {
+  if (requests.size() < 2)
+    return IDraftBackend::ProposeBatch(requests);
+  std::vector<GlimmerDflashDraftBackend*> backends;
+  backends.reserve(requests.size());
+  for (std::size_t index = 0; index < requests.size(); ++index) {
+    auto* backend =
+        dynamic_cast<GlimmerDflashDraftBackend*>(requests[index].backend);
+    if (backend == nullptr || backend->draft_model_ != draft_model_ ||
+        requests[index].temperature > 0.0F) {
+      return IDraftBackend::ProposeBatch(requests);
+    }
+    for (std::size_t previous = 0; previous < index; ++previous) {
+      if (backends[previous] == backend)
+        throw std::invalid_argument("Glimmer DFlash batch repeats a session");
+    }
+    backends.push_back(backend);
+  }
+  std::vector<speculative::DraftProposal> out(requests.size());
+  std::vector<draft::DraftSession::BlockLane> lanes;
+  std::vector<std::size_t> owners;
+  std::vector<std::uint32_t> bases;
+  lanes.reserve(requests.size());
+  owners.reserve(requests.size());
+  bases.reserve(requests.size());
+  for (std::size_t index = 0; index < requests.size(); ++index) {
+    auto& self = *backends[index];
+    const auto& req = requests[index];
+    out[index].start_pos = req.position;
+    if (!self.primed_ || req.tokens.empty() || req.max_tokens == 0)
+      continue;
+    auto& session = *self.draft_session_;
+    const std::uint32_t base = session.Length();
+    if (base == 0 || req.position != base)
+      continue;
+    std::uint32_t k = std::min(req.max_tokens, self.max_draft_tokens_);
+    const std::uint32_t room = self.draft_model_->MaxContext();
+    if (req.position + k > room)
+      k = req.position < room ? room - req.position : 0;
+    if (k == 0)
+      continue;
+    lanes.push_back({.session = &session,
+                     .anchor = static_cast<std::int32_t>(req.tokens.back()),
+                     .start_pos = base - 1,
+                     .count = k});
+    owners.push_back(index);
+    bases.push_back(base);
+  }
+  if (lanes.empty())
+    return out;
+  if (!draft::DraftSession::ProposeBlocks(lanes)) {
+    for (std::size_t i = 0; i < lanes.size(); ++i)
+      (void)lanes[i].session->Rewind(bases[i], nullptr);
+    return std::vector<speculative::DraftProposal>(requests.size());
+  }
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const std::size_t owner = owners[i];
+    auto& self = *backends[owner];
+    auto& lane = lanes[i];
+    out[owner].tokens.assign(lane.tokens.begin(), lane.tokens.end());
+    self.propose_pos_ = lane.start_pos;
+    self.proposed_ = lane.count;
+    self.proposal_active_ = true;
+  }
+  return out;
+}
+
 bool GlimmerDflashDraftBackend::ProposePending(
     std::span<PendingProposal> requests) {
   std::vector<draft::DraftSession::BlockLane> lanes;

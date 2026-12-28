@@ -99,6 +99,9 @@ class GemmaMtpDraftBackend final : public speculative::IDraftBackend {
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t current_pos, std::uint32_t max_tokens) override;
 
+  [[nodiscard]] std::vector<speculative::DraftProposal> ProposeBatch(
+      std::span<const speculative::DraftProposalRequest> requests) override;
+
   [[nodiscard]] bool SupportsSampledProposals() const noexcept override {
     return false;
   }

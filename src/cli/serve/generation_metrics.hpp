@@ -325,6 +325,14 @@ inline std::string GenerationLogDetails(
         << result.component_cache->captured_bytes
         << " cache_global_ledger_bytes="
         << result.component_cache->ledger.total_bytes;
+  if (result.mixed_step_attempts > 0)
+    out << " mixed_attempts=" << result.mixed_step_attempts
+        << " mixed_hits=" << result.mixed_step_hits
+        << " mixed_refusals=" << result.mixed_step_refusals
+        << " mixed_hit_pct="
+        << 100.0 * result.mixed_step_hits / result.mixed_step_attempts;
+  if (result.max_draft_batch_width > 0)
+    out << " draft_batch_max_width=" << result.max_draft_batch_width;
   if (result.draft_tokens > 0)
     out << " acceptance_pct="
         << 100.0 * result.draft_accepted_tokens / result.draft_tokens;

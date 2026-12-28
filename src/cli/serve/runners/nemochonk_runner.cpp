@@ -309,6 +309,11 @@ public:
           const std::size_t i = group[k];
           auto& st = Require(decodes[i].state.get());
           owner->Finish(st, std::move(results[k]), working[i], steps[i]);
+          if (group.size() >= 2) {
+            steps[i].execution_plan = {
+                .kind = TextExecutionPlanKind::kBatched,
+                .physical_width = group.size()};
+          }
         }
       }
       for (std::size_t i = 0; i < n; ++i)
