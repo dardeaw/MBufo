@@ -3,7 +3,14 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
-## Unreleased
+## v1.9.4 (2026-12-28) - Flint v1.1 engine, merged DFlash2 batched decoding, and FlashWmmaDbl32
+
+Patch release since v1.9.3. Adds the Flint v1.1 (39.8B-A2.5B) engine with
+DFlash2 speculative decoding and merged batched verification, double-buffered
+`FlashWmmaDbl32Kernel` prefill attention for `gfx1151`, shared DFlash2
+`PrimeRowsBatch` / `ScoreLattices` head GEMM acceleration, and concurrent
+draft verification gating. Also includes the G1-G10 quality verification gates
+merged on `main`.
 
 ### New features
 
