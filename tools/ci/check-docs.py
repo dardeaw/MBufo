@@ -10,7 +10,9 @@ Validates:
 
 import argparse
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
@@ -250,6 +252,15 @@ def main() -> int:
     md_files = find_markdown_files(repo_root)
     links_count, link_errors = check_links_and_anchors(repo_root, md_files)
     all_errors.extend(link_errors)
+
+    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
+        gate = Path(__file__).with_name("check_verification_evidence.py")
+        try:
+            result = subprocess.run([sys.executable, str(gate), "--root", str(repo_root)])
+            if result.returncode:
+                all_errors.append("verification evidence gate failed")
+        except OSError as error:
+            all_errors.append(f"verification evidence gate could not run: {error}")
 
     if all_errors:
         print(f"\n[check-docs] FAILED: Found {len(all_errors)} documentation errors:")

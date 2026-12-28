@@ -68,3 +68,15 @@ python3 tools/ci/contract_audit.py --repo . --check
   `tools/h3/`等：專用工具，依模型需求使用。
 
 本次只建立文件與連結，**沒有刪除 alias或現有工具**。
+
+## Evidence gate
+
+The OOP contracts CI runs `tools/ci/check_verification_evidence.py` through
+`check-docs.py` for pull requests. The PR template fields are required.
+
+For a newly added engine, `devlab.json` must also declare `manifest`,
+`quality`, `ledger`, and a non-empty `suites` list. The manifest must contain
+an `engines` list, and the JSONL ledger must contain a `passed` entry matching
+the PR raw JSON path, with a SHA-256 and passing results for every required
+suite. Changes under `src/models/` or `src/cli/serve/` require real binary,
+JSON evidence, verdict, SKIP declaration, and minimal repro/regression evidence.
