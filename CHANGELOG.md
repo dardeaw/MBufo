@@ -3,6 +3,30 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.5 (2026-12-29) - NPU backend on by default
+
+Patch release since v1.9.4. The XDNA2 NPU backend is now ON by default
+(`MBUFO_ENABLE_NPU=ON`): ASR, TTS, vision, embedding, reranking and image
+paths, plus the NPU+CPU chat paths, work out of the box for Windows users
+once the open-source FastFlow SDK is installed. SDK include/lib dirs
+auto-fill from `FASTFLOW_SDK_DIR`; when the SDK is missing, configure
+warns loudly with install guidance and builds without the NPU backend
+for that run only, so SDK-less machines (CI) keep configuring. Opt out
+explicitly with `-DMBUFO_ENABLE_NPU=OFF`. Also includes the PR
+verification-evidence gate merged on `main` (#23).
+
+### Build
+
+- **NPU backend default ON** (`CMakeLists.txt`, `docs/WINDOWS_NPU_PORT.md`):
+  - `MBUFO_ENABLE_NPU` default flips OFF -> ON; with `FASTFLOW_SDK_DIR`
+    pointing at the extracted SDK root, the three SDK dirs are picked
+    up automatically.
+  - Missing SDK: loud configure warning with install guidance and the
+    NPU library block skipped for that build (never a silent GPU-only
+    build, never a broken configure on SDK-less CI runners).
+  - `FASTFLOW_SDK_DIR` set but incomplete: hard configure error naming
+    the missing dirs.
+
 ## v1.9.4 (2026-12-28) - Flint v1.1 engine, merged DFlash2 batched decoding, and FlashWmmaDbl32
 
 Patch release since v1.9.3. Adds the Flint v1.1 (39.8B-A2.5B) engine with
