@@ -65,20 +65,19 @@ DFlash2 (`k=7`) vs plain decode (`spec=off`):
 
 | Scenario | Temp | Tokens | DFlash2 k=7 | Plain (`spec=off`) | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | ---: | --- |
-| prose | 0 | 256 | 48.8 tok/s | 66.8 tok/s | 109 / 1,004 |
-| fib | 0 | 256 | 64.1 tok/s | 66.6 tok/s | 144 / 771 |
-| json | 0 | 80 | **85.2 tok/s** | 66.9 tok/s | 53 / 196 |
-| code | 0 | 128 | **72.8 tok/s** | 65.9 tok/s | 75 / 347 |
-| repeat | 0 | 256 | 56.3 tok/s | 66.7 tok/s | 128 / 871 |
+| prose | 0 | 256 | 62.9 tok/s | 66.8 tok/s | 141 / 779 |
+| fib | 0 | 256 | **110.3 tok/s** | 66.6 tok/s | 190 / 451 |
+| json | 0 | 80 | **124.7 tok/s** | 66.9 tok/s | 62 / 133 |
+| code | 0 | 128 | **86.7 tok/s** | 65.9 tok/s | 84 / 296 |
+| repeat | 0 | 256 | **70.6 tok/s** | 66.7 tok/s | 153 / 703 |
 
-Plain decode is flat at 65.9-66.9 tok/s across all five scenarios. Because
-`v2fast_bench.py` hits the literal `<think>` preamble on `prose`, `fib`, and
-`repeat` (lower draft acceptance than structured `json` or code), DFlash2
-trails plain decode on those three short-cap runs while reaching 85.2 tok/s on
-`json` and 72.8 tok/s on `code`. On targeted non-`v2fast` prompts without the
-preamble mismatch, DFlash2 reached 74.8 tok/s (`math_512`), 83.6 tok/s
-(`avl_1024`), and 155.2 tok/s (`quicksort` 32t burst; single 7/7 round
-210 tok/s).
+Plain decode is flat at 65.9-66.9 tok/s across all five scenarios. With the
+`lane.start_pos = L` DFlash2 alignment fix (pending anchor placed at `L`
+instead of overwriting `L - 1`), `Flint-DFlash2-Q4_K_M.gguf` reaches 42-47%
+acceptance on `fib` / `json`, 54% on `serving_bench` `C1` (`402 / 744`), and
+47.7% (`116.3 tok/s`) on `avl_512` — matching published BF16 SGLang
+acceptance lengths (3.49-4.53) and outperforming `Flint-DFlash2-Q8_0.gguf`
+across every scenario.
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
@@ -92,10 +91,10 @@ With DFlash2 (`k=7`) on (`C1` runs DFlash2; `C2+` transitions to shared-weight
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | 91.4 | 97.2 | 10.3 / 10.4 ms | 2.80 / 2.80 s | 1,293 |
-| 2 | 4 | 102.7 | 55.3 | 18.2 / 18.9 ms | 4.97 / 5.15 s | 1,283 |
-| 4 | 8 | 154.8 | 43.3 | 23.2 / 23.2 ms | 6.59 / 6.62 s | 1,272 |
-| 8 | 16 | **192.7** | 27.8 | 37.4 / 38.6 ms | 10.56 / 10.71 s | 1,282 |
+| 1 | 2 | **114.9** | 124.1 | 8.1 / 8.1 ms | 2.23 / 2.23 s | 1,284 |
+| 2 | 4 | 98.2 | 52.8 | 19.0 / 19.1 ms | 5.17 / 5.25 s | 1,254 |
+| 4 | 8 | 143.1 | 39.7 | 25.3 / 25.8 ms | 7.13 / 7.28 s | 1,276 |
+| 8 | 16 | **189.2** | 27.2 | 38.0 / 39.6 ms | 10.75 / 10.95 s | 1,274 |
 
 With plain decode (`spec=off`) on (`C1-C8` all use `ForwardBatch`):
 

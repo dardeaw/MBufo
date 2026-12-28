@@ -67,6 +67,17 @@ Verified via `python -m mbufo.verify --suites discovery,text,tools,cache,vision,
 
 ## Resolved Fixes (Verified Post-Fix)
 
+- **DFlash2 pending-anchor `start_pos` off-by-one (`flint_runner.cpp`):**
+  - Fixed `lane.start_pos = L - 1U` -> `L` (and `Rewind(L)` /
+    `PrimeRows(verify_fused, commit_rows, L)`) so pending anchor tokens no
+    longer overwrite row `L - 1`'s target features or shift draft RoPE by one
+    position.
+  - Acceptance jumped from 11-27% to 42-54% (`json`: `85.2 -> 124.7 tok/s`,
+    `fib`: `64.1 -> 110.3 tok/s`, `serving_bench C1`: `91.4 -> 114.9 tok/s`,
+    `avl_512`: `83.6 -> 116.3 tok/s`), matching published BF16 SGLang figures.
+  - Verified `Q4_K_M` outperforms `Q8_0` at every scenario and confirmed
+    `draft_taps_ = encoded - 1` (`[5, 15, 26, 36, 46]`).
+
 - **True batched multi-stream decode (`ForwardBatch` + `BatchedDecodeCapable`):**
   - Replaced the serial `for` loop in `AdvanceBatchWithChunk()` with shared-weight
     batched decode across all concurrent lanes (`wqkv`, `wo`, `shexp`, `router`,

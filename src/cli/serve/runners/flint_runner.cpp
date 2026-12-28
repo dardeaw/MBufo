@@ -810,8 +810,7 @@ class FlintTextRunner final : public HipTextModelRunner {
 
     const std::uint32_t L = st.session().Length();
     const std::int32_t pending = st.pending_token();
-    if (L == 0 || L + 1 >= max_context_ || ds->Length() != L ||
-        st.tail_feats().size() != st.feat_width()) {
+    if (L == 0 || L + 1 >= max_context_ || ds->Length() != L) {
       std::string err;
       if (!st.session().Evaluate(pending, &err)) {
         throw std::runtime_error("Flint pending advance failed: " + err);
@@ -844,7 +843,7 @@ class FlintTextRunner final : public HipTextModelRunner {
     models::glimmer::draft::DraftSession::BlockLane lane;
     lane.session = ds;
     lane.anchor = pending;
-    lane.start_pos = L - 1U;
+    lane.start_pos = L;
     lane.count = k;
     std::string derr;
     if (!models::glimmer::draft::DraftSession::ProposeBlocks({&lane, 1}, &derr) ||
@@ -967,17 +966,9 @@ class FlintTextRunner final : public HipTextModelRunner {
       return result;
     }
 
-    // Rewind overlapping draft block and re-inject true target features.
-    if (ds->Rewind(L - 1U, &derr)) {
-      std::vector<float> commit_feats;
-      commit_feats.reserve(static_cast<std::size_t>(commit_rows + 1U) * fw);
-      commit_feats.insert(commit_feats.end(), st.tail_feats().begin(),
-                          st.tail_feats().end());
-      commit_feats.insert(
-          commit_feats.end(), verify_fused.begin(),
-          verify_fused.begin() +
-              static_cast<std::ptrdiff_t>(static_cast<std::size_t>(commit_rows) * fw));
-      if (ds->PrimeRows(commit_feats, commit_rows + 1U, L - 1U, &derr)) {
+    // Replace the draft block at L with true verified target features.
+    if (ds->Rewind(L, &derr)) {
+      if (ds->PrimeRows(verify_fused, commit_rows, L, &derr)) {
         st.tail_feats().assign(
             verify_fused.begin() +
                 static_cast<std::ptrdiff_t>(static_cast<std::size_t>(accepted) * fw),
