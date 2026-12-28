@@ -792,6 +792,8 @@ public:
                     shared_draft_ != nullptr ? std::size_t{8} : std::size_t{0},
                 .prefix_reuse = false,
                 .mixed_prefill_decode = true,
+                .prefill_chunks_at_frontier = true,
+                .shared_prefill_chunks = true,
             },
         .persistence = std::nullopt,
     };
@@ -1412,7 +1414,7 @@ public:
   }
   [[nodiscard]] const JointPrefillCapable* JointPrefillOps()
       const noexcept override {
-    return shared_draft_ == nullptr ? &joint_prefill_ : nullptr;
+    return &joint_prefill_;
   }
   [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
       const noexcept override {
@@ -1554,8 +1556,7 @@ public:
     explicit JointPrefillImpl(const GlimmerTextRunner* o) : owner(o) {}
     [[nodiscard]] BatchExecStatus PrefillChunks(
         std::span<TextRunnerPrefillLane> lanes) const override {
-      if (owner->shared_draft_ != nullptr || lanes.size() < 2 ||
-          lanes.size() > kGlimmerMaxBatchLanes)
+      if (lanes.size() < 2 || lanes.size() > kGlimmerMaxBatchLanes)
         return BatchExecStatus::kRefused;
       const std::size_t cap = GlimmerSession::PrefillChunkRows();
       std::size_t total = 0;
@@ -1588,27 +1589,85 @@ public:
       prefixes.reserve(chosen.size());
       std::vector<GlimmerSession::ChunkItem> chunks;
       chunks.reserve(chosen.size());
+      std::vector<GlimmerSession::TapSink> sinks(chosen.size());
+      std::vector<std::vector<float>> tap_hosts(chosen.size());
+      hip::PinnedCopier pinned_copier(nullptr, std::size_t{16} << 20);
+      std::vector<bool> with_taps(chosen.size(), false);
+      std::string error;
       for (std::size_t k = 0; k < chosen.size(); ++k) {
         auto& lane = lanes[chosen[k]];
-        prefixes.push_back(GlimmerEngineTokens(
-            lane.prompt.first(lane.offset + consumed_rows[k])));
-        chunks.push_back({&RequireGlimmerState(lane.state.get()).session(),
+        auto& st = RequireGlimmerState(lane.state.get());
+        const std::size_t next = lane.offset + consumed_rows[k];
+        prefixes.push_back(GlimmerEngineTokens(lane.prompt.first(next)));
+        GlimmerSession::TapSink* sink_ptr = nullptr;
+        if (owner->shared_draft_ != nullptr && st.speculative_enabled()) {
+          const auto tap_ids = st.draft().TargetHiddenLayerIds();
+          if (lane.offset == 0) {
+            st.ResetSpeculative();
+            if (!st.session().EnableDraftTaps(tap_ids, &error))
+              throw std::runtime_error("Glimmer draft taps failed: " + error);
+            constexpr std::size_t kRecomputeShared = 256;
+            const auto synced = st.session().SyncedTokens();
+            const auto shared =
+                std::ranges::mismatch(synced, prefixes.back()).in1 -
+                synced.begin();
+            if (static_cast<std::size_t>(shared) <= kRecomputeShared)
+              st.session().TruncateTo(0);
+          }
+          st.BeginFeatures(lane.offset, next, lane.state.get().prefill_marks());
+          auto& sink = sinks[k];
+          auto& tap_host = tap_hosts[k];
+          sink.layers.assign(tap_ids.begin(), tap_ids.end());
+          sink.fn = [&st, &sink, &tap_host, &pinned_copier](
+                        std::uint32_t layer, const float* d_rows,
+                        std::uint32_t n, std::uint32_t start) {
+            st.NoteFeatureStart(start);
+            const auto [lo, hi] = st.WantedFeatures(start, n);
+            if (lo >= hi)
+              return;
+            for (std::size_t slot = 0; slot < sink.layers.size(); ++slot) {
+              if (sink.layers[slot] != layer)
+                continue;
+              const std::size_t elems = (hi - lo) * st.hidden();
+              tap_host.resize(elems);
+              if (pinned_copier.ToHost(tap_host.data(),
+                                       d_rows + (lo - start) * st.hidden(),
+                                       elems * sizeof(float)) != hipSuccess)
+                throw std::runtime_error("Glimmer DFlash feature capture failed");
+              st.StoreTapRows(slot, lo, hi - lo, tap_host.data());
+            }
+          };
+          sink_ptr = &sink;
+          with_taps[k] = true;
+        }
+        chunks.push_back({&st.session(),
                           std::span<const std::int32_t>(prefixes.back()),
-                          lane.offset});
+                          lane.offset, sink_ptr});
       }
-      std::string error;
       const auto status = GlimmerSession::PrefillBatch(chunks, &error);
       if (status != BatchExecStatus::kExecuted) {
         if (status == BatchExecStatus::kRefused)
           return BatchExecStatus::kRefused;
-        for (const auto idx : chosen)
-          RequireGlimmerState(lanes[idx].state.get()).set_position(0);
+        for (std::size_t k = 0; k < chosen.size(); ++k) {
+          auto& st = RequireGlimmerState(lanes[chosen[k]].state.get());
+          st.set_position(0);
+          if (with_taps[k])
+            st.ResetSpeculative();
+        }
         throw std::runtime_error("Glimmer multi-prefill failed: " + error);
       }
       for (std::size_t k = 0; k < chosen.size(); ++k) {
         auto& lane = lanes[chosen[k]];
+        auto& st = RequireGlimmerState(lane.state.get());
         const std::size_t next = lane.offset + consumed_rows[k];
-        RequireGlimmerState(lane.state.get()).set_position(next);
+        if (with_taps[k]) {
+          st.EndFeatures(lane.offset, next);
+          if (next == lane.prompt.size() &&
+              !st.PrimeDraft(lane.prompt.first(next))) {
+            st.ResetSpeculative();
+          }
+        }
+        st.set_position(next);
         lane.step = {.consumed_tokens = consumed_rows[k],
                      .decode_ready = next == lane.prompt.size()};
         lane.ran = true;
