@@ -99,10 +99,10 @@ official sampling (temp 1.0) in every row, not the temperature in the first colu
 
 | Clients | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1** | 123.1 | 114.9 | 68.6 | 29.3 | 48.1 | 64.0 | 46.3 | 34.6 |
-| **2** | 138.7 | 98.2 | 102.2 | 36.7 | 65.3 | 83.3 | 52.2 | 45.1 |
-| **4** | 167.4 | 143.1 | 121.8 | 53.4 | 84.8 | 99.5 | 64.1 | 62.6 |
-| **8** | 191.9 | 189.2 | 152.1 | 64.2 | 91.1 | 112.5 | 104.8 | 79.0 |
+| **1** | 123.1 | 113.5 | 68.6 | 29.3 | 48.1 | 64.0 | 46.3 | 34.6 |
+| **2** | 138.7 | 129.4 | 102.2 | 36.7 | 65.3 | 83.3 | 52.2 | 45.1 |
+| **4** | 167.4 | 180.1 | 121.8 | 53.4 | 84.8 | 99.5 | 64.1 | 62.6 |
+| **8** | 191.9 | 218.0 | 152.1 | 64.2 | 91.1 | 112.5 | 104.8 | 79.0 |
 
 Total output of all clients together, 256 tokens per reply, prompt: copy code, then write an article (`tools/bench/serving_bench.py throughput`).
 

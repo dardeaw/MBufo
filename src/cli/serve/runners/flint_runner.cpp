@@ -997,11 +997,349 @@ class FlintTextRunner final : public HipTextModelRunner {
    public:
     explicit BatchedDecodeOp(const FlintTextRunner& owner) : owner_(owner) {}
     [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 8; }
+    [[nodiscard]] bool TrySpeculativeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const {
+      const std::size_t n = decodes.size();
+      if (owner_.draft_model_ == nullptr || n < 2 ||
+          n > FlintSession::kMaxVerify) {
+        return false;
+      }
+      struct SpecLane {
+        std::size_t lane_idx{0};
+        FlintTextRunnerState* st{nullptr};
+        models::glimmer::draft::DraftSession* ds{nullptr};
+        std::uint32_t L{0};
+        std::int32_t pending{0};
+        std::uint32_t k{0};
+        std::vector<std::int32_t> vtoks;
+        std::vector<float> verify_raw;
+        FlintSession::TapSink sink;
+      };
+      std::vector<std::size_t> first_lanes;
+      std::vector<SpecLane> spec_lanes;
+      first_lanes.reserve(n);
+      spec_lanes.reserve(n);
+
+      for (std::size_t i = 0; i < n; ++i) {
+        auto& st = RequireFlintState(decodes[i].state.get());
+        auto* ds = st.draft_session();
+        auto& sampler = decodes[i].sampler.get();
+        if (decodes[i].max_tokens == 0 || ds == nullptr || !st.draft_primed() ||
+            st.position() >= owner_.max_context_ ||
+            sampler.ForcedToken().has_value() ||
+            sampler.config().constraint != nullptr ||
+            sampler.NeedsConstraintMask() ||
+            sampler.config().logprobs.has_value()) {
+          return false;
+        }
+        const std::uint32_t L = st.session().Length();
+        if (L == 0 || L + 1 >= owner_.max_context_ || ds->Length() != L) {
+          return false;
+        }
+        if (st.speculative_pending()) {
+          spec_lanes.push_back(SpecLane{
+              .lane_idx = i,
+              .st = &st,
+              .ds = ds,
+              .L = L,
+              .pending = st.pending_token(),
+          });
+        } else {
+          if (st.session().Logits().empty()) return false;
+          first_lanes.push_back(i);
+        }
+      }
+
+      const std::uint32_t spec_n = static_cast<std::uint32_t>(spec_lanes.size());
+      if (spec_n > 0) {
+        // Keep 2-lane speculative verify within total_rows <= 8 so it stays on
+        // the fused MoeVerifyQ4KQ5KUnique kernel (~33 ms/round vs ~57 ms on
+        // RoutedF16PairGemm at n=16). Higher concurrency amortizes the tiled
+        // MoE path and benefits from the full draft width.
+        const std::uint32_t unique_cap =
+            (spec_n == 2U) ? (FlintSession::kMaxVerify / 2U - 1U)
+                           : (FlintSession::kMaxVerify - 1U);
+        const std::uint32_t max_k_by_batch = std::min<std::uint32_t>(
+            unique_cap, (FlintSession::kMaxVerifyBatch / spec_n) - 1U);
+        for (SpecLane& sl : spec_lanes) {
+          const std::size_t max_tokens = decodes[sl.lane_idx].max_tokens;
+          sl.k = std::min<std::uint32_t>({
+              owner_.max_draft_tokens_,
+              max_k_by_batch,
+              owner_.max_context_ - sl.L - 1U,
+              max_tokens > 1 ? static_cast<std::uint32_t>(max_tokens - 1) : 0U,
+          });
+          if (sl.k == 0) return false;
+        }
+      }
+
+      std::vector<TextDecodeStep> steps(n);
+      auto emit_token = [&](FlintTextRunnerState& st, TextDecodeStep& out,
+                            std::int32_t tok) {
+        if (out.stop) return;
+        if (st.stop_at_eos() && owner_.model_->IsStopToken(tok)) {
+          out.stop = true;
+          return;
+        }
+        out.selections.push_back(TextDecodeSelection{
+            .stop = false,
+            .token = static_cast<TextRunnerToken>(tok),
+            .piece = owner_.model_->Decode(
+                std::span<const std::int32_t>{&tok, 1}),
+            .logprobs = std::nullopt});
+      };
+
+      if (spec_n > 0) {
+        std::vector<models::glimmer::draft::DraftSession::BlockLane> block_lanes(
+            spec_n);
+        for (std::uint32_t idx = 0; idx < spec_n; ++idx) {
+          block_lanes[idx].session = spec_lanes[idx].ds;
+          block_lanes[idx].anchor = spec_lanes[idx].pending;
+          block_lanes[idx].start_pos = spec_lanes[idx].L;
+          block_lanes[idx].count = spec_lanes[idx].k;
+        }
+        std::string derr;
+        if (!models::glimmer::draft::DraftSession::ProposeBlocks(block_lanes,
+                                                                 &derr)) {
+          return false;
+        }
+        for (std::uint32_t idx = 0; idx < spec_n; ++idx) {
+          if (block_lanes[idx].tokens.empty()) return false;
+        }
+
+        const std::uint32_t hidden =
+            owner_.model_->weights().config.hidden_size;
+        const std::size_t vocab = owner_.model_->VocabSize();
+        const hipStream_t lead_stream = spec_lanes[0].st->session().Stream();
+        std::vector<FlintSession::VerifyBatchItem> vitems(spec_n);
+        for (std::uint32_t idx = 0; idx < spec_n; ++idx) {
+          SpecLane& sl = spec_lanes[idx];
+          const auto drafted_n =
+              static_cast<std::uint32_t>(block_lanes[idx].tokens.size());
+          const std::uint32_t v_rows = drafted_n + 1U;
+          sl.vtoks.reserve(v_rows);
+          sl.vtoks.push_back(sl.pending);
+          for (std::uint32_t t = 0; t < drafted_n; ++t) {
+            sl.vtoks.push_back(block_lanes[idx].tokens[t]);
+          }
+          const auto& taps = sl.st->draft_taps();
+          sl.verify_raw.resize(
+              taps.size() * static_cast<std::size_t>(v_rows) * hidden);
+          sl.sink.layers = taps;
+          SpecLane* slp = &sl;
+          sl.sink.fn = [slp, &taps, hidden, v_rows, lead_stream](
+                           std::uint32_t layer, const float* d_rows,
+                           std::uint32_t n_toks, std::uint32_t) {
+            if (n_toks != v_rows) return;
+            for (std::size_t s = 0; s < taps.size(); ++s) {
+              if (taps[s] != layer) continue;
+              float* dst = slp->verify_raw.data() +
+                           s * static_cast<std::size_t>(v_rows) * hidden;
+              (void)hipMemcpyAsync(
+                  dst, d_rows,
+                  static_cast<std::size_t>(v_rows) * hidden * sizeof(float),
+                  hipMemcpyDeviceToHost, lead_stream);
+              break;
+            }
+          };
+          vitems[idx] = FlintSession::VerifyBatchItem{
+              .session = &sl.st->session(),
+              .tokens = sl.vtoks,
+              .start_pos = sl.L,
+              .tap_sink = &sl.sink,
+          };
+        }
+
+        std::vector<std::vector<std::int32_t>> vbest;
+        std::vector<std::uint32_t> row_offsets;
+        std::string verr;
+        const float* logits_base = nullptr;
+        if (spec_n >= 2) {
+          if (!FlintSession::VerifyBatch(vitems, vbest, row_offsets, &verr)) {
+            throw std::runtime_error("Flint VerifyBatch failed: " + verr);
+          }
+          logits_base = spec_lanes[0].st->session().VerifyBatchLogitsDevice();
+        } else {
+          vbest.resize(1);
+          row_offsets = {0U};
+          if (!spec_lanes[0].st->session().Verify(
+                  spec_lanes[0].vtoks, spec_lanes[0].L, vbest[0], &verr,
+                  &spec_lanes[0].sink)) {
+            throw std::runtime_error("Flint Verify failed: " + verr);
+          }
+          logits_base = spec_lanes[0].st->session().VerifyLogitsDevice();
+        }
+
+        std::vector<float> row_host;
+        std::vector<std::vector<float>> prime_feats_buf;
+        std::vector<models::glimmer::draft::DraftSession::PrimeLane>
+            prime_lanes;
+        std::vector<SpecLane*> prime_owners;
+        std::vector<std::uint32_t> prime_accepted;
+        prime_feats_buf.reserve(spec_n);
+        prime_lanes.reserve(spec_n);
+        prime_owners.reserve(spec_n);
+        prime_accepted.reserve(spec_n);
+
+        for (std::uint32_t idx = 0; idx < spec_n; ++idx) {
+          SpecLane& sl = spec_lanes[idx];
+          FlintTextRunnerState& st = *sl.st;
+          TextDecodeStep& result = steps[sl.lane_idx];
+          auto& sampler = decodes[sl.lane_idx].sampler.get();
+          const auto drafted_n =
+              static_cast<std::uint32_t>(block_lanes[idx].tokens.size());
+          const std::uint32_t v_rows = drafted_n + 1U;
+          const auto& taps = st.draft_taps();
+          const std::uint32_t fw = st.feat_width();
+
+          sampling::SamplerState working = sampler;
+          const bool plain_greedy = !sampler.config().uses_random_sampling() &&
+                                    !sampler.config().penalties_enabled();
+          auto choose = [&](std::uint32_t row_idx) -> std::int32_t {
+            if (plain_greedy && !working.NeedsConstraintMask()) {
+              return vbest[idx][row_idx];
+            }
+            row_host.resize(vocab);
+            const float* src =
+                logits_base +
+                static_cast<std::size_t>(row_offsets[idx] + row_idx) * vocab;
+            if (hipMemcpyAsync(row_host.data(), src, vocab * sizeof(float),
+                               hipMemcpyDeviceToHost,
+                               lead_stream) != hipSuccess ||
+                hipStreamSynchronize(lead_stream) != hipSuccess) {
+              throw std::runtime_error("Flint batch verify logit copy failed");
+            }
+            return static_cast<std::int32_t>(working.Sample(row_host));
+          };
+
+          std::uint32_t accepted = 0;
+          std::int32_t bonus = 0;
+          for (std::uint32_t t = 0; t < drafted_n; ++t) {
+            const std::int32_t picked = choose(t);
+            if (picked == block_lanes[idx].tokens[t]) {
+              working.Accept(static_cast<sampling::TokenId>(picked));
+              ++accepted;
+            } else {
+              bonus = picked;
+              break;
+            }
+          }
+          if (accepted == drafted_n) {
+            bonus = choose(drafted_n);
+          }
+          sampler.CopyDrawStateFrom(working);
+
+          st.add_draft_stats(drafted_n, accepted);
+          result.draft_rounds = 1;
+          result.draft_tokens = drafted_n;
+          result.draft_accepted_tokens = accepted;
+          for (std::uint32_t t = 0; t < accepted; ++t) {
+            emit_token(st, result, block_lanes[idx].tokens[t]);
+          }
+          emit_token(st, result, bonus);
+
+          const std::uint32_t commit_rows = accepted + 1U;
+          st.session().TruncateTo(sl.L + commit_rows);
+          if (result.stop) {
+            const std::uint32_t visible =
+                sl.L + 1U + static_cast<std::uint32_t>(result.selections.size());
+            if (visible < st.session().Length()) {
+              st.session().TruncateTo(visible);
+            }
+            st.set_speculative_pending(false);
+            st.set_draft_primed(false);
+            st.set_position(st.session().Length());
+            continue;
+          }
+
+          auto& verify_fused = prime_feats_buf.emplace_back(
+              static_cast<std::size_t>(commit_rows) * fw);
+          for (std::size_t s = 0; s < taps.size(); ++s) {
+            const float* src =
+                sl.verify_raw.data() +
+                s * static_cast<std::size_t>(v_rows) * hidden;
+            for (std::uint32_t r = 0; r < commit_rows; ++r) {
+              std::memcpy(
+                  verify_fused.data() + static_cast<std::size_t>(r) * fw +
+                      s * hidden,
+                  src + static_cast<std::size_t>(r) * hidden,
+                  hidden * sizeof(float));
+            }
+          }
+          std::string perr;
+          if (sl.ds->Rewind(sl.L, &perr)) {
+            prime_lanes.push_back(
+                models::glimmer::draft::DraftSession::PrimeLane{
+                    .session = sl.ds,
+                    .feats = verify_fused,
+                    .count = commit_rows,
+                    .start_pos = sl.L,
+                });
+            prime_owners.push_back(&sl);
+            prime_accepted.push_back(accepted);
+          } else {
+            st.set_draft_primed(false);
+          }
+          st.set_pending_token(bonus);
+          st.set_speculative_pending(true);
+          st.set_position(sl.L + commit_rows + 1U);
+        }
+
+        if (!prime_lanes.empty()) {
+          std::string perr;
+          if (models::glimmer::draft::DraftSession::PrimeRowsBatch(prime_lanes,
+                                                                   &perr)) {
+            for (std::size_t p = 0; p < prime_lanes.size(); ++p) {
+              SpecLane& sl = *prime_owners[p];
+              const std::uint32_t fw = sl.st->feat_width();
+              const auto& vf = prime_lanes[p].feats;
+              sl.st->tail_feats().assign(
+                  vf.begin() +
+                      static_cast<std::ptrdiff_t>(
+                          static_cast<std::size_t>(prime_accepted[p]) * fw),
+                  vf.end());
+            }
+          } else {
+            for (SpecLane* sl : prime_owners) {
+              sl->st->set_draft_primed(false);
+            }
+          }
+        }
+      }
+
+      for (const std::size_t i : first_lanes) {
+        auto& st = RequireFlintState(decodes[i].state.get());
+        auto& sampler = decodes[i].sampler.get();
+        TextDecodeStep& result = steps[i];
+        const auto first_tok =
+            static_cast<std::int32_t>(sampler.Sample(st.session().Logits()));
+        emit_token(st, result, first_tok);
+        if (result.stop) {
+          std::string err;
+          (void)st.session().Evaluate(first_tok, &err);
+          st.set_position(st.session().Length());
+          st.set_speculative_pending(false);
+          st.set_draft_primed(false);
+        } else {
+          st.set_pending_token(first_tok);
+          st.set_speculative_pending(true);
+          st.set_position(st.session().Length() + 1);
+        }
+      }
+
+      *steps_out = std::move(steps);
+      return true;
+    }
+
     [[nodiscard]] core::engine::BatchExecStatus DecodeBatch(
         std::span<const TextRunnerDecode> decodes,
         std::vector<TextDecodeStep>* steps_out) const override {
       if (decodes.size() < 2 || steps_out == nullptr) {
         return core::engine::BatchExecStatus::kRefused;
+      }
+      if (TrySpeculativeBatch(decodes, steps_out)) {
+        return core::engine::BatchExecStatus::kExecuted;
       }
       std::vector<TextDecodeStep> steps(decodes.size());
       std::vector<std::size_t> active;

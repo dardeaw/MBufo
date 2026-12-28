@@ -121,6 +121,13 @@ class Session final {
         fn;
   };
   static constexpr std::uint32_t kMaxVerify = 8;
+  static constexpr std::uint32_t kMaxVerifyBatch = 64;
+  struct VerifyBatchItem {
+    Session* session{nullptr};
+    std::span<const std::int32_t> tokens;
+    std::uint32_t start_pos{0};
+    const TapSink* tap_sink{nullptr};
+  };
   [[nodiscard]] bool ForwardWithTaps(std::span<const std::int32_t> tokens,
                                      std::uint32_t start_pos,
                                      const TapSink* tap_sink,
@@ -133,8 +140,22 @@ class Session final {
                             std::vector<std::int32_t>& best_out,
                             std::string* error_msg = nullptr,
                             const TapSink* tap_sink = nullptr);
+  /// Runs a joint speculative verify across 2..kMaxVerify lanes (total rows <=
+  /// kMaxVerifyBatch), sharing dense weights and routed MoE GEMMs once across
+  /// all rows while running per-lane KV storage, attention, and optional layer
+  /// taps (enqueued on items[0].session->Stream()). Writes all-row logits into
+  /// items[0].session->VerifyBatchLogitsDevice() and populates `best_out` and
+  /// `row_offsets_out`.
+  [[nodiscard]] static bool VerifyBatch(
+      std::span<const VerifyBatchItem> items,
+      std::vector<std::vector<std::int32_t>>& best_out,
+      std::vector<std::uint32_t>& row_offsets_out,
+      std::string* error_msg = nullptr);
   [[nodiscard]] const float* VerifyLogitsDevice() const noexcept {
     return d_verify_logits_;
+  }
+  [[nodiscard]] const float* VerifyBatchLogitsDevice() const noexcept {
+    return d_verify_batch_logits_;
   }
   void TruncateTo(std::uint32_t tokens) noexcept;
   [[nodiscard]] std::span<const float> Logits() const noexcept;
@@ -253,6 +274,10 @@ class Session final {
   float* d_verify_logits_{nullptr};
   std::int32_t* d_verify_argmax_{nullptr};
   void* d_verify_argmax_parts_{nullptr};
+  float* d_verify_batch_logits_{nullptr};
+  std::uint32_t verify_batch_logits_cap_{0};
+  std::int32_t* d_verify_batch_argmax_{nullptr};
+  void* d_verify_batch_argmax_parts_{nullptr};
 
   std::size_t routed_compact_rows_{0};
   std::size_t tile_cap_{0};

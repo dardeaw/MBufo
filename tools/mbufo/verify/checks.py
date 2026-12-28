@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import json
 import random
 import re
@@ -916,6 +917,66 @@ class _Runner:
             return f"mode={mode} draft_tokens={proposed} accepted={accepted}", metrics
 
         self._run_case("draft", "speculative_execution", _draft_gate)
+
+        def _concurrent_draft() -> tuple[str, dict[str, Any]]:
+            mode = self.report.speculative_mode
+            want = self.expect_speculative
+            if want == "off" or (want == "auto" and mode in ("off", "unknown")):
+                raise _SkipCase(f"speculative_mode={mode!r} (not active)")
+            prompts = (
+                "Write a concise technical explanation of how CPU branch prediction works, covering bimodal counters and global history tables.",
+                "Write a concise technical explanation of how TCP congestion control works, covering slow start, congestion avoidance, and fast recovery.",
+            )
+            max_tok = 160
+
+            def _one(prompt: str) -> dict[str, Any]:
+                resp = self.client.chat(
+                    {
+                        "model": self.model,
+                        "temperature": 0,
+                        "max_tokens": max_tok,
+                        "messages": [{"role": "user", "content": prompt}],
+                    }
+                )
+                choice = resp["choices"][0]
+                content = choice["message"].get("content") or ""
+                reasoning = choice["message"].get("reasoning_content") or ""
+                assert_clean_text(reasoning, "concurrent draft reasoning", allow_empty=True)
+                assert_clean_text(content, "concurrent draft content")
+                usage = resp.get("usage") or {}
+                p, a = extract_draft_counts(usage)
+                ct = int(usage.get("completion_tokens") or 0)
+                return {"draft_tokens": p, "draft_accepted": a, "completion_tokens": ct}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(_one, prompts))
+            for r in results:
+                self._track_usage(
+                    {
+                        "draft_tokens": r["draft_tokens"],
+                        "draft_tokens_accepted": r["draft_accepted"],
+                    }
+                )
+            metrics = {
+                "lane0": results[0],
+                "lane1": results[1],
+            }
+            for idx, r in enumerate(results):
+                p = r["draft_tokens"]
+                ct = r["completion_tokens"]
+                min_expected = max(1, ct // 4)
+                if p < min_expected:
+                    raise GateFailure(
+                        f"concurrent lane {idx} dropped speculative decoding: "
+                        f"draft_tokens={p} < min {min_expected} (completion_tokens={ct})"
+                    )
+            return (
+                f"C2 draft_tokens=({results[0]['draft_tokens']},{results[1]['draft_tokens']}) "
+                f"accepted=({results[0]['draft_accepted']},{results[1]['draft_accepted']})",
+                metrics,
+            )
+
+        self._run_case("draft", "concurrent_draft_execution", _concurrent_draft)
 
     def run_admin(self) -> None:
         def _admin() -> tuple[str, dict[str, Any]]:

@@ -734,7 +734,6 @@ bool DraftSession::InjectFused(std::uint32_t n, std::uint32_t start_pos,
       }
       std::fprintf(stderr, "\n");
     }
-    (void)hipStreamSynchronize(stream);
   }
   impl.length = start_pos + n;
   return true;
@@ -766,6 +765,107 @@ bool DraftSession::PrimeRows(std::span<const float> feats, std::uint32_t n,
     off += len;
   }
   (void)hipStreamSynchronize(0);
+  return true;
+}
+
+bool DraftSession::PrimeRowsBatch(std::span<const PrimeLane> lanes,
+                                  std::string* error_msg) {
+  if (lanes.empty()) return true;
+  if (lanes.size() == 1) {
+    return lanes[0].session->PrimeRows(lanes[0].feats, lanes[0].count,
+                                       lanes[0].start_pos, error_msg);
+  }
+  const auto fail = [&](const char* what) {
+    if (error_msg != nullptr) *error_msg = what;
+    return false;
+  };
+  DraftSession* lead = lanes[0].session;
+  if (lead == nullptr) return fail("glimmer draft PrimeRowsBatch null lead");
+  auto& model = *lead->model_;
+  auto& w = *model.weights_;
+  const auto& c = w.config;
+  auto& impl = *lead->impl_;
+  const std::uint32_t fw = impl.feat_width;
+  const std::uint32_t hidden = c.hidden_size;
+  const std::uint32_t d = c.head_dim;
+  const std::uint32_t kvdim = c.num_kv_heads * d;
+
+  std::uint32_t total = 0;
+  std::vector<std::uint32_t> offsets(lanes.size(), 0);
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const PrimeLane& ln = lanes[i];
+    if (ln.session == nullptr || ln.count == 0 ||
+        ln.session->model_.get() != &model ||
+        ln.feats.size() < static_cast<std::size_t>(ln.count) * fw) {
+      return fail("glimmer draft PrimeRowsBatch invalid lane");
+    }
+    if (ln.start_pos + ln.count > model.options_.max_context) {
+      return fail("glimmer draft context exhausted");
+    }
+    offsets[i] = total;
+    total += ln.count;
+  }
+  if (total > kPrimeChunk) {
+    for (const PrimeLane& ln : lanes) {
+      if (!ln.session->PrimeRows(ln.feats, ln.count, ln.start_pos, error_msg)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::vector<float> flat(static_cast<std::size_t>(total) * fw);
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const std::size_t n_elems = static_cast<std::size_t>(lanes[i].count) * fw;
+    std::memcpy(flat.data() + static_cast<std::size_t>(offsets[i]) * fw,
+                lanes[i].feats.data(), n_elems * sizeof(float));
+  }
+  if (!lead->FuseRows(flat, total, error_msg)) return false;
+
+  hipStream_t stream = 0;
+  for (std::size_t i = 0; i < lanes.size(); ++i) {
+    const std::uint32_t sp = lanes[i].start_pos;
+    (void)hipMemcpyAsync(lanes[i].session->impl_->d_pos, &sp, sizeof(sp),
+                         hipMemcpyHostToDevice, stream);
+  }
+  namespace blocked = core::compute::blocked_kv;
+  if (total >= kPrimeMatrixRows) {
+    kernels::F32ToF16(impl.fused, impl.prime_x16,
+                      static_cast<std::size_t>(total) * hidden, stream);
+  }
+  for (std::uint32_t il = 0; il < c.num_layers; ++il) {
+    const auto& l = w.layers[il];
+    const __half* const* tiled = &model.prime_weights_[1 + 2 * il];
+    PrimeGemm(l.wk, tiled[0], impl.fused, impl.prime_x16, impl.kbuf, total,
+              kvdim, hidden, stream);
+    PrimeGemm(l.wv, tiled[1], impl.fused, impl.prime_x16, impl.vbuf, total,
+              kvdim, hidden, stream);
+    kernels::RmsNorm(impl.kbuf,
+                     static_cast<const float*>(l.attn_k_norm.device),
+                     impl.kbuf, total * c.num_kv_heads, d, c.rms_eps, stream);
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      const PrimeLane& ln = lanes[i];
+      auto& own = *ln.session->impl_;
+      float* ki = impl.kbuf + static_cast<std::size_t>(offsets[i]) * kvdim;
+      float* vi = impl.vbuf + static_cast<std::size_t>(offsets[i]) * kvdim;
+      kernels::RopeNeox(ki, ln.count, c.num_kv_heads, d, ln.start_pos,
+                        c.rope_theta, stream);
+      (void)blocked::QuantizeKvRows(ki, kvdim, d, own.buffers.kv_bk[il], kvdim,
+                                    c.num_kv_heads, d, ln.count,
+                                    blocked::KvCodec::kQ8, 127.0F, 34,
+                                    own.d_pos, stream);
+      (void)blocked::QuantizeKvRows(vi, kvdim, d, own.buffers.kv_bv[il], kvdim,
+                                    c.num_kv_heads, d, ln.count,
+                                    blocked::KvCodec::kQ8, 127.0F, 34,
+                                    own.d_pos, stream);
+    }
+  }
+  if (hipStreamSynchronize(stream) != hipSuccess) {
+    return fail("glimmer draft PrimeRowsBatch device error");
+  }
+  for (const PrimeLane& ln : lanes) {
+    ln.session->impl_->length = ln.start_pos + ln.count;
+  }
   return true;
 }
 
@@ -854,11 +954,31 @@ bool DraftSession::ScoreRows(std::uint32_t first, std::uint32_t count, std::vect
   const int type = static_cast<int>(head.output.type);
   if (core::compute::gemm::GemvDecode(dev, type, impl.normed, impl.score_logits, count, vocab, hidden, impl.preq,
                                       impl.preq_bytes, stream) != core::quant::Status::kOk) {
-    // Heads without a multi-token kernel (e.g. Q8_0 above 8 rows): one single-row GEMV per row.
-    for (std::uint32_t r = 0; r < count; ++r) {
-      core::compute::gemm::GemvBatched(dev, type, head.output.RowBytes(), hidden,
-                                       impl.normed + static_cast<std::size_t>(r) * hidden,
-                                       impl.score_logits + static_cast<std::size_t>(r) * vocab, 1, vocab, 0.0F, stream);
+    bool prefill_ok = false;
+    if (count > 8) {
+      kernels::F32ToF16(impl.normed, impl.prime_x16,
+                        static_cast<std::size_t>(count) * hidden, stream);
+      prefill_ok = (core::compute::gemm::QuantGemmPrefill(
+                        dev, type, impl.prime_x16, impl.score_logits, count,
+                        vocab, hidden, nullptr, 0, stream) ==
+                    core::quant::Status::kOk);
+    }
+    if (!prefill_ok) {
+      for (std::uint32_t r = 0; r < count; r += 8) {
+        const std::uint32_t chunk = std::min(8U, count - r);
+        if (core::compute::gemm::GemvDecode(
+                dev, type, impl.normed + static_cast<std::size_t>(r) * hidden,
+                impl.score_logits + static_cast<std::size_t>(r) * vocab, chunk,
+                vocab, hidden, impl.preq, impl.preq_bytes, stream) !=
+            core::quant::Status::kOk) {
+          for (std::uint32_t rr = 0; rr < chunk; ++rr)
+            core::compute::gemm::GemvBatched(
+                dev, type, head.output.RowBytes(), hidden,
+                impl.normed + static_cast<std::size_t>(r + rr) * hidden,
+                impl.score_logits + static_cast<std::size_t>(r + rr) * vocab, 1,
+                vocab, 0.0F, stream);
+        }
+      }
     }
   }
   if (head.logit_scale != 1.0F)
@@ -905,12 +1025,32 @@ bool DraftSession::ScoreLattices(std::span<BlockLane> lanes,
     if (core::compute::gemm::GemvDecode(
             dev, type, impl.normed, impl.score_logits, count, vocab, hidden,
             impl.preq, impl.preq_bytes, stream) != core::quant::Status::kOk) {
-      for (std::uint32_t r = 0; r < count; ++r)
-        core::compute::gemm::GemvBatched(
-            dev, type, head.output.RowBytes(), hidden,
-            impl.normed + static_cast<std::size_t>(r) * hidden,
-            impl.score_logits + static_cast<std::size_t>(r) * vocab, 1, vocab,
-            0.0F, stream);
+      bool prefill_ok = false;
+      if (count > 8) {
+        kernels::F32ToF16(impl.normed, impl.prime_x16,
+                          static_cast<std::size_t>(count) * hidden, stream);
+        prefill_ok = (core::compute::gemm::QuantGemmPrefill(
+                          dev, type, impl.prime_x16, impl.score_logits, count,
+                          vocab, hidden, nullptr, 0, stream) ==
+                      core::quant::Status::kOk);
+      }
+      if (!prefill_ok) {
+        for (std::uint32_t r = 0; r < count; r += 8) {
+          const std::uint32_t chunk = std::min(8U, count - r);
+          if (core::compute::gemm::GemvDecode(
+                  dev, type, impl.normed + static_cast<std::size_t>(r) * hidden,
+                  impl.score_logits + static_cast<std::size_t>(r) * vocab,
+                  chunk, vocab, hidden, impl.preq, impl.preq_bytes, stream) !=
+              core::quant::Status::kOk) {
+            for (std::uint32_t rr = 0; rr < chunk; ++rr)
+              core::compute::gemm::GemvBatched(
+                  dev, type, head.output.RowBytes(), hidden,
+                  impl.normed + static_cast<std::size_t>(r + rr) * hidden,
+                  impl.score_logits + static_cast<std::size_t>(r + rr) * vocab,
+                  1, vocab, 0.0F, stream);
+          }
+        }
+      }
     }
     const std::size_t logit_count = static_cast<std::size_t>(count) * vocab;
     if (c.logit_scale > 0.0F && c.logit_scale != 1.0F)

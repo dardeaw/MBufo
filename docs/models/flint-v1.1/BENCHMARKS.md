@@ -86,15 +86,14 @@ write an article), 256 output tokens, temp 0, 1 warm-up and 2 repetitions per
 level. `ForwardBatch` shares dense weights once across all concurrent lanes
 and unions MoE routed experts via `MoeVerifyQ4KQ5KUnique`.
 
-With DFlash2 (`k=7`) on (`C1` runs DFlash2; `C2+` transitions to shared-weight
-`ForwardBatch`):
+With DFlash2 (`k=7`) on (`C1-C8` all run merged DFlash2 drafting via `ProposeBlocks`, `VerifyBatch`, and `PrimeRowsBatch`; `C2` caps draft width at `k=3` so `total_rows <= 8` stays on `MoeVerifyQ4KQ5KUnique`):
 
-| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
-| --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | **114.9** | 124.1 | 8.1 / 8.1 ms | 2.23 / 2.23 s | 1,284 |
-| 2 | 4 | 98.2 | 52.8 | 19.0 / 19.1 ms | 5.17 / 5.25 s | 1,254 |
-| 4 | 8 | 143.1 | 39.7 | 25.3 / 25.8 ms | 7.13 / 7.28 s | 1,276 |
-| 8 | 16 | **189.2** | 27.2 | 38.0 / 39.6 ms | 10.75 / 10.95 s | 1,274 |
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s | Draft accept |
+| --- | ---: | ---: | ---: | --- | --- | ---: | --- |
+| 1 | 3 | **113.5** | 123.2 | 8.2 / 8.3 ms | 2.24 / 2.28 s | 1,310 | 602 / 1,135 (53.0%) |
+| 2 | 6 | **129.4** | 73.3 | 13.7 / 14.5 ms | 3.83 / 4.08 s | 1,309 | 1,046 / 1,445 (72.4%) |
+| 4 | 12 | **180.1** | 51.9 | 19.4 / 20.5 ms | 5.61 / 5.90 s | 1,291 | 2,342 / 4,534 (51.7%) |
+| 8 | 24 | **218.0** | 33.7 | 31.0 / 32.8 ms | 8.95 / 9.47 s | 1,300 | 4,682 / 8,960 (52.3%) |
 
 With plain decode (`spec=off`) on (`C1-C8` all use `ForwardBatch`):
 
@@ -105,10 +104,7 @@ With plain decode (`spec=off`) on (`C1-C8` all use `ForwardBatch`):
 | 4 | 8 | 153.4 | 42.0 | 24.7 / 25.7 ms | 6.65 / 6.80 s | 1,319 |
 | 8 | 16 | **187.6** | 26.0 | 39.4 / 40.8 ms | 10.79 / 10.95 s | 1,153 |
 
-Compared to the earlier serial loop (`C8` 71.9 tok/s DFlash2 / 63.7 tok/s
-plain), `ForwardBatch` lifts `C8` aggregate output by **2.68x** (DFlash2) and
-**2.95x** (plain) while cutting `C8` ITL p50 from 92.3 / 122.2 ms down to
-37.4 / 39.4 ms.
+Concurrent `C4` coherence under merged DFlash2 passed 4/4 exact answers (`paris`, `tokyo`, `102`, `lambda x: x**2`), and `tools/ci/verify_live_gate.py --suites discovery,text,draft --expect-speculative dflash2` passed 11/11 including `concurrent_draft_execution` (`C2 draft_tokens=(205,198) accepted=(65,92)`).
 
 ## Long-context verify attention (`FlashSinkVerifySplitKernel128`)
 
