@@ -22,7 +22,9 @@ Not supported by llama.cpp.
 Note: Flint v1.1 still emits literal `<think>...</think>` inside `content`
 when `--think off` / `reasoning_effort="off"` is requested, because the prompt
 renderer does not prefill an empty `<think></think>` block. Smoke checks ran
-with `max_tokens=1024` so thinking finished cleanly.
+with `max_tokens=1024` so thinking finished cleanly. Concurrent `C4` coherence
+check (`france`, `japan`, `17 * 6`, Python square lambda) returned 4/4 exact
+answers under `ForwardBatch`.
 
 ## Cold load and memory footprint
 
@@ -31,25 +33,30 @@ with `max_tokens=1024` so thinking finished cleanly.
 | `--sessions 1 -c 262144` (DFlash2 k=7) | 2.76 s | 3.13 s | 29.77 GiB | 27,102 MiB |
 | `--sessions 8 -c 32768` (DFlash2 k=7) | 3.02 s | 3.39 s | 36.39 GiB | 27,285 MiB |
 
-## Single-stream cold prefill, 2K to 246K (`v2fast_bench.py`, `-c 262144`, `--sessions 1`)
+## Single-stream cold prefill, 2K to 258K (`v2fast_bench.py`, `-c 262144`, `--sessions 1`)
 
 Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
-`prompt_tokens_per_second`, one request per rung:
+`prompt_tokens_per_second`, one request per rung, using the double-buffered
+`FlashWmmaDbl32Kernel` (`regs=190`, `spill=0`, 32 waves/WGP on `gfx1151`):
 
 | Target | Actual tokens | Prefill | Wall |
 | --- | ---: | ---: | ---: |
-| 2048 | 1,503 | 3,471 tok/s | 0.6 s |
-| 4096 | 4,241 | 3,376 tok/s | 1.4 s |
-| 8192 | 8,338 | 3,317 tok/s | 2.6 s |
-| 16384 | 16,144 | 3,124 tok/s | 5.3 s |
-| 32768 | 33,298 | 2,498 tok/s | 13.5 s |
-| 65536 | 65,544 | 1,836 tok/s | 35.9 s |
-| 131072 | 133,121 | 1,177 tok/s | 115.3 s |
-| 250000 | 246,227 | 739 tok/s | 334.1 s |
+| 2048 | 1,577 | 3,393 tok/s | 0.6 s |
+| 4096 | 4,049 | 3,653 tok/s | 1.2 s |
+| 8192 | 8,209 | 3,351 tok/s | 2.6 s |
+| 16384 | 16,915 | 3,026 tok/s | 5.7 s |
+| 32768 | 32,323 | 2,666 tok/s | 12.4 s |
+| 65536 | 64,536 | 2,026 tok/s | 32.4 s |
+| 131072 | 131,138 | 1,353 tok/s | 98.0 s |
+| 250000 | 257,803 | 827 tok/s | 312.4 s |
 
-Prefill peaks at 3.3-3.5K tok/s from 2K to 16K tokens, then scales down linearly
-with context length (2.5K at 32K, 1.8K at 64K, 1.2K at 128K, 739 tok/s at 246K)
-due to the 14 Full/NoPE attention layers' quadratic prefill cost.
+Flint v1.1 uses **14 dense Full/NoPE attention layers** (unlike sparse-index
+models such as Qwen4-35B-A3B), so long-context prefill is bound by exact
+$O(L^2)$ attention FLOPs. `FlashWmmaDbl32Kernel` raised sustained attention
+compute from **28.1 to 36.8 TFLOP/s** (+30.9%, 66% of Strix Halo's measured
+55.6 TFLOP/s pure `v_wmma_f32_16x16x16_f16` ceiling), lifting prefill at 64K
+from 1,836 to 2,026 tok/s, 128K from 1,177 to 1,353 tok/s (+15.0%), and 250K
+from 739 tok/s (246K) to 827 tok/s (258K, ~+17% length-normalized).
 
 ## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
@@ -58,51 +65,51 @@ DFlash2 (`k=7`) vs plain decode (`spec=off`):
 
 | Scenario | Temp | Tokens | DFlash2 k=7 | Plain (`spec=off`) | Draft accepted / proposed |
 | --- | ---: | ---: | ---: | ---: | --- |
-| prose | 0 | 256 | 47.9 tok/s | 66.8 tok/s | 106 / 1,020 |
-| fib | 0 | 256 | 60.9 tok/s | 66.6 tok/s | 140 / 802 |
-| json | 0 | 75 | **85.5 tok/s** | 66.9 tok/s | 50 / 182 |
-| code | 0 | 128 | 61.7 tok/s | 65.9 tok/s | 67 / 408 |
-| repeat | 0 | 256 | 54.8 tok/s | 66.7 tok/s | 123 / 900 |
+| prose | 0 | 256 | 48.8 tok/s | 66.8 tok/s | 109 / 1,004 |
+| fib | 0 | 256 | 64.1 tok/s | 66.6 tok/s | 144 / 771 |
+| json | 0 | 80 | **85.2 tok/s** | 66.9 tok/s | 53 / 196 |
+| code | 0 | 128 | **72.8 tok/s** | 65.9 tok/s | 75 / 347 |
+| repeat | 0 | 256 | 56.3 tok/s | 66.7 tok/s | 128 / 871 |
 
 Plain decode is flat at 65.9-66.9 tok/s across all five scenarios. Because
-`v2fast_bench.py` hits the literal `<think>` preamble on `prose`, `fib`,
-`code`, and `repeat` (lower draft acceptance than structured `json` or direct
-code), DFlash2 trails plain decode on those four short-cap runs while reaching
-85.5 tok/s on `json`. On targeted non-`v2fast` prompts without the preamble
-mismatch, DFlash2 reached 74.8 tok/s (`math_512`), 83.6 tok/s (`avl_1024`),
-and 155.2 tok/s (`quicksort` 32t burst; single 7/7 round 210 tok/s).
+`v2fast_bench.py` hits the literal `<think>` preamble on `prose`, `fib`, and
+`repeat` (lower draft acceptance than structured `json` or code), DFlash2
+trails plain decode on those three short-cap runs while reaching 85.2 tok/s on
+`json` and 72.8 tok/s on `code`. On targeted non-`v2fast` prompts without the
+preamble mismatch, DFlash2 reached 74.8 tok/s (`math_512`), 83.6 tok/s
+(`avl_1024`), and 155.2 tok/s (`quicksort` 32t burst; single 7/7 round
+210 tok/s).
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
 Server: `--sessions 8 -c 32768`, kv f16, default prompt (repeat code, then
 write an article), 256 output tokens, temp 0, 1 warm-up and 2 repetitions per
-level.
+level. `ForwardBatch` shares dense weights once across all concurrent lanes
+and unions MoE routed experts via `MoeVerifyQ4KQ5KUnique`.
 
-With DFlash2 (`k=7`) on:
-
-| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
-| --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | 81.7 | 86.9 | 11.6 / 12.6 ms | 3.13 / 3.37 s | 1,276 |
-| 2 | 4 | 88.8 | 100.8 | 19.3 / 22.3 ms | 5.26 / 6.01 s | 1,274 |
-| 4 | 8 | 77.1 | 75.7 | 48.6 / 49.8 ms | 13.12 / 13.37 s | 1,238 |
-| 8 | 16 | 71.9 | 79.9 | 92.3 / 113.9 ms | 25.14 / 29.84 s | 1,259 |
-
-Draft acceptance across `C1-C8`: `354 / 1,075` (C1), `737 / 1,946` (C2),
-`1,381 / 4,512` (C4), `2,668 / 9,749` (C8).
-
-With plain decode (`spec=off`) on:
+With DFlash2 (`k=7`) on (`C1` runs DFlash2; `C2+` transitions to shared-weight
+`ForwardBatch`):
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | 63.3 | 65.7 | 15.3 / 15.4 ms | 4.04 / 4.07 s | 1,282 |
-| 2 | 4 | 63.6 | 33.0 | 30.7 / 31.0 ms | 8.04 / 8.05 s | 1,312 |
-| 4 | 8 | 63.5 | 16.4 | 61.6 / 62.4 ms | 16.10 / 16.14 s | 1,259 |
-| 8 | 16 | 63.7 | 8.3 | 122.2 / 122.9 ms | 31.93 / 32.19 s | 1,033 |
+| 1 | 2 | 91.4 | 97.2 | 10.3 / 10.4 ms | 2.80 / 2.80 s | 1,293 |
+| 2 | 4 | 102.7 | 55.3 | 18.2 / 18.9 ms | 4.97 / 5.15 s | 1,283 |
+| 4 | 8 | 154.8 | 43.3 | 23.2 / 23.2 ms | 6.59 / 6.62 s | 1,272 |
+| 8 | 16 | **192.7** | 27.8 | 37.4 / 38.6 ms | 10.56 / 10.71 s | 1,282 |
 
-Note: Flint does not yet implement `batched_multi_token_decode`, so concurrent
-requests serialize per-request decode steps cleanly (zero HTTP 500 errors).
-DFlash2 outperforms plain decode at every concurrency level (peak 88.8 tok/s at
-C2, 71.9 vs 63.7 tok/s at C8).
+With plain decode (`spec=off`) on (`C1-C8` all use `ForwardBatch`):
+
+| Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
+| --- | ---: | ---: | ---: | --- | --- | ---: |
+| 1 | 2 | 63.8 | 66.1 | 15.2 / 15.2 ms | 4.01 / 4.02 s | 1,332 |
+| 2 | 4 | 100.4 | 53.8 | 19.1 / 19.3 ms | 5.08 / 5.10 s | 1,324 |
+| 4 | 8 | 153.4 | 42.0 | 24.7 / 25.7 ms | 6.65 / 6.80 s | 1,319 |
+| 8 | 16 | **187.6** | 26.0 | 39.4 / 40.8 ms | 10.79 / 10.95 s | 1,153 |
+
+Compared to the earlier serial loop (`C8` 71.9 tok/s DFlash2 / 63.7 tok/s
+plain), `ForwardBatch` lifts `C8` aggregate output by **2.68x** (DFlash2) and
+**2.95x** (plain) while cutting `C8` ITL p50 from 92.3 / 122.2 ms down to
+37.4 / 39.4 ms.
 
 ## Long-context verify attention (`FlashSinkVerifySplitKernel128`)
 
@@ -119,5 +126,5 @@ prompts:
 
 `tools/bench/verify_suite.py --suites semantic,tools_noop,tool_ladder
 --tool-lengths 0,2048,8192` passes (semantic 3/3, tools no-op 3/3, tool ladder
-9/9, RAM prefix cache 6/6) with DFlash2 (`k=7`) and native
-`ToolFormat::kFlint` XML tool-call constraints on.
+9/9, RAM prefix cache 6/6) with DFlash2 (`k=7`), `FlashWmmaDbl32Kernel`,
+`ForwardBatch`, and native `ToolFormat::kFlint` XML tool-call constraints on.

@@ -59,12 +59,26 @@ Verified via `python -m mbufo.verify --suites discovery,text,tools,cache,vision,
    - `n=1` (`MoeDecode*Fast`) and `n=4/8` (`MoeVerify*Unique`) accumulate in
      different FP orders, so near-tie logits may diverge occasionally on long
      greedy outputs.
-6. **Concurrent multi-token decode serialization:**
-   - Flint does not yet implement `batched_multi_token_decode`, so overlapping
-     requests serialize per-request decode steps cleanly (verified via
-     `serving_bench.py throughput` `C1-C8` with zero HTTP 500 errors).
+6. **Dense Full-attention prefill scaling:**
+   - Flint has 14 dense Full/NoPE attention layers (no sparse indexer), so
+     long-context prefill scales quadratically. `FlashWmmaDbl32Kernel` raises
+     attention throughput from `28.1` to `36.8 TFLOP/s` (66% of Strix Halo's
+     `55.6 TFLOP/s` pure WMMA ceiling).
 
 ## Resolved Fixes (Verified Post-Fix)
+
+- **True batched multi-stream decode (`ForwardBatch` + `BatchedDecodeCapable`):**
+  - Replaced the serial `for` loop in `AdvanceBatchWithChunk()` with shared-weight
+    batched decode across all concurrent lanes (`wqkv`, `wo`, `shexp`, `router`,
+    dense 0–1, `lm_head`) plus `MoeVerifyQ4KQ5KUnique` routed expert union.
+  - `C8` aggregate output rose from `71.9` to `192.7 tok/s` (DFlash2) and
+    `63.7` to `187.6 tok/s` (plain); concurrent `C4` coherence returned 4/4
+    exact answers.
+- **Double-buffered `FlashWmmaDbl32Kernel` (`gfx1151`):**
+  - Added `K=32` double-buffered WMMA prefill (`regs=190`, `spill=0`, 32
+    waves/WGP) in `flash_wmma_gqa.hip.cpp` with host runtime `gfx1151` dispatch.
+  - `64K` prefill `1,836 -> 2,026 tok/s`, `128K` `1,177 -> 1,353 tok/s`, `250K`
+    `739 (246K) -> 827 tok/s (258K)`; `verify_suite.py` `9/9` PASS.
 
 - **Native XML tool-call constraint (`ToolFormat::kFlint`):**
   - Replaced `ToolFormat::kJson` with native `<arg_key>/<arg_value>` XML

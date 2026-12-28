@@ -1756,12 +1756,275 @@ core::engine::BatchExecStatus Session::AdvanceBatchWithChunk(
     (void)hipStreamSynchronize(stream);
     return core::engine::BatchExecStatus::kError;
   };
-  for (std::size_t i = 0; i < lanes.size(); ++i) {
-    if (!lanes[i]->EnqueueForward(
-            tokens.subspan(i, 1),
-            static_cast<std::uint32_t>(lanes[i]->history_.size()), stream,
-            error_msg)) {
+  const std::uint32_t B = static_cast<std::uint32_t>(lanes.size());
+  const bool can_batch =
+      (B >= 2U && B <= kMaxVerify &&
+       [&]() {
+         const bool blk = lanes[0]->kv_blocked_;
+         for (std::uint32_t i = 1; i < B; ++i) {
+           if (lanes[i]->kv_blocked_ != blk) return false;
+         }
+         return true;
+       }());
+  if (!can_batch) {
+    for (std::size_t i = 0; i < lanes.size(); ++i) {
+      if (!lanes[i]->EnqueueForward(
+              tokens.subspan(i, 1),
+              static_cast<std::uint32_t>(lanes[i]->history_.size()), stream,
+              error_msg)) {
+        return fail();
+      }
+    }
+  } else {
+    // True batched decode: share every dense weight (wqkv/wo/shexp/router/
+    // dense0-1/lm_head) once across all B lanes and union MoE routed expert
+    // reads via MoeVerifyQ4KQ5KUnique.
+    namespace gemm = core::compute::gemm;
+    Session* lead = lanes[0];
+    const auto& w = *model->weights_;
+    const auto& cfg = w.config;
+    const std::uint32_t h = cfg.hidden_size;
+    const std::uint32_t q_heads = cfg.num_q_heads;
+    const std::uint32_t q_dim = q_heads * cfg.head_dim;
+    const std::uint32_t kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const float attn_scale = 1.0F / std::sqrt(static_cast<float>(cfg.head_dim));
+    const std::uint32_t moe_rows_hint = 256U;
+    std::uint32_t pos[kMaxVerify]{};
+    for (std::uint32_t i = 0; i < B; ++i) {
+      pos[i] = static_cast<std::uint32_t>(lanes[i]->history_.size());
+      if (lanes[i]->write_hook_ != nullptr) {
+        lanes[i]->write_hook_(lanes[i]->write_user_, pos[i], pos[i] + 1U);
+      }
+    }
+    if (!Check(hipMemcpyAsync(lead->d_tokens_, tokens.data(),
+                              B * sizeof(std::int32_t), hipMemcpyHostToDevice,
+                              stream),
+               error_msg, "batch copy tokens")) {
       return fail();
+    }
+    if (lead->kv_blocked_) {
+      for (std::uint32_t i = 0; i < B; ++i) {
+        if (!Check(hipMemcpyAsync(lanes[i]->d_pos_, &pos[i],
+                                  sizeof(std::uint32_t), hipMemcpyHostToDevice,
+                                  stream),
+                   error_msg, "batch copy d_pos")) {
+          return fail();
+        }
+      }
+    }
+    gemm::EmbedGather(w.token_embd.device, static_cast<int>(w.token_embd.type),
+                      lead->d_tokens_, lead->d_hidden_, B, h, stream);
+
+    for (std::uint32_t l = 0; l < cfg.num_layers; ++l) {
+      const auto& lw = w.layers[l];
+      kernels::RmsNorm(lead->d_hidden_,
+                       static_cast<const float*>(lw.attn_norm.device),
+                       lead->d_normed_, B, h, cfg.rms_norm_eps, stream);
+      const bool qkv_fused =
+          lw.wq.type == core::GgmlType::kQ8_0 &&
+          lw.wk.type == core::GgmlType::kQ8_0 &&
+          lw.wv.type == core::GgmlType::kQ8_0 &&
+          lead->preq_scratch_bytes_ >= gemm::NarrowQ80PrequantBytes(B, h) &&
+          gemm::PrequantizeQ8_1(lead->d_normed_, lead->d_preq_scratch_, B, h,
+                                stream) == 0 &&
+          gemm::LaunchNarrowQ80QkvDecode(
+              lw.wq.device, lw.wk.device, lw.wv.device, lead->d_preq_scratch_,
+              lead->d_q_, lead->d_k_, lead->d_v_, h, q_dim, kv_dim, B,
+              gemm::NarrowQ80PrequantStrideBlocks(h), stream);
+      if (!qkv_fused) {
+        FlintGemm(lw.wq, lead->d_normed_, lead->d_x16_, lead->d_wdq_scratch_,
+                  lead->wdq_scratch_bytes_, lead->d_preq_scratch_,
+                  lead->preq_scratch_bytes_, lead->d_q_, B, q_dim, h, stream);
+        FlintGemm(lw.wk, lead->d_normed_, lead->d_x16_, lead->d_wdq_scratch_,
+                  lead->wdq_scratch_bytes_, lead->d_preq_scratch_,
+                  lead->preq_scratch_bytes_, lead->d_k_, B, kv_dim, h, stream);
+        FlintGemm(lw.wv, lead->d_normed_, lead->d_x16_, lead->d_wdq_scratch_,
+                  lead->wdq_scratch_bytes_, lead->d_preq_scratch_,
+                  lead->preq_scratch_bytes_, lead->d_v_, B, kv_dim, h, stream);
+      }
+
+      const auto* sinks = static_cast<const float*>(lw.attn_sinks.device);
+      const std::uint32_t swa = lw.is_swa ? cfg.sliding_window : 0U;
+      for (std::uint32_t i = 0; i < B; ++i) {
+        float* qi = lead->d_q_ + static_cast<std::size_t>(i) * q_dim;
+        float* ki = lead->d_k_ + static_cast<std::size_t>(i) * kv_dim;
+        float* vi = lead->d_v_ + static_cast<std::size_t>(i) * kv_dim;
+        float* oi = lead->d_attn_out_ + static_cast<std::size_t>(i) * q_dim;
+        kernels::HeadRmsNormRope(
+            qi, static_cast<const float*>(lw.attn_q_norm.device), ki,
+            static_cast<const float*>(lw.attn_k_norm.device), 1, pos[i],
+            q_heads, cfg.num_kv_heads, cfg.head_dim, cfg.rms_norm_eps,
+            lw.has_rope, cfg.rope_theta, stream);
+        if (lanes[i]->kv_blocked_) {
+          namespace blocked = core::compute::blocked_kv;
+          namespace bsplit = core::compute::blocked_splitk;
+          const float k_range = lanes[i]->kv_key_4bit_ ? 7.0F : 127.0F;
+          const float v_range = lanes[i]->kv_value_4bit_ ? 7.0F : 127.0F;
+          blocked::QuantizeKvRows(ki, kv_dim, cfg.head_dim, lanes[i]->k_bk_[l],
+                                  kv_dim, cfg.num_kv_heads, cfg.head_dim, 1,
+                                  blocked::KvCodec::kQ8, k_range,
+                                  lanes[i]->k_bb_, lanes[i]->d_pos_, stream);
+          blocked::QuantizeKvRows(vi, kv_dim, cfg.head_dim, lanes[i]->v_bv_[l],
+                                  kv_dim, cfg.num_kv_heads, cfg.head_dim, 1,
+                                  blocked::KvCodec::kQ8, v_range,
+                                  lanes[i]->v_bb_, lanes[i]->d_pos_, stream);
+          bool ok =
+              cfg.head_dim == 128 &&
+              bsplit::AttentionBlockedSinkRowChunk<bsplit::KvCodecQ8, 128>(
+                  qi, lanes[i]->k_bk_[l], lanes[i]->v_bv_[l], sinks, oi, 1,
+                  pos[i], q_heads, cfg.num_kv_heads, cfg.head_dim, swa, stream,
+                  attn_scale, reinterpret_cast<float*>(lead->d_attn_partials_),
+                  lead->attn_partials_bytes_, 128u, lanes[i]->k_bb_,
+                  lanes[i]->v_bb_);
+          if (!ok) {
+            const std::uint32_t kv_len = pos[i] + 1U;
+            const std::uint32_t row0 =
+                (swa > 0 && pos[i] >= swa) ? (pos[i] - swa + 1U) : 0U;
+            const std::size_t k_rb =
+                blocked::KvBlockedRowBytes(kv_dim, lanes[i]->k_bb_);
+            const std::size_t v_rb =
+                blocked::KvBlockedRowBytes(kv_dim, lanes[i]->v_bb_);
+            const std::size_t f16_off = static_cast<std::size_t>(row0) * kv_dim;
+            (void)blocked::DequantizeKvRows(
+                lanes[i]->k_bk_[l] + static_cast<std::size_t>(row0) * k_rb,
+                lead->stage_k_ + f16_off,
+                lanes[i]->v_bv_[l] + static_cast<std::size_t>(row0) * v_rb,
+                lead->stage_v_ + f16_off, (kv_len - row0) * cfg.num_kv_heads,
+                cfg.head_dim, lanes[i]->k_bb_, lanes[i]->v_bb_,
+                blocked::KvCodec::kQ8, stream);
+            kernels::F16AttentionSinkPrefill(
+                qi, lead->stage_k_, lead->stage_v_, sinks, oi, 1, pos[i], swa,
+                q_heads, cfg.num_kv_heads, cfg.head_dim, attn_scale, stream);
+          }
+        } else {
+          auto* kc = static_cast<__half*>(lanes[i]->k_cache_[l]);
+          auto* vc = static_cast<__half*>(lanes[i]->v_cache_[l]);
+          kernels::StoreKvF16(ki, vi, kc, vc, 1, pos[i], cfg.num_kv_heads,
+                              cfg.head_dim, stream);
+          const bool ok =
+              core::compute::flash_sink::FlashSinkDecodeKernelSingleton()
+                  .Decode({qi, kc, vc, sinks, oi, 1, pos[i], pos[i] + 1U,
+                           q_heads, cfg.num_kv_heads, cfg.head_dim, swa,
+                           attn_scale, stream, lead->d_attn_partials_,
+                           lead->attn_partials_bytes_});
+          if (!ok) {
+            kernels::F16AttentionSinkPrefill(
+                qi, kc, vc, sinks, oi, 1, pos[i], swa, q_heads,
+                cfg.num_kv_heads, cfg.head_dim, attn_scale, stream);
+          }
+        }
+      }
+
+      FlintGemm(lw.wo, lead->d_attn_out_, lead->d_x16_, lead->d_wdq_scratch_,
+                lead->wdq_scratch_bytes_, lead->d_preq_scratch_,
+                lead->preq_scratch_bytes_, lead->d_proj_out_, B, h, q_dim,
+                stream);
+      kernels::AddResidual(lead->d_hidden_, lead->d_proj_out_,
+                           static_cast<std::size_t>(B) * h, stream);
+      kernels::RmsNorm(lead->d_hidden_,
+                       static_cast<const float*>(lw.ffn_norm.device),
+                       lead->d_normed_, B, h, cfg.rms_norm_eps, stream);
+
+      if (!lw.is_moe) {
+        const std::uint32_t ff = cfg.intermediate_size;
+        FlintGemm(lw.ffn_gate, lead->d_normed_, lead->d_x16_,
+                  lead->d_wdq_scratch_, lead->wdq_scratch_bytes_,
+                  lead->d_preq_scratch_, lead->preq_scratch_bytes_,
+                  lead->d_mlp_gate_, B, ff, h, stream);
+        FlintGemm(lw.ffn_up, lead->d_normed_, lead->d_x16_,
+                  lead->d_wdq_scratch_, lead->wdq_scratch_bytes_,
+                  lead->d_preq_scratch_, lead->preq_scratch_bytes_,
+                  lead->d_mlp_up_, B, ff, h, stream);
+        kernels::SiluMul(lead->d_mlp_gate_, lead->d_mlp_up_, lead->d_mlp_gate_,
+                         static_cast<std::size_t>(B) * ff, stream);
+        FlintGemm(lw.ffn_down, lead->d_mlp_gate_, lead->d_x16_,
+                  lead->d_wdq_scratch_, lead->wdq_scratch_bytes_,
+                  lead->d_preq_scratch_, lead->preq_scratch_bytes_,
+                  lead->d_mlp_out_, B, h, ff, stream);
+        kernels::AddResidual(lead->d_hidden_, lead->d_mlp_out_,
+                             static_cast<std::size_t>(B) * h, stream);
+      } else {
+        const std::uint32_t sff = cfg.shared_expert_ffn_size;
+        FlintGemm(lw.ffn_gate_shexp, lead->d_normed_, lead->d_x16_,
+                  lead->d_wdq_scratch_, lead->wdq_scratch_bytes_,
+                  lead->d_preq_scratch_, lead->preq_scratch_bytes_,
+                  lead->d_mlp_gate_, B, sff, h, stream);
+        FlintGemm(lw.ffn_up_shexp, lead->d_normed_, lead->d_x16_,
+                  lead->d_wdq_scratch_, lead->wdq_scratch_bytes_,
+                  lead->d_preq_scratch_, lead->preq_scratch_bytes_,
+                  lead->d_mlp_up_, B, sff, h, stream);
+        kernels::SiluMul(lead->d_mlp_gate_, lead->d_mlp_up_, lead->d_mlp_gate_,
+                         static_cast<std::size_t>(B) * sff, stream);
+        FlintGemm(lw.ffn_down_shexp, lead->d_mlp_gate_, lead->d_x16_,
+                  lead->d_wdq_scratch_, lead->wdq_scratch_bytes_,
+                  lead->d_preq_scratch_, lead->preq_scratch_bytes_,
+                  lead->d_shared_out_, B, h, sff, stream);
+
+        if (lw.ffn_gate_inp.type == core::GgmlType::kF16) {
+          kernels::F16Gemv(static_cast<const __half*>(lw.ffn_gate_inp.device),
+                           lead->d_normed_, lead->d_router_logits_, B,
+                           cfg.expert_count, h, stream);
+        } else if (lw.ffn_gate_inp.type != core::GgmlType::kF32 ||
+                   !gemm::LaunchRouterStaggerGemv(
+                       lead->d_normed_,
+                       static_cast<const float*>(lw.ffn_gate_inp.device),
+                       lead->d_router_logits_, B, cfg.expert_count, h,
+                       stream)) {
+          FlintGemm(lw.ffn_gate_inp, lead->d_normed_, lead->d_x16_,
+                    lead->d_wdq_scratch_, lead->wdq_scratch_bytes_,
+                    lead->d_preq_scratch_, lead->preq_scratch_bytes_,
+                    lead->d_router_logits_, B, cfg.expert_count, h, stream);
+        }
+        kernels::SigmoidTopKRouter(
+            lead->d_router_logits_, lead->d_exp_ids_, lead->d_exp_weights_, B,
+            cfg.expert_count, cfg.expert_used_count, cfg.expert_weights_norm,
+            cfg.expert_weights_scale, stream);
+
+        const bool moe_unique =
+            lw.ffn_gate_exps.type == core::GgmlType::kQ4_K &&
+            lw.ffn_up_exps.type == core::GgmlType::kQ4_K &&
+            lw.ffn_down_exps.type == core::GgmlType::kQ5_K &&
+            kernels::MoeVerifyQ4KQ5KUnique(
+                lw.ffn_gate_exps.device, lw.ffn_up_exps.device,
+                lw.ffn_down_exps.device, lead->d_normed_, lead->d_exp_ids_,
+                lead->d_act_scratch_, lead->d_down_e_, lead->d_unique_exp_,
+                lead->d_n_unique_, B, cfg.expert_count, cfg.expert_used_count,
+                h, cfg.expert_ffn_size, stream);
+        if (!moe_unique &&
+            !gemm::LaunchDecodeMoeKQuant(
+                lw.ffn_gate_exps.device, ToWeightType(lw.ffn_gate_exps.type),
+                lw.ffn_up_exps.device, lw.ffn_down_exps.device,
+                ToWeightType(lw.ffn_down_exps.type), lead->d_normed_,
+                lead->d_exp_ids_, lead->d_act_scratch_, lead->d_down_e_, B,
+                cfg.expert_used_count, h, cfg.expert_ffn_size, stream,
+                moe_rows_hint)) {
+          if (error_msg != nullptr) {
+            *error_msg = "flint batch MoE decode failed";
+          }
+          return fail();
+        }
+        kernels::MoeEpilogueAdd2F32(lead->d_down_e_, lead->d_exp_weights_,
+                                    lead->d_shared_out_, lead->d_hidden_, B,
+                                    cfg.expert_used_count, h, stream);
+      }
+    }
+
+    kernels::RmsNorm(lead->d_hidden_,
+                     static_cast<const float*>(w.output_norm.device),
+                     lead->d_normed_, B, h, cfg.rms_norm_eps, stream);
+    FlintGemm(w.output, lead->d_normed_, lead->d_x16_, lead->d_wdq_scratch_,
+              lead->wdq_scratch_bytes_, lead->d_preq_scratch_,
+              lead->preq_scratch_bytes_, lead->d_verify_logits_, B,
+              cfg.vocab_size, h, stream);
+    for (std::uint32_t i = 0; i < B; ++i) {
+      const float* row = lead->d_verify_logits_ +
+                         static_cast<std::size_t>(i) * cfg.vocab_size;
+      if (!Check(hipMemcpyAsync(lanes[i]->d_logits_, row,
+                                cfg.vocab_size * sizeof(float),
+                                hipMemcpyDeviceToDevice, stream),
+                 error_msg, "batch copy lane logits d2d")) {
+        return fail();
+      }
     }
   }
   if (chunk != nullptr &&

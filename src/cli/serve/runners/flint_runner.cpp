@@ -347,6 +347,7 @@ class FlintTextRunner final : public HipTextModelRunner {
       : model_(std::move(model)),
         max_context_(max_context),
         draft_model_(std::move(draft_model)),
+        batched_decode_(*this),
         batched_advance_(*this),
         mixed_batch_(*this) {
     if (draft_model_ != nullptr) {
@@ -385,6 +386,11 @@ class FlintTextRunner final : public HipTextModelRunner {
   [[nodiscard]] const core::compute::flash_sink::IFlashDecodeKernel&
   FlashDecodeKernel() const override {
     return DecodeKernel();
+  }
+
+  [[nodiscard]] const BatchedDecodeCapable* BatchedDecodeOps()
+      const noexcept override {
+    return draft_model_ != nullptr ? &batched_decode_ : nullptr;
   }
 
   [[nodiscard]] const BatchedAdvanceCapable* BatchedAdvanceOps()
@@ -455,6 +461,9 @@ class FlintTextRunner final : public HipTextModelRunner {
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = (draft_model_ != nullptr),
+                .batched_multi_token_decode = (draft_model_ != nullptr),
+                .batched_multi_token_decode_max_width =
+                    (draft_model_ != nullptr) ? 8U : 0U,
                 .prefix_reuse = true,
                 .mixed_prefill_decode = true,
             },
@@ -993,6 +1002,93 @@ class FlintTextRunner final : public HipTextModelRunner {
   }
 
  private:
+  class BatchedDecodeOp final : public BatchedDecodeCapable {
+   public:
+    explicit BatchedDecodeOp(const FlintTextRunner& owner) : owner_(owner) {}
+    [[nodiscard]] std::size_t MaxWidth() const noexcept override { return 8; }
+    [[nodiscard]] core::engine::BatchExecStatus DecodeBatch(
+        std::span<const TextRunnerDecode> decodes,
+        std::vector<TextDecodeStep>* steps_out) const override {
+      if (decodes.size() < 2 || steps_out == nullptr) {
+        return core::engine::BatchExecStatus::kRefused;
+      }
+      std::vector<TextDecodeStep> steps(decodes.size());
+      std::vector<std::size_t> active;
+      std::vector<FlintSession*> sessions;
+      std::vector<std::int32_t> tokens;
+      std::vector<std::optional<sampling::TokenLogprobs>> logprobs;
+      active.reserve(decodes.size());
+      sessions.reserve(decodes.size());
+      tokens.reserve(decodes.size());
+      logprobs.reserve(decodes.size());
+      // Several resident requests share one drafter: flush any pending token
+      // once when joining a concurrent batch, then run shared-weight batched
+      // decode for every lane in one ForwardBatch pass.
+      for (std::size_t i = 0; i < decodes.size(); ++i) {
+        auto& st = RequireFlintState(decodes[i].state.get());
+        if (st.speculative_pending()) {
+          std::string err;
+          if (!st.session().Evaluate(st.pending_token(), &err)) {
+            steps[i].failure = std::make_exception_ptr(
+                std::runtime_error("Flint flush pending failed: " + err));
+            continue;
+          }
+          st.set_speculative_pending(false);
+          st.set_draft_primed(false);
+          st.set_position(st.session().Length());
+        } else if (st.draft_primed()) {
+          st.set_draft_primed(false);
+        }
+        if (st.position() >= owner_.max_context_) {
+          steps[i].stop = true;
+          continue;
+        }
+        const auto logits = st.session().Logits();
+        if (logits.empty()) {
+          steps[i].failure = std::make_exception_ptr(
+              std::runtime_error("Flint batched decode has no logits"));
+          continue;
+        }
+        const auto tok = decodes[i].sampler.get().Sample(logits);
+        const std::int32_t tok_i32 = static_cast<std::int32_t>(tok);
+        if (st.stop_at_eos() && owner_.model_->IsStopToken(tok_i32)) {
+          steps[i].stop = true;
+          continue;
+        }
+        active.push_back(i);
+        sessions.push_back(&st.session());
+        tokens.push_back(tok_i32);
+        logprobs.push_back(sampling::CollectLogprobs(
+            logits, tok, decodes[i].sampler.get().config().logprobs));
+      }
+      if (!active.empty()) {
+        std::string err;
+        const auto status = FlintSession::AdvanceBatchWithChunk(
+            sessions, tokens, nullptr, {}, 0, &err);
+        if (status != core::engine::BatchExecStatus::kExecuted) {
+          return status;
+        }
+        for (std::size_t k = 0; k < active.size(); ++k) {
+          const std::size_t lane = active[k];
+          auto& st = RequireFlintState(decodes[lane].state.get());
+          st.set_position(st.position() + 1);
+          const std::int32_t tok_i32 = tokens[k];
+          steps[lane].selections.push_back(TextDecodeSelection{
+              .stop = false,
+              .token = static_cast<TextRunnerToken>(tok_i32),
+              .piece = owner_.model_->Decode(
+                  std::span<const std::int32_t>{&tok_i32, 1}),
+              .logprobs = std::move(logprobs[k]),
+          });
+        }
+      }
+      *steps_out = std::move(steps);
+      return core::engine::BatchExecStatus::kExecuted;
+    }
+   private:
+    const FlintTextRunner& owner_;
+  };
+
   class BatchedAdvanceOp final : public BatchedAdvanceCapable {
    public:
     explicit BatchedAdvanceOp(const FlintTextRunner& owner) : owner_(owner) {}
@@ -1095,6 +1191,7 @@ class FlintTextRunner final : public HipTextModelRunner {
   std::vector<std::uint32_t> draft_taps_;
   std::uint32_t max_draft_tokens_{0};
   cache::Identity component_identity_;
+  BatchedDecodeOp batched_decode_;
   BatchedAdvanceOp batched_advance_;
   MixedBatchOp mixed_batch_;
 };
