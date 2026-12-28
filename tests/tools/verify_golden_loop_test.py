@@ -125,6 +125,7 @@ class GoldenLoopTest(unittest.TestCase):
         self.assertEqual(status, "skipped")
         payload = json.loads((out / "beta.json").read_text(encoding="utf-8"))
         self.assertEqual(payload["status"], "skipped")
+        self.assertEqual(payload["verdict"], "inconclusive")
         self.assertFalse(payload["passed"])
 
     def test_cli_dry_run_and_overwrite_refusal(self) -> None:
@@ -137,7 +138,8 @@ class GoldenLoopTest(unittest.TestCase):
             "--only", "beta",
             "--out", str(out),
         )
-        self.assertEqual(loop.run_from_args(args), 0)
+        # A missing asset is retained as inconclusive, not a successful run.
+        self.assertEqual(loop.run_from_args(args), 2)
         report = out / "beta.json"
         self.assertTrue(report.exists())
         before = report.read_text(encoding="utf-8")

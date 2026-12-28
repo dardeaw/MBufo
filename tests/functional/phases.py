@@ -213,6 +213,11 @@ def run_arm(revision, binary, weights, output, repeat, startup_timeout):
         server.stop()
 
 
+def arm_order(repeat):
+    """A/B on even repeats and B/A on odd repeats (A/B/B/A over two)."""
+    return ("base", "head") if repeat % 2 == 0 else ("head", "base")
+
+
 def verdict(pairs):
     """Paired 5% and 3 ms rule; a direction must hold in every repeat."""
     flags = []
@@ -265,6 +270,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--startup-timeout", type=float, default=600)
     args = parser.parse_args()
+    if args.repeats < 2:
+        parser.error("--repeats must be at least 2 for an A/B/B/A timing gate")
     args.logs.mkdir(parents=True, exist_ok=True)
     weights = args.weights.resolve()
     binaries = {"base": args.base_binary.resolve(), "head": args.head_binary.resolve()}
@@ -278,7 +285,9 @@ def main():
     started = time.monotonic()
     arms = []
     for repeat in range(args.repeats):
-        for revision in ("base", "head"):
+        # Two repeats form A/B/B/A: reverse the second arm order so the
+        # candidate is not always measured immediately after the baseline.
+        for revision in arm_order(repeat):
             temperature = cool_down(target) if target is not None else None
             print(f"Arm {revision} #{repeat + 1}: GPU {temperature} °C", flush=True)
             arm_started = time.monotonic()

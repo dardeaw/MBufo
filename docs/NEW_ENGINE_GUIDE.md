@@ -504,44 +504,164 @@ by the developer.
 
 ## 5. Verification
 
-Smallest check that covers the change; model-level checks before performance.
+Use the smallest check that covers the change, but do not call a model or
+runtime change ready until the applicable G1–G10 evidence is retained. Model
+correctness comes before performance.
 
-| Layer | Evidence |
+| Gate | Required evidence and implementation |
 | --- | --- |
-| Blocked-KV codec guard | `python3 tools/ci/check-kv-codec.py --repo .` (0 non-grandfathered violations) |
-| Contract, ABI & B-interface audit | `python3 tools/ci/contract_audit.py --repo . --check` (0 header `#ifdef` data members, all LLM runner `ContractDeclarations()` & `AttentionDeclaration()`, `0` scattered arch branches in `inference_backend.cpp`, `0` `MBUFO_KV_*` env mutations in `inference_backend.cpp`, all LLM loaders via `ResolveArchKv`/`ResolveKvMode` + `PublishLoadedTextRunner`, `unexempt_gap=0` in `attention_golden.json`, `5/5` B interfaces, `ProbeRunner`, `0` runner-local `Serial*` fallback calls, `0` `MBUFO_RUNNER_*` macros, `0` `MixedBatchRefused`, `0` `*refused` out-params) |
-| Docs, format & CPU PR suite | `python3 tools/ci/check-docs.py`, `python3 tools/ci/check-format.py`, `cmake --preset cpu-test && cmake --build build/cpu-test --target check-pr -j 16`, and `cmake --build build/linux-npu --target mbufo -j 16` |
-| Loader / metadata / KV rejection | malformed and truncated fixtures; refusal message names tensor and type; unsupported explicit `--kv-quant` rejects before loading weights; unsupplied logs `[kv-contract] <arch>: effective=...` |
-| Tokenizer / template | exact token IDs against the reference on fixed prompts |
-| Kernel / quantizer / prefill oracle | analytic or CPU oracle, declared error limit; `mbufo bench llm -m <model> --validate-prefill 128` (`finite=1`, `scalar_winner_rank<=3` / cosine check) |
-| Whole model | matched-token comparison against an independent reference: same token history, compare next-token distributions per position (KL, top-1, top-k overlap, NLL); first diverging layer on any mismatch |
-| Attention / state | long-context boundary, SWA boundary, snapshot/restore, fresh versus reused state |
-| Speculation | greedy equals AR; sampled replay with fixed seed; acceptance numbers |
-| Batching | batched/merged lanes equal solo (and concurrency tests exercise `BatchedDecodeOps`, `BatchedAdvanceOps`, `MixedBatchOps`, `JointPrefillOps`, and serial fallback cleanly) |
-| Concurrent cold prefill | 4 clients with unique prompts, `max_tokens=1`, tok/s over all prompt tokens versus one at a time; greedy output equal to sequential; a tie or better is kept, a loss is not shipped. Never quote a prompt-cache hit as prefill speed |
-| Prompt cache / shared prefix | repeat and shared-head prompts report recomputed tokens strictly below `--max-recompute-ratio` of prefix length (default `< 0.25`), output byte-identical to a cold run, no `reservation_mismatch` in the log, and `[kv-contract] effective=` verified |
-| Serving | direct versus HTTP, concurrent independent requests, cancellation, multi-turn reuse, restart with disk cache |
-| Live preflight gate | unified live check via `tools/ci/verify_live_gate.py` (`tools/mbufo/verify/`): `/health` + `/v1/models` + `/admin/models` metadata, speculative `draft_tokens > 0` check, clean-text / anti-garble, repetition rate (`<= 0.45` 4-gram ratio) & control-tag leak check across greedy/sampled streams plus deterministic Chinese (`chat_zh_fact`) and code (`chat_code_trace`, `chat_code_write`) probes, tool calling (`none` / streaming / round-trip), prompt-cache recompute ratio (`prefix_reuse`, `tool_loop_cache`), and vision color split (or clean 4xx rejection for text-only models) |
-| Contracts | the registry / runner gate accepts the model (attention, SplitK, KvSupport, MoE, continuation validation), `tools/bench/moe_contract_check`, `tools/bench/attn_contract_check` |
-| Retrieval | a needle recall test at 32K / 128K and at the engine's maximum length for every KV mode the model offers |
-| Performance | one comparable release build, prefill and decode per context depth, timings per request and phase with 5% and 3 ms tolerance, never averaged |
-| Memory cleanup | before loading each model and after stopping test servers, verify GPU VRAM & host RAM returned cleanly and no stray test processes remain |
+| G1 — quality card | `docs/models/<model>/QUALITY.md` is append-only. Record the pinned binary/revision, environment, exact command, evidence path and conclusion. Never delete or rewrite an earlier conclusion. |
+| G2 — three-state verdict | Every quality/verify result is `passed`, `failed`, or `inconclusive`. The shared exit convention is **0 pass, 1 fail, 2 inconclusive**. A boolean `passed=true` without positive evidence is not a pass. |
+| G3 — verify/ledger link | `tools/ci/quality.py ledger` converts a verify JSON report into the same append-only Markdown card and a JSONL audit trail. Entry IDs deduplicate repeated ingestion and evidence files are SHA-256 pinned. |
+| G4 — baseline comparison | Use `tests/functional/run.py --record-baseline` and `tests/functional/compare.py --pair MAIN PR`. Require matching comparison fields, suites, request history, output/token counts and coverage. Output/distribution changes are failures, not something a faster timing can hide. |
+| G5 — timing gate and noise floor | `tests/functional/phases.py --repeats 2` measures **A/B/B/A** (the second repeat reverses arm order). Use the 5% **and** 3 ms margins in every repeat, and add an unchanged-main `--control` through `compare.py`. `noisy`, `missing`, overlapping ranges, or a single observation are inconclusive; never average requests to qualify a regression. |
+| G6 — mutation self-validation | `tools/ci/quality.py mutation` copies the checkout to isolated original/mutant directories, requires the original test command to pass, applies exactly one source replacement, and requires the mutant to fail. A surviving mutant is a failed test; a timeout is inconclusive. The real checkout is never edited. |
+| G7 — per-model verification card | `devlab.json` declares model category, benchmark config, asset *roles*, required suites and timing checks. `tools/ci/quality.py card` renders the card and can emit a golden-loop manifest from explicit assets; machine-local weight paths are not stored in the repository card. |
+| G8 — benchmark freshness | `tools/ci/quality.py freshness` checks `measuredOn`, maximum age and optional source revision in retained benchmark artifacts/indexes. Missing/invalid metadata is inconclusive; stale or revision-mismatched evidence is failed. Old numbers must not be presented as current release evidence. |
+| G9 — independent reference oracle | `tools/ci/quality.py oracle` uses NumPy and the GGUF metadata/dequant helpers without invoking MBufo's C++ loader or kernels. It currently covers GGUF tensor decoding, a linear head (`hidden @ weight.T`, optional bias), and logits/distribution comparison. A complete transformer decoder is **not** claimed by this implementation; unsupported tensor types/adapters and missing captures are inconclusive. |
+| G10 — release charts | `tools/ci/release_charts.py` reads retained `model-bench-table` JSON artifacts, applies G8 freshness, and writes `release-benchmarks.json` plus deterministic SVG charts. Stale/unknown artifacts remain visible in the manifest but are not fresh release evidence. Existing output is protected unless `--overwrite` is explicit. |
 
-### Unified verification entrypoint (`tools/mbufo/verify/`)
+### 5.1 Verdict and append-only evidence
 
-Before reporting a new engine or runtime change as ready, run the bundled live gate against an isolated test server (`python3 tools/ci/verify_live_gate.py` or `PYTHONPATH=tools python3 -m mbufo.verify`):
+The common implementation is `tools/mbufo/quality/verdict.py`:
+
+- `passed` requires positive results for every required check.
+- `failed` is an explicit check failure, error, regression, mismatch, or
+  revision/freshness violation.
+- `inconclusive` covers no evidence, missing model/device assets, `SKIP`,
+  unsupported optional probes, and unstable or unqualified measurements.
+
+`GateReport.passed` and the JSON `passed` field are true only for `passed`.
+Golden-loop missing assets retain a per-engine JSON with
+`status=skipped`, `verdict=inconclusive`, and `passed=false`; server errors
+retain `verdict=failed`. Exit code 2 means the run did not establish a pass.
+
+Append a report without replacing the hand-written card:
+
+```sh
+python3 tools/ci/quality.py ledger \
+  --report /tmp/mbufo-verify.json \
+  --quality docs/models/<model>/QUALITY.md \
+  --ledger docs/models/<model>/quality.jsonl
+```
+
+The Markdown writer opens an existing file in append mode. The JSONL writer
+uses stable entry IDs and fsyncs each new record. Keep both the human card and
+machine ledger; neither is a replacement for the raw JSON evidence.
+
+### 5.2 Isolated live verification
+
+Run the unified live gate only against an isolated server on a free loopback
+port. Do not use production `127.0.0.1:8741` or MCP `8742`, and do not eject or
+stop a production model:
 
 ```sh
 python3 tools/ci/verify_live_gate.py \
-  --url http://127.0.0.1:18741 \
+  --url http://127.0.0.1:<free-port> \
   --expect-speculative mtp \
   --expect-vision on \
-  --server-log /tmp/mbufo_verify.log
+  --server-log /tmp/mbufo_verify.log \
+  --out /tmp/mbufo-verify.json \
+  --quality docs/models/<model>/QUALITY.md \
+  --ledger docs/models/<model>/quality.jsonl
 ```
 
-Use `--expect-speculative off` for AR runs and `--expect-vision off` for text-only models (pass `--max-recompute-ratio 0.25` to tighten or verify cache reuse). Pair this live gate with `tools/bench/verify_suite.py` (`--validate-prefill` numeric cosine check and `tool_ladder`) and `tests/functional/run.py` for full SDK/cache/disk-restart regression suites.
+Use `--expect-speculative off` for AR runs and `--expect-vision off` for
+text-only models. The gate checks metadata, clean text/anti-garble, repetition
+and control-tag leaks, deterministic Chinese/code probes, tools, cache reuse,
+vision (or clean rejection), speculative counters, and admin memory. An HTTP
+200 alone is not a pass. Pair it with `tools/bench/verify_suite.py` and
+`tests/functional/run.py` for the applicable SDK/cache/restart coverage.
 
-A skip caused by a missing model or device is not a pass. "It returned 200" is not a pass. Record metric, threshold, date, binary revision and the exact command.
+For a batch, golden-loop starts one owned server per engine on a free port,
+writes `<out>/<engine>.json` and `<engine>.server.log`, and stops only the PID
+it started. Use a new output directory or explicit `--overwrite`; dry-run never
+starts a server:
+
+```sh
+python3 tools/ci/verify_golden_loop.py \
+  --golden-loop \
+  --golden tests/contracts/attention_golden.json \
+  --engines-manifest /tmp/engines.json \
+  --models-dir /path/to/models \
+  --bin build/release/mbufo \
+  --out /tmp/mbufo-golden-<run> \
+  --only <engine>
+```
+
+### 5.3 Cards, numerical oracles, and mutation checks
+
+Render a model card and, when all required assets are explicitly supplied,
+its golden-loop manifest:
+
+```sh
+python3 tools/ci/quality.py card \
+  --devlab devlab.json --model <model> --root . \
+  --output /tmp/<model>-verification.md \
+  --manifest /tmp/<model>-engines.json \
+  --asset gguf=/path/to/target.gguf \
+  --asset mtp=/path/to/draft.gguf
+```
+
+Omit draft assets for an AR-only card. Missing required assets make a real run
+inconclusive; they must not be replaced by a fake path or a pass.
+
+Run the independent numerical oracle with captured hidden states and candidate
+logits (JSON, `.npy`, or raw little-endian `.f32`):
+
+```sh
+python3 tools/ci/quality.py oracle \
+  --gguf /path/to/model.gguf --tensor output.weight \
+  --hidden /tmp/hidden.json --candidate /tmp/logits.json \
+  --atol 1e-3 --rtol 1e-3 --top-k 8 --out /tmp/oracle.json
+```
+
+The oracle compares shape, finite values, declared tolerances, top-1, top-k
+and probability-distribution metrics. It is a tensor/linear reference, not a
+substitute for the whole-model matched-token reference required by the model
+card. Record any remaining architecture coverage as `inconclusive`/known gap.
+
+Self-check a test's ability to catch a source change:
+
+```sh
+python3 tools/ci/quality.py mutation \
+  --repo . --target <source-file> \
+  --old '<exact original text>' --new '<intentional mutant>' \
+  --test 'python3 -m unittest <test-module>' --out /tmp/mutation.json
+```
+
+### 5.4 Baseline, freshness, and release evidence
+
+Retain baseline and candidate reports, then qualify them with the existing
+functional comparison harness:
+
+```sh
+python3 tests/functional/compare.py \
+  --pair /tmp/main /tmp/pr \
+  --control /tmp/main-repeat /tmp/main-control \
+  --output /tmp/timing-evidence.json
+```
+
+Check benchmark provenance before using a number in a release:
+
+```sh
+python3 tools/ci/quality.py freshness \
+  --root . --path docs/models/<model>/artifacts/single-ar-mbufo.json \
+  --revision <source-revision> --output /tmp/freshness.json
+```
+
+Generate release data and SVG charts only from the retained artifacts that are
+eligible under G8:
+
+```sh
+python3 tools/ci/release_charts.py \
+  --root . --model <model> --output /tmp/<model>-release \
+  --revision <source-revision>
+```
+
+`--allow-stale` is an explicit override for investigation, not a way to label
+old observations as fresh. A dry run, skipped check, missing asset/device, or
+abort is never a successful verification.
 
 ## 6. Launch checklist
 
@@ -554,12 +674,18 @@ build, registration, smoke on an isolated port, docs, known gaps) and add:
 - [ ] Optional batch paths use has-a B interfaces (`*Ops()`) and `BatchExecStatus` without runner-local `Serial*` calls, `MBUFO_RUNNER_*` macros, `MixedBatchRefused`, or `bool* refused`.
 - [ ] KV 4-bit options pass explicitly via `ModelOptions::kv_key_4bit` / `kv_value_4bit` (no `MBUFO_KV_Q4` / `MBUFO_KV_V4` env mutations in `inference_backend.cpp`); `attention_golden.json` reports `unexempt_gap=0`.
 - [ ] Registry / runner contract validation passes at load (no contract problems), and negative KV rejection is verified before weight allocation.
-- [ ] Unified live gate and concurrent execution pass on an isolated port (`python3 tools/ci/verify_live_gate.py --url http://127.0.0.1:<port> --expect-speculative <mode> --expect-vision <on|off>`).
-- [ ] `docs/models/<model>/` has `README.md`, `BENCHMARKS.md`, `QUALITY.md`; missing cells are marked TODO.
-- [ ] Every accepted gap is listed in the card (unmeasured timings, unsupported modes, refused options).
+- [ ] `devlab.json` has a card for the model with category, benchmark config, asset roles, required suites and A/B/B/A timing checks; the card and any generated manifest are reviewed.
+- [ ] Unified live gate and concurrent execution pass on an isolated free port; raw per-engine JSON, server log, exact command, pinned build and environment are retained.
+- [ ] Verify JSON is appended to `QUALITY.md` and the JSONL ledger (G1/G3); every required result is `passed`, with no hidden `SKIP`, missing asset, or missing device.
+- [ ] Applicable baseline/output comparisons pass (G4), and timing evidence uses A/B/B/A plus the 5%/3 ms rule and an unchanged-main noise control (G5). Unqualified timings remain `inconclusive`.
+- [ ] A mutation self-check demonstrates that the new test detects an intentional source mutation (G6), or the gap is explicitly recorded.
+- [ ] Benchmark freshness and source revision are checked (G8); release JSON/SVG charts are generated without presenting stale evidence as fresh (G10).
+- [ ] The independent GGUF/linear logits oracle is run where applicable (G9); any unimplemented transformer/architecture coverage is listed as `inconclusive`, not silently passed.
+- [ ] `docs/models/<model>/` has `README.md`, `BENCHMARKS.md`, `QUALITY.md`; missing cells and every accepted gap are marked TODO/known gap (unmeasured timings, unsupported modes, refused options, or limited oracle coverage).
 - [ ] No diagnostic hooks, dump env vars, probe tests or debug prints remain (grep the diff), and no header `#ifdef` data members introduced.
 - [ ] `tools/ci/check-kv-codec.py --repo .`, `tools/ci/contract_audit.py --repo . --check`, `tools/ci/check-format.py` and `tools/ci/check-docs.py` pass; third-party code is recorded in `THIRD_PARTY_NOTICES.md`.
-- [ ] GPU/host memory cleared between model loads; 8741 healthy before and after; all test servers terminated.
+- [ ] GPU/host memory cleared between model loads; production 8741 is healthy before and after; all test servers are terminated and no stray PID remains.
+- [ ] Q1–Q4 remain separate work items; completing this checklist does not implicitly approve or complete them.
 
 ## 7. Model notes
 
