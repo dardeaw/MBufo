@@ -166,6 +166,28 @@ __global__ void StaticSconv1TokKernel(const float* __restrict__ x,
   state[i * 3 + 2] = s1;
 }
 
+__global__ void StaticSconv1TokAddKernel(const float* __restrict__ x,
+                                         float* __restrict__ state,
+                                         const float* __restrict__ taps,
+                                         float* __restrict__ out,
+                                         std::uint32_t dim, float norm) {
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= dim) return;
+  const float t0 = taps[i * 4 + 3];
+  const float t1 = taps[i * 4 + 2];
+  const float t2 = taps[i * 4 + 1];
+  const float t3 = taps[i * 4];
+  const float s0 = state[i * 3];
+  const float s1 = state[i * 3 + 1];
+  const float s2 = state[i * 3 + 2];
+  const float cur = x[i];
+  const float conv = t0 * cur + t1 * s0 + t2 * s1 + t3 * s2;
+  out[i] += (conv + cur) * norm;
+  state[i * 3] = cur;
+  state[i * 3 + 1] = s0;
+  state[i * 3 + 2] = s1;
+}
+
 __global__ void StaticSconvParKernel(const float* __restrict__ src,
                                      const float* __restrict__ state,
                                      const float* __restrict__ taps,
@@ -2592,6 +2614,16 @@ void StaticSconvForward(const float* x, float* state, const float* taps,
                         bool accumulate) {
   if (n_tokens == 0 || x == nullptr || out == nullptr) return;
   const std::uint32_t blocks = (dim + 255) / 256;
+  if (n_tokens == 1U && pfx_out == nullptr) {
+    if (accumulate) {
+      hipLaunchKernelGGL(StaticSconv1TokAddKernel, dim3(blocks), dim3(256), 0,
+                         stream, x, state, taps, out, dim, norm);
+    } else {
+      hipLaunchKernelGGL(StaticSconv1TokKernel, dim3(blocks), dim3(256), 0,
+                         stream, x, state, taps, out, dim, norm);
+    }
+    return;
+  }
   if (n_tokens <= 8U) {
     hipLaunchKernelGGL(StaticSconvSmallNKernel, dim3(blocks), dim3(256), 0,
                        stream, x, state, taps, out, pfx_out, pfx_stride,

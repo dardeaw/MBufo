@@ -1743,8 +1743,7 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
       DsparkGemm(mi.eagle_output, im0.d_xn, im0.d_x16, im0.d_wdq, wdq_bytes,
                  im0.d_preq, 256ULL * 1024ULL, im0.d_logits, 1U,
                  mi.eagle_vocab_draft, H, im0.stream);
-      core::compute::gemm::SoftCap(im0.d_logits, mi.softcap,
-                                   mi.eagle_vocab_draft, im0.stream);
+      // SoftCap is strictly monotonic, so Argmax(SoftCap(x)) == Argmax(x).
       core::compute::gemm::Argmax(im0.d_logits, arg_scratch, im0.d_arg + step,
                                   1, mi.eagle_vocab_draft, im0.stream);
       if (step + 1U < n_draft) {

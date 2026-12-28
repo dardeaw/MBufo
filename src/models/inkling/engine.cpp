@@ -3162,6 +3162,15 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     // replaces the layer input (already in the snapshot bank).
     residual_conv(d_proj_out_, lw.attn_post_conv, &Session::sconv_pa_,
                   &Session::sconv_bk_pa_, !is_boundary);
+  } else if (n == 1U && !is_boundary && segs_.size() == 1U &&
+             conv_backup(segs_[0], &Session::sconv_bk_pa_,
+                         static_cast<std::uint32_t>(h)) == nullptr) {
+    kernels::StaticSconvForward(
+        d_proj_out_,
+        conv_state(segs_[0].session->sconv_pa_, static_cast<std::uint32_t>(h)),
+        static_cast<const float*>(lw.attn_post_conv.device), hidden, 1U,
+        static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr, nullptr, 0,
+        true);
   } else {
     static_conv(d_proj_out_, lw.attn_post_conv, &Session::sconv_pa_,
                 d_proj_out_, static_cast<std::uint32_t>(h),
@@ -3236,6 +3245,15 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   if (wide) {
     residual_conv(d_moe_out_, lw.ffn_post_conv, &Session::sconv_pm_,
                   &Session::sconv_bk_pm_, true);
+  } else if (n == 1U && segs_.size() == 1U &&
+             conv_backup(segs_[0], &Session::sconv_bk_pm_,
+                         static_cast<std::uint32_t>(h)) == nullptr) {
+    kernels::StaticSconvForward(
+        d_moe_out_,
+        conv_state(segs_[0].session->sconv_pm_, static_cast<std::uint32_t>(h)),
+        static_cast<const float*>(lw.ffn_post_conv.device), hidden, 1U,
+        static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr, nullptr, 0,
+        true);
   } else {
     static_conv(d_moe_out_, lw.ffn_post_conv, &Session::sconv_pm_, d_moe_out_,
                 static_cast<std::uint32_t>(h), &Session::sconv_bk_pm_);
