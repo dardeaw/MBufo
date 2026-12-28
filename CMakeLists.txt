@@ -678,6 +678,7 @@ if (MBUFO_ENABLE_NPU)
       "-DMBUFO_ENABLE_NPU=OFF")
     set(MBUFO_ENABLE_NPU OFF)
   endif()
+  if (MBUFO_ENABLE_NPU)
   add_library(mbufo_npu STATIC src/core/compute/npu/npu_device_hrx.cpp)
   target_include_directories(mbufo_npu PUBLIC
     ${MBUFO_NPU_INCLUDE_DIR} ${MBUFO_NPU_HRX_INCLUDE_DIR}
@@ -765,6 +766,7 @@ int main() {
     src/core/compute/npu/engine/qwen3_embedding_engine.cpp
     src/core/compute/npu/npu_device_gemm.cpp
     src/core/compute/npu/npu_graph_models.cpp)
+  endif()  # MBUFO_ENABLE_NPU after SDK-missing fallback
 endif()
 
 add_library(mbufo_llm_cli STATIC
