@@ -611,22 +611,56 @@ endif()
 
 # XDNA2 NPU backend (Linux: amdxdna via libhrx.so.0; Windows: MCDM/KMT
 # via hrx.dll — same hrx_cpp surface, see docs/WINDOWS_NPU_PORT.md).
-# Default OFF: it needs the FastFlow SDK (hrx headers + libhrx), which is
-# not part of a stock ROCm install. Default builds are byte-for-byte
-# unaffected when this stays OFF.
-option(MBUFO_ENABLE_NPU "Build the XDNA2 NPU backend (needs FastFlow SDK)" OFF)
+# Default ON: the NPU serves ASR/TTS/vision/embedding/reranking/image and
+# the NPU+CPU chat paths across the tree, so Windows users get it out of
+# the box once the open-source FastFlow SDK (hrx headers + libhrx) is
+# installed. A missing SDK is a hard configure error with install
+# guidance below -- never a silent GPU-only build. Opt out explicitly
+# with -DMBUFO_ENABLE_NPU=OFF.
+option(MBUFO_ENABLE_NPU "Build the XDNA2 NPU backend (needs FastFlow SDK)" ON)
 set(MBUFO_NPU_INCLUDE_DIR "" CACHE PATH
   "FastFlow SDK include dir holding hrx_cpp/ and npu_utils/")
 set(MBUFO_NPU_HRX_INCLUDE_DIR "" CACHE PATH
   "FastFlow runtime include dir holding hrx/hrx_runtime.h and hrx_amdxdna.h")
 set(MBUFO_NPU_LIB_DIR "" CACHE PATH "Directory containing libhrx.so.0 (Linux) or hrx.lib/hrx.dll (Windows)")
 if (MBUFO_ENABLE_NPU)
+  # Auto-fill unset SDK dirs from FASTFLOW_SDK_DIR (documented install:
+  # extract the FastFlow SDK release and point the env var at its root).
+  if (NOT "$ENV{FASTFLOW_SDK_DIR}" STREQUAL "")
+    if (MBUFO_NPU_HRX_INCLUDE_DIR STREQUAL ""
+        AND EXISTS "$ENV{FASTFLOW_SDK_DIR}/include")
+      set(MBUFO_NPU_HRX_INCLUDE_DIR "$ENV{FASTFLOW_SDK_DIR}/include"
+        CACHE PATH "FastFlow runtime include dir" FORCE)
+    endif()
+    if (MBUFO_NPU_LIB_DIR STREQUAL ""
+        AND EXISTS "$ENV{FASTFLOW_SDK_DIR}/lib")
+      set(MBUFO_NPU_LIB_DIR "$ENV{FASTFLOW_SDK_DIR}/lib"
+        CACHE PATH "FastFlow lib dir" FORCE)
+    endif()
+    if (MBUFO_NPU_INCLUDE_DIR STREQUAL "")
+      if (EXISTS "$ENV{FASTFLOW_SDK_DIR}/share/fastflow-sdk/gemma4e/src/include")
+        set(MBUFO_NPU_INCLUDE_DIR
+          "$ENV{FASTFLOW_SDK_DIR}/share/fastflow-sdk/gemma4e/src/include"
+          CACHE PATH "FastFlow SDK include dir" FORCE)
+      elseif (EXISTS "$ENV{FASTFLOW_SDK_DIR}/include")
+        set(MBUFO_NPU_INCLUDE_DIR "$ENV{FASTFLOW_SDK_DIR}/include"
+          CACHE PATH "FastFlow SDK include dir" FORCE)
+      endif()
+    endif()
+  endif()
   if (MBUFO_NPU_INCLUDE_DIR STREQUAL ""
       OR MBUFO_NPU_HRX_INCLUDE_DIR STREQUAL ""
       OR MBUFO_NPU_LIB_DIR STREQUAL "")
     message(FATAL_ERROR
-      "MBUFO_ENABLE_NPU needs MBUFO_NPU_INCLUDE_DIR, "
-      "MBUFO_NPU_HRX_INCLUDE_DIR and MBUFO_NPU_LIB_DIR")
+      "MBUFO_ENABLE_NPU=ON needs the FastFlow SDK, which is not installed "
+      "or not pointed to yet. Install it (open source): download the "
+      "FastFlow SDK release for this platform, extract it to an ASCII "
+      "path, then set FASTFLOW_SDK_DIR=<sdk root> and re-run cmake "
+      "(the three SDK dirs are then picked up automatically), or pass "
+      "-DMBUFO_NPU_INCLUDE_DIR=... -DMBUFO_NPU_HRX_INCLUDE_DIR=... "
+      "-DMBUFO_NPU_LIB_DIR=... explicitly. Details: "
+      "docs/WINDOWS_NPU_PORT.md. To build without the NPU backend: "
+      "-DMBUFO_ENABLE_NPU=OFF")
   endif()
   add_library(mbufo_npu STATIC src/core/compute/npu/npu_device_hrx.cpp)
   target_include_directories(mbufo_npu PUBLIC
