@@ -33,3 +33,12 @@ using `Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf` (+ Engram shard 2
 - **`/v1/models`:** `200 OK` with `reasoning` contract (`support=native`, `can_disable=true`, `efforts=["high"]`, `default_effort="high"`, `supports_budget=true`).
 - **`/v1/chat/completions`:** `200 OK` (`prompt_tps=145.3`, `decode_tps=19.7`, `plan=serial-fallback`, `reasoning_tokens=64`).
 - **Clean Shutdown Memory Baseline:** `5.0 GiB` used / `119 GiB` available after stopping the server.
+
+## MBufo verification · Hy4.1-Flash · passed
+
+- Entry: `0078e9d2b70ff2d3f8bb8325d3e5ebfac9b1eb2dccf8a2a6fd21856a69a48ba3`  
+- Recorded: 2026-12-28T11:25:36.310579+00:00  
+- Build: a843745ec9083b55e9e6dc59f8f2f893abaf3f6a+isolated-0404beff241c821f235ad3421eeb00d4e38510f34f5218a72d23119702fc056f  
+- Environment: `{"binary_sha256":"0404beff241c821f235ad3421eeb00d4e38510f34f5218a72d23119702fc056f","device":"AMD Strix Halo gfx1151","disk_cache":"enabled","kv_quant":"f16","port":51553,"rocm":"7.2.4","sessions":1,"speculative":"dspark"}`  
+- Evidence: /home/dardeaw/hy4-f16-a843745-20261228T191955+0800/hy4_flash.json (sha256 `b28bcc5a6bb455b8b708ca4f8acb209cee1a08084f3b9427db5d84219e756128`)  
+- Conclusion: **passed**; this entry is append-only and does not replace earlier observations.

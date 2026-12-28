@@ -1769,7 +1769,10 @@ std::unique_ptr<TextRunnerSnapshot> ComponentTextCache::Lease::Capture() {
             // Shared pages keep rows where they are written: no copy, and
             // the borrow path (which copies on preservation) is skipped.
             std::optional<cache::Payload> shared_storage;
-            if (!borrowed[i].empty() && cache.resources->share)
+            // SharedRows owners can be device-only mappings. Disk persistence
+            // must use borrowed preservation/device-copy, not a host memcpy of
+            // a device address. Disk-off keeps the shared-page optimization.
+            if (!borrowed[i].empty() && cache.resources->share && !cache.queue)
               shared_storage = cache.resources->share(carried, borrowed[i]);
             auto storage = shared_storage.has_value()
                                ? std::move(*shared_storage)
