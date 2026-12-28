@@ -125,6 +125,7 @@ Cells that were not measured are written as "—" and named as pending in the ca
 
 ### Measurement tools
 - **GPU LLM driver**: `tools/bench/model-bench.py` (writes per-table JSON under `docs/models/<model>/artifacts/` and renders `<!-- bench:<id> -->` sections).
+- **Cross-model concurrent table updater**: `python3 tools/ci/sync_conc_tables.py` (updates the `<!-- bench:conc-throughput -->` section in `README.md` in-place from `docs/benchmarks/concurrent_throughput.json`; pass `--check` in CI to catch drift).
 - **Serving HTTP benchmark**: `tools/serving/mbufo-serving-bench.py` (supports `--endpoint-profile openai` for external servers).
 - **Direct CLI**: `mbufo bench` measures the model path directly.
 - **Quality method (matched-token, per position)**: feed teacher and candidate identical predetermined history and record KL divergence, NLL, top-1 agreement, and cosine similarity (see [TESTING.md](TESTING.md)).
