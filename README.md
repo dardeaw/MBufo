@@ -333,6 +333,7 @@ For container configurations and system tuning, refer to the [upstream build gui
 | [docs/QUANT_FORMATS.md](docs/QUANT_FORMATS.md) | Detailed quantization compatibility & loader rules |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Development workflow, presets, and local testing |
 | [docs/TESTING.md](docs/TESTING.md) | Continuous integration and local quality suites |
+| [docs/Tools.md](docs/Tools.md) | Reusable user-facing verification, quality, and benchmark entry points |
 | [docs/models/README.md](docs/models/README.md) | Model-specific configuration guides and benchmarks |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and changelogs |
 
