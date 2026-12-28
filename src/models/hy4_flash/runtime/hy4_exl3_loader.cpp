@@ -2,7 +2,9 @@
 // trellis/Q8_0/F32 weights, token embedding decode, and EXL3 Engram mapping.
 
 #include <hip/hip_runtime.h>
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -176,7 +178,9 @@ std::unique_ptr<Model> Model::LoadExl3(const std::string& dir_path,
     if (reg.source_path.filename() != "ngram_embedding.safetensors") {
       est_bytes += reg.size;
       if (reg.data && reg.size > 0) {
+#if !defined(_WIN32)
         (void)madvise(const_cast<void*>(reg.data), reg.size, MADV_SEQUENTIAL);
+#endif
       }
     }
   }

@@ -4,11 +4,21 @@
 
 #include "runtime/hy4_dfly.hpp"
 
+#if !defined(_WIN32)
 #include <fcntl.h>
-#include <hip/hip_runtime.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <climits>
@@ -93,9 +103,36 @@ float Bf16(std::uint16_t v) {
 class SafeTensors {
 public:
   ~SafeTensors() {
+#if defined(_WIN32)
+    if (map_ != nullptr) UnmapViewOfFile(map_);
+    if (mapping_ != nullptr) CloseHandle(mapping_);
+#else
     if (map_ != MAP_FAILED) munmap(map_, size_);
+#endif
   }
   bool Open(const std::string& path, std::string* error) {
+#if defined(_WIN32)
+    HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+    if (file == INVALID_HANDLE_VALUE)
+      return Fail(error, "hy4 dfly: cannot open " + path);
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(file, &li) || li.QuadPart < 8) {
+      CloseHandle(file);
+      return Fail(error, "hy4 dfly: cannot read " + path);
+    }
+    size_ = static_cast<std::size_t>(li.QuadPart);
+    mapping_ = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    CloseHandle(file);
+    if (mapping_ == nullptr) return Fail(error, "hy4 dfly: cannot map " + path);
+    map_ = MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, size_);
+    if (map_ == nullptr) {
+      CloseHandle(mapping_);
+      mapping_ = nullptr;
+      return Fail(error, "hy4 dfly: cannot map " + path);
+    }
+#else
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return Fail(error, "hy4 dfly: cannot open " + path);
     struct stat st{};
@@ -107,6 +144,7 @@ public:
     map_ = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (map_ == MAP_FAILED) return Fail(error, "hy4 dfly: cannot map " + path);
+#endif
     std::uint64_t header = 0;
     std::memcpy(&header, map_, 8);
     if (header > size_ - 8) return Fail(error, "hy4 dfly: bad safetensors header");
@@ -192,7 +230,12 @@ public:
   }
 
 private:
+#if defined(_WIN32)
+  HANDLE mapping_ = nullptr;
+  void* map_ = nullptr;
+#else
   void* map_ = MAP_FAILED;
+#endif
   std::size_t size_ = 0;
   const std::uint8_t* data_ = nullptr;
   json::Value header_;

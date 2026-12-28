@@ -3,8 +3,10 @@
 
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
+#if !defined(_WIN32)
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
