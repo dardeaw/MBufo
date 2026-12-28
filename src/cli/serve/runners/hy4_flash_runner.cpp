@@ -232,7 +232,7 @@ class Hy4FlashTextRunnerState final : public TextRunnerState {
   void Invalidate() noexcept override {
     (void)adapter_->Invalidate(*slot_);
     position_ = 0;
-    has_pending_anchor_ = false;
+    pending.reset();
   }
   [[nodiscard]] bool valid() const noexcept { return valid_; }
   void set_valid(bool v) noexcept { valid_ = v; }
@@ -248,17 +248,8 @@ class Hy4FlashTextRunnerState final : public TextRunnerState {
   void set_position(std::size_t p) noexcept { position_ = p; }
   [[nodiscard]] bool stop_at_eos() const noexcept { return stop_at_eos_; }
   void set_stop_at_eos(bool v) noexcept { stop_at_eos_ = v; }
-  [[nodiscard]] bool has_pending_anchor() const noexcept {
-    return has_pending_anchor_;
-  }
-  [[nodiscard]] std::int32_t pending_anchor() const noexcept {
-    return pending_anchor_;
-  }
-  void set_pending_anchor(std::int32_t tok) noexcept {
-    pending_anchor_ = tok;
-    has_pending_anchor_ = true;
-  }
-  void clear_pending_anchor() noexcept { has_pending_anchor_ = false; }
+  std::optional<TextDecodeSelection> pending;  ///< selected, not yet run
+
   [[nodiscard]] std::size_t ActiveMemoryBytes() const noexcept {
     return 0u;
   }
@@ -271,8 +262,6 @@ class Hy4FlashTextRunnerState final : public TextRunnerState {
   std::size_t position_{0};
   bool stop_at_eos_{true};
   bool valid_{true};
-  bool has_pending_anchor_{false};
-  std::int32_t pending_anchor_{0};
   CancellationCheck is_cancelled_;
 };
 
@@ -388,7 +377,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       throw std::logic_error("Hy4-Flash component state position differs");
     }
     st.set_position(position);
-    st.clear_pending_anchor();
+    st.pending.reset();
     st.set_valid(true);
   }
 
@@ -596,7 +585,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       throw std::logic_error(
           "Hy4-Flash reused prefix does not match checkpoint");
     }
-    st.clear_pending_anchor();
+    st.pending.reset();
   }
 
   [[nodiscard]] TextPrefillStep Prefill(
@@ -612,7 +601,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         throw std::runtime_error("Hy4-Flash failed to reset component slot");
       }
       st.set_position(0);
-      st.clear_pending_anchor();
+      st.pending.reset();
       st.set_valid(true);
     } else if (!st.valid()) {
       throw std::invalid_argument("Invalid Hy4-Flash runner state");
@@ -641,6 +630,11 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
   [[nodiscard]] TextDecodeSelection SelectNext(
       TextRunnerState& state, sampling::SamplerState& sampler) const override {
     auto& st = RequireHy4State(state);
+    if (st.pending) {
+      auto selection = std::move(*st.pending);
+      st.pending.reset();
+      return selection;
+    }
     if (st.position() >= st.max_context()) {
       return {.stop = true, .piece = {}};
     }
@@ -656,6 +650,14 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
                                                   sampler.config().logprobs)};
   }
 
+  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    auto& st = RequireHy4State(state);
+    auto selection = SelectNext(state, sampler);
+    if (!selection.stop) st.pending = selection;
+    return selection;
+  }
+
   void Advance(TextRunnerState& state, TextRunnerToken token) const override {
     auto& st = RequireHy4State(state);
     const std::int32_t id = static_cast<std::int32_t>(token);
@@ -664,6 +666,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       throw std::runtime_error("Hy4-Flash Advance failed: " + err);
     }
     st.set_position(st.position() + 1);
+    st.pending.reset();
   }
 
   [[nodiscard]] TextDecodeStep DecodeSpeculativeImpl(
@@ -682,6 +685,9 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
     };
     std::vector<TextDecodeStep> steps;
     const auto status = batched_decode_.DecodeBatch({&req, 1}, &steps);
+    if (status == core::engine::BatchExecStatus::kRefused) {
+      return DecodeSingleStep(state, sampler);
+    }
     if (status != core::engine::BatchExecStatus::kExecuted || steps.empty()) {
       throw std::runtime_error("Hy4-Flash DecodeBatch failed");
     }
@@ -745,15 +751,22 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
                         : TextExecutionPlanKind::kSerial,
           .physical_width = n,
       };
+      for (const auto& decode : decodes) {
+        if (decode.max_tokens == 0) {
+          return core::engine::BatchExecStatus::kRefused;
+        }
+      }
       if (!owner_.model_->HasDrafter()) {
         for (std::size_t i = 0; i < n; ++i) {
-          auto sel = owner_.SelectNext(decodes[i].state.get(),
-                                       decodes[i].sampler.get());
+          auto selection = owner_.SelectNext(decodes[i].state.get(),
+                                             decodes[i].sampler.get());
           results[i].execution_plan = plan;
-          if (sel.stop) {
+          if (selection.stop) {
             results[i].stop = true;
+            results[i].terminal_logprobs = std::move(selection.logprobs);
           } else {
-            results[i].selections.push_back(std::move(sel));
+            results[i].selections.push_back(std::move(selection));
+            owner_.Advance(decodes[i].state.get(), results[i].selections.back().token);
           }
         }
         return core::engine::BatchExecStatus::kExecuted;
@@ -766,27 +779,38 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
               : 0u;
       const std::uint32_t per_lane =
           n > 0 ? std::min<std::uint32_t>(
-                      max_draft,
-                      total_budget / static_cast<std::uint32_t>(n))
+                      max_draft, total_budget / static_cast<std::uint32_t>(n))
                 : 0u;
 
       std::vector<Hy4FlashTextRunnerState*> states(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        states[i] = &RequireHy4State(decodes[i].state.get());
+        if (!states[i]->session().TapsReady()) {
+          return core::engine::BatchExecStatus::kRefused;
+        }
+      }
+
       std::vector<const hy4::Session*> d_sessions(n);
       std::vector<std::int32_t> anchors(n);
       std::vector<std::uint32_t> counts(n, 0u);
       std::vector<std::vector<std::int32_t>> draft_bufs(n);
       std::vector<std::vector<std::int32_t>*> draft_ptrs(n);
       std::vector<std::size_t> max_toks(n);
-
+      std::vector<bool> active(n, false);
       std::size_t any_draft = 0;
       for (std::size_t i = 0; i < n; ++i) {
-        states[i] = &RequireHy4State(decodes[i].state.get());
-        if (!states[i]->session().TapsReady()) {
-          return core::engine::BatchExecStatus::kRefused;
+        auto anchor = owner_.SelectNext(decodes[i].state.get(),
+                                        decodes[i].sampler.get());
+        results[i].execution_plan = plan;
+        if (anchor.stop) {
+          results[i].stop = true;
+          results[i].terminal_logprobs = std::move(anchor.logprobs);
+          continue;
         }
-        anchors[i] = states[i]->has_pending_anchor()
-                         ? states[i]->pending_anchor()
-                         : ArgmaxLogits(states[i]->session(), 0, true);
+        anchors[i] = static_cast<std::int32_t>(anchor.token);
+        results[i].selections.push_back(std::move(anchor));
+        states[i]->set_position(states[i]->position() + 1);
+        active[i] = true;
         d_sessions[i] = &states[i]->session();
         draft_ptrs[i] = &draft_bufs[i];
         max_toks[i] = decodes[i].max_tokens;
@@ -806,7 +830,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         std::vector<std::uint32_t> active_c;
         std::vector<std::vector<std::int32_t>*> active_p;
         for (std::size_t i = 0; i < n; ++i) {
-          if (counts[i] == 0) continue;
+          if (!active[i] || counts[i] == 0) continue;
           active_s.push_back(d_sessions[i]);
           active_a.push_back(anchors[i]);
           active_c.push_back(counts[i]);
@@ -819,26 +843,33 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         }
       }
 
-      std::vector<hy4::Session*> v_sessions(n);
+      std::vector<hy4::Session*> v_sessions;
       std::vector<std::vector<std::int32_t>> v_toks(n);
-      std::vector<std::span<const std::int32_t>> v_spans(n);
+      std::vector<std::span<const std::int32_t>> v_spans;
+      v_sessions.reserve(n);
+      v_spans.reserve(n);
       for (std::size_t i = 0; i < n; ++i) {
-        v_sessions[i] = &states[i]->session();
+        if (!active[i]) continue;
         v_toks[i].push_back(anchors[i]);
         v_toks[i].insert(v_toks[i].end(), draft_bufs[i].begin(),
                          draft_bufs[i].end());
-        v_spans[i] = v_toks[i];
       }
-      if (!hy4::Session::DecodeBatch(v_sessions, v_spans, &err)) {
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!active[i]) continue;
+        v_sessions.push_back(&states[i]->session());
+        v_spans.push_back(v_toks[i]);
+      }
+      if (!v_sessions.empty() &&
+          !hy4::Session::DecodeBatch(v_sessions, v_spans, &err)) {
         throw std::runtime_error("Hy4-Flash DecodeBatch failed: " + err);
       }
 
       const std::int32_t eos = owner_.model_->Tok().eos();
       for (std::size_t i = 0; i < n; ++i) {
+        if (!active[i]) continue;
         auto& st = *states[i];
         const auto& drafts = draft_bufs[i];
         auto& out = results[i];
-        out.execution_plan = plan;
         out.draft_rounds = drafts.empty() ? 0u : 1u;
         out.draft_tokens = drafts.size();
         std::size_t n_acc = 0u;
@@ -850,21 +881,24 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
           const std::int32_t target =
               ArgmaxLogits(st.session(), static_cast<std::uint32_t>(j), false);
           if (target == drafts[j]) {
-            ++n_acc;
-            ++keep;
             const bool is_eos = st.stop_at_eos() && target == eos;
             if (is_eos) {
               out.stop = true;
               stopped = true;
               break;
             }
-            if (out.selections.size() < max_toks[i]) {
-              out.selections.push_back(
-                  {.stop = false,
-                   .token = static_cast<TextRunnerToken>(target),
-                   .piece = owner_.model_->Tok().Decode(target)});
-              st.set_position(st.position() + 1);
+            if (out.selections.size() >= max_toks[i] ||
+                st.position() >= st.max_context()) {
+              stopped = true;
+              break;
             }
+            ++n_acc;
+            ++keep;
+            out.selections.push_back(
+                {.stop = false,
+                 .token = static_cast<TextRunnerToken>(target),
+                 .piece = owner_.model_->Tok().Decode(target)});
+            st.set_position(st.position() + 1);
             if (out.selections.size() >= max_toks[i] ||
                 st.position() >= st.max_context()) {
               stopped = true;
@@ -877,19 +911,24 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
         }
         if (!stopped) {
           if (next_tok < 0) {
-            next_tok = ArgmaxLogits(
-                st.session(), static_cast<std::uint32_t>(drafts.size()), false);
+            next_tok = drafts.empty()
+                           ? ArgmaxLogits(st.session(), 0, true)
+                           : ArgmaxLogits(
+                                 st.session(),
+                                 static_cast<std::uint32_t>(drafts.size()), false);
           }
           const bool is_eos = st.stop_at_eos() && next_tok == eos;
           if (is_eos) {
             out.stop = true;
-          } else if (out.selections.size() < max_toks[i]) {
-            out.selections.push_back(
-                {.stop = false,
-                 .token = static_cast<TextRunnerToken>(next_tok),
-                 .piece = owner_.model_->Tok().Decode(next_tok)});
-            st.set_position(st.position() + 1);
-            st.set_pending_anchor(next_tok);
+          } else if (out.selections.size() < max_toks[i] &&
+                     st.position() < st.max_context()) {
+            // The correction/bonus token is published by the next step. Keeping
+            // it here makes SelectNext/Advance and cache positions agree.
+            st.pending = TextDecodeSelection{
+                .stop = false,
+                .token = static_cast<TextRunnerToken>(next_tok),
+                .piece = owner_.model_->Tok().Decode(next_tok),
+            };
           }
         }
         out.draft_accepted_tokens = n_acc;
@@ -932,7 +971,7 @@ class Hy4FlashTextRunner final : public HipTextModelRunner {
       for (std::size_t i = 0; i < advances.size(); ++i) {
         auto& st = RequireHy4State(advances[i].state.get());
         st.set_position(st.position() + 1);
-        st.clear_pending_anchor();
+        st.pending.reset();
       }
       return core::engine::BatchExecStatus::kExecuted;
     }
