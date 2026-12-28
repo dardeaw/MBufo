@@ -25,6 +25,14 @@ overrides it.
 
 Needs CMake, Ninja, git and a C++20 compiler (MinGW-w64 g++ or MSVC).
 
+The NPU backend is **ON by default** (`MBUFO_ENABLE_NPU=ON`): ASR, TTS, vision,
+embedding, reranking and image paths need it, so it is never silently left out.
+With `FASTFLOW_SDK_DIR` pointing at the extracted SDK root, CMake picks up the
+SDK include/lib dirs automatically. If the SDK is missing, configure warns with
+install guidance and builds without the NPU backend for that run only (never a
+silent GPU-only build); installing the SDK and re-running cmake enables it. Opt
+out explicitly with `-DMBUFO_ENABLE_NPU=OFF`.
+
 ```
 git clone https://github.com/Microsoft/vcpkg %VCPKG_ROOT%
 %VCPKG_ROOT%\bootstrap-vcpkg.bat -disableMetrics
