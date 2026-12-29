@@ -45,11 +45,11 @@ sampling (temp 1.0, top-p 0.95, top-k 64):
 
 | Scenario | Tokens | Decode | Draft accepted / proposed |
 | --- | ---: | ---: | --- |
-| prose | 256 | 18.6 tok/s | 131 / 1,803 |
-| fibonacci | 256 | 68.2 tok/s | 222 / 469 |
-| json | 66 | 54.6 tok/s | 56 / 165 |
-| code | 128 | 33.3 tok/s | 92 / 519 |
-| repetitive | 256 | 42.3 tok/s | 200 / 816 |
+| prose | 256 | 18.9 tok/s | 131 / 1,771 |
+| fibonacci | 256 | 60.1 tok/s | 216 / 581 |
+| json | 66 | 54.8 tok/s | 61 / 165 |
+| code | 128 | 54.6 tok/s | 105 / 301 |
+| repetitive | 214 | 50.5 tok/s | 176 / 585 |
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
@@ -59,10 +59,10 @@ default prompt (repeat code, then write an article), 256 output tokens, temp 0,
 
 | Concurrency | Requests | Output tok/s (aggregate) | Per-stream decode tok/s | ITL p50 / p95 | Request p50 / p95 | Prefill tok/s |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| 1 | 2 | 54.7 | 67.0 | 15.0 / 15.0 ms | 4.68 / 4.75 s | 292 |
-| 2 | 4 | 64.2 | 41.5 | 24.2 / 25.6 ms | 7.79 / 8.10 s | 237 |
-| 4 | 8 | 83.5 | 27.9 | 39.4 / 41.5 ms | 12.17 / 12.28 s | 230 |
-| 8 | 16 | 91.6 | 14.8 | 71.6 / 76.7 ms | 22.02 / 22.45 s | 201 |
+| 1 | 2 | 69.7 | 92.1 | 11.0 / 11.3 ms | 3.67 / 3.82 s | 283 |
+| 2 | 4 | 106.5 | 69.7 | 14.5 / 15.0 ms | 4.70 / 4.83 s | 335 |
+| 4 | 8 | 122.2 | 39.0 | 26.2 / 26.7 ms | 8.32 / 8.45 s | 413 |
+| 8 | 16 | 123.0 | 19.0 | 53.6 / 53.8 ms | 16.63 / 16.67 s | 455 |
 
 ## Against llama.cpp, both engines at their defaults
 
