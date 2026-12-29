@@ -2183,19 +2183,26 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
 
   kernels::RmsNormGamma(im.d_x, mi.output_norm, im.d_xn, n_blk, mi.hidden,
                         mi.rms_eps, im.stream);
-  // Project positions 1..n_draft via target lm_head
+  // Project positions 1..n_draft via target lm_head. Prefer GemvDecode
+  // (covers Q4_K/Q5_K/Q6_K/Q8_0 without requiring a full vocab dequant
+  // scratch buffer) and fall back to QuantGemmPrefill for other formats.
   const void* out_dev = target_output.device != nullptr ? target_output.device
                                                         : target_output.data;
-  core::compute::gemm::ConvertF32ToF16(
-      im.d_xn + mi.hidden, im.d_x16,
-      static_cast<std::size_t>(n_draft) * mi.hidden, im.stream);
-  if (core::compute::gemm::QuantGemmPrefill(
-          out_dev, static_cast<int>(target_output.type), im.d_x16, im.d_logits,
-          n_draft, im.vocab_rows, mi.hidden, im.d_wdq, wdq_bytes,
+  if (core::compute::gemm::GemvDecode(
+          out_dev, static_cast<int>(target_output.type), im.d_xn + mi.hidden,
+          im.d_logits, n_draft, im.vocab_rows, mi.hidden, nullptr, 0,
           im.stream) != ::mbufo::core::quant::Status::kOk) {
-    if (error_msg != nullptr)
-      *error_msg = "dspark: lm_head QuantGemmPrefill failed";
-    return false;
+    core::compute::gemm::ConvertF32ToF16(
+        im.d_xn + mi.hidden, im.d_x16,
+        static_cast<std::size_t>(n_draft) * mi.hidden, im.stream);
+    if (core::compute::gemm::QuantGemmPrefill(
+            out_dev, static_cast<int>(target_output.type), im.d_x16,
+            im.d_logits, n_draft, im.vocab_rows, mi.hidden, im.d_wdq, wdq_bytes,
+            im.stream) != ::mbufo::core::quant::Status::kOk) {
+      if (error_msg != nullptr)
+        *error_msg = "dspark: lm_head QuantGemmPrefill failed";
+      return false;
+    }
   }
   if (mi.has_markov) {
     if (!CheckHip(hipMemsetAsync(im.d_mk_state, 0,
