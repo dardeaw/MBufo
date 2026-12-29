@@ -196,7 +196,7 @@ template <> struct Traits<FormatId::kQ5_K> {
 template <> struct Traits<FormatId::kQ6_K> {
   static constexpr FormatId kId = FormatId::kQ6_K;
   static constexpr unsigned kBlockElems = 256, kBlockBytes = 210;
-  static constexpr DecodePath kDecode = DecodePath::kNone;  // no block GEMV: dequantize + dense
+  static constexpr DecodePath kDecode = DecodePath::kBlockGemv;
   static constexpr PrefillPath kPrefill = PrefillPath::kDequantF16;
   MBUFO_QT_FN static std::size_t RowBytes(std::size_t cols) { return cols / 256 * 210; }
   MBUFO_QT_FN static bool ColsOk(std::size_t cols) { return cols != 0 && cols % 256 == 0; }
