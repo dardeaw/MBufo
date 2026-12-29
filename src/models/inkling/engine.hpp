@@ -427,7 +427,7 @@ class Session final {
   // Rounds without a draft before proposals are looked at again; doubles while
   // none is worth a row.
   static constexpr std::uint32_t kMinProbe = 4;
-  static constexpr std::uint32_t kMaxProbe = 32;
+  static constexpr std::uint32_t kMaxProbe = 8;
   std::uint32_t joint_probe_every_{kMinProbe};
   std::uint32_t last_draft_n_{0};
   std::vector<sampling::TokenLogprobs> last_round_logprobs_;

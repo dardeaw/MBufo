@@ -4425,9 +4425,11 @@ bool Session::DraftBatch(std::span<JointLane> lanes, std::string* error_msg) {
   // share.
   const auto& verify_costs = lanes.front().session->model_->verify_costs_;
   const auto keep = speculative::PlanDrafts(reach, 0, rows, [&](std::size_t n) {
-    const float rc = n > 8U ? 0.015F : 0.1F;
-    const double prior = 1.0 + static_cast<double>(rc) * static_cast<double>(n);
-    return static_cast<float>(verify_costs.EstimateVerifyMs(n, prior));
+    // Scale relative pass cost into realistic ms so PassCostCalibrator's ratio
+    // EMA stays centered near 1.0 instead of pinning at its 4.0x clamp.
+    const double rc = n > 8U ? 0.015 : 0.1;
+    const double prior_ms = 32.0 * (1.0 + rc * static_cast<double>(n));
+    return static_cast<float>(verify_costs.EstimateVerifyMs(n, prior_ms));
   });
   for (std::size_t i = 0; i < lanes.size(); ++i)
     lanes[i].drafts.resize(keep[i]);
@@ -4509,7 +4511,7 @@ bool Session::VerifyBatch(std::span<JointLane> lanes, std::string* error_msg) {
           .count();
   const double prior_rc = n > 8U ? 0.015 : 0.1;
   lead.model_->verify_costs_.ObserveVerifyMs(
-      n, vb_ms, 1.0 + prior_rc * static_cast<double>(n));
+      n, vb_ms, 32.0 * (1.0 + prior_rc * static_cast<double>(n)));
   for (auto& lane : lanes)
     lane.best.assign(best.begin() + lane.row,
                      best.begin() + lane.row + lane.Rows());

@@ -156,8 +156,11 @@ __global__ __launch_bounds__(128) void QuantGemvQ6KSingleKernel(
                                b[192u + n * 8u + (l0 >> 4) + 2u * q]));
       // 16 consecutive ql bytes (one nibble each) and 16 qh bytes for this
       // chunk; unpack four elements per word like the Q4_K kernel.
-      const uint4 qv = *reinterpret_cast<const uint4*>(b + n * 64u + l0 + (q & 1u) * 32u);
-      const uint4 hv = *reinterpret_cast<const uint4*>(b + 128u + n * 32u + l0);
+      // Q6_K block stride is 210 bytes, so odd blocks are only 2-byte aligned;
+      // copy 16 bytes via memcpy to avoid unaligned uint4 load UB.
+      uint4 qv, hv;
+      __builtin_memcpy(&qv, b + n * 64u + l0 + (q & 1u) * 32u, sizeof(qv));
+      __builtin_memcpy(&hv, b + 128u + n * 32u + l0, sizeof(hv));
       const unsigned qw[4] = {qv.x, qv.y, qv.z, qv.w};
       const unsigned hw[4] = {hv.x, hv.y, hv.z, hv.w};
       float dot = 0.0F;
