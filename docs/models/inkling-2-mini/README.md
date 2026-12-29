@@ -16,7 +16,8 @@ Text chat works end to end; long prompts are supported via chunked prefill.
 | Artifact | Pinned identity |
 | --- | --- |
 | thinkingmachines Inkling-2-Mini GGUF (h6-lbf16-UD-Q4_K_M) | operator-supplied file |
-| Eagle3 draft `neutrino-2-draft.gguf` (default speculative draft) | sha256 `943a5445…86d7de` (upstream `FermionResearch/Neutrino-2-Draft`) |
+| DFlash2 draft `Inkling-2-Mini-DFlash2-Q4_K_M.gguf` (default speculative draft) | operator-supplied file (block size 8, max 7 draft tokens) |
+| Eagle3 draft `neutrino-2-draft.gguf` (fallback speculative draft) | sha256 `943a5445…86d7de` (upstream `FermionResearch/Neutrino-2-Draft`) |
 | Reference HF checkpoint (ground truth only) | local `inkling-2-mini-hf` safetensors |
 
 The operator obtains the checkpoint and accepts its terms independently.
@@ -42,16 +43,20 @@ mbufo serve llm \
 ```
 
 Speculative decoding is on by default: when no draft flags are given, the
-server automatically uses the Eagle3 draft beside the model
-(`neutrino-2-draft.gguf`, served through the dspark backend by draft kind;
-target verifies every token, so output is unaffected either way). Measured
-acceptance/speed is in [Benchmarks](BENCHMARKS.md). To select the draft
-explicitly:
+server automatically prefers the DFlash2 draft beside the model
+(`Inkling-2-Mini-DFlash2-Q4_K_M.gguf`, served through the dspark backend by
+draft kind, default 7 draft tokens), then falls back to `neutrino-2-draft.gguf`
+(Eagle3, default 4 draft tokens), and finally to `dspark-*.gguf`. Target
+verifies every token, so output is unaffected either way. Measured
+acceptance/speed is in [Benchmarks](BENCHMARKS.md).
+
+Pass a draft explicitly when it lives elsewhere:
 
 ```sh
-# Eagle3 draft (the default when it sits beside the backbone)
-mbufo serve llm --model <backbone.gguf> \
-  --speculative dspark --dspark-model <models-dir>/inkling-2-mini/neutrino-2-draft.gguf
+mbufo serve llm \
+  --model <models-dir>/inkling-2-mini/Inkling-2-Mini-h6-lbf16-UD-Q4_K_M.gguf \
+  -c 4096 --sessions 1 -p 18742 -i 127.0.0.1 \
+  --speculative dspark --dspark-model <models-dir>/inkling-2-mini/Inkling-2-Mini-DFlash2-Q4_K_M.gguf
 ```
 
 Required environment for single-instance tests (production service must be

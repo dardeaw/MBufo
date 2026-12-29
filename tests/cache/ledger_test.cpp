@@ -669,4 +669,26 @@ int main() {
   AdmissionRace();
   PrivateBackingAndPinCategories();
   PeakWindows();
+  {
+    ResourceLedger ledger({.total_bytes = 256,
+                           .ram_bytes = 192,
+                           .staging_bytes = 128,
+                           .persistence_pinned_bytes = 128});
+    assert(ledger.AvailableBytes(Private) == 192);
+    assert(ledger.AvailableBytes(Staging) == 128);
+    assert(ledger.CanReserve(Private, 128));
+    assert(!ledger.CanReserve(Private, 193));
+    assert(!ledger.CanReserve(Private, 0));
+    assert(ledger.ShortfallBytes(Private, 200) == 8);
+    {
+      auto r = ledger.Reserve(Private, 128);
+      assert(ledger.AvailableBytes(Private) == 64);
+      assert(ledger.AvailableBytes(Staging) == 128);
+      assert(ledger.ShortfallBytes(Staging, 128) == 0);
+      assert(!ledger.CanReserve(Private, 65));
+      assert(ledger.ShortfallBytes(Private, 100) == 36);
+    }
+    // RAII rollback restores available headroom.
+    assert(ledger.AvailableBytes(Private) == 192);
+  }
 }

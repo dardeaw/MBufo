@@ -1231,6 +1231,11 @@ class FlintTextRunner final : public HipTextModelRunner {
           sampler.CopyDrawStateFrom(working);
 
           st.add_draft_stats(drafted_n, accepted);
+          result.execution_plan = {
+              .kind = spec_lanes.size() > 1 ? TextExecutionPlanKind::kBatched
+                                            : TextExecutionPlanKind::kSerial,
+              .physical_width = spec_lanes.size(),
+          };
           result.draft_rounds = 1;
           result.draft_tokens = drafted_n;
           result.draft_accepted_tokens = accepted;
@@ -1402,6 +1407,11 @@ class FlintTextRunner final : public HipTextModelRunner {
           auto& st = RequireFlintState(decodes[lane].state.get());
           st.set_position(st.position() + 1);
           const std::int32_t tok_i32 = tokens[k];
+          steps[lane].execution_plan = {
+              .kind = active.size() > 1 ? TextExecutionPlanKind::kBatched
+                                        : TextExecutionPlanKind::kSerial,
+              .physical_width = active.size(),
+          };
           steps[lane].selections.push_back(TextDecodeSelection{
               .stop = false,
               .token = static_cast<TextRunnerToken>(tok_i32),

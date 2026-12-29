@@ -1104,4 +1104,44 @@ int main() {
   RealCapacityAndUniqueAdmission();
   SharedChunkAccounting();
   InvalidInventoriesPreserveReplacement();
+  {
+    // Q4: optional grid and learned boundaries avoid splitting avoid_ranges.
+    FakeAdapter adapter;
+    struct Empty final : MutationGuard {
+      void BeforeOverwrite(ComponentId, Rows, Rows) override {}
+      void BeforeRelease(ComponentId, Rows, Rows) noexcept override {}
+    } guard;
+    auto slot = adapter.CreateSlot(guard);
+    const std::array<std::pair<Rows, Rows>, 1> avoid{{{1800, 2600}}};
+    const auto plan = PlanCaptures(
+        adapter, *slot,
+        CapturePlanRequest{.prompt = 6000,
+                           .reused = 0,
+                           .stable = 0,
+                           .common = 2200,
+                           .grid = true,
+                           .learn = true,
+                           .avoid_ranges = avoid});
+    assert(!plan.empty());
+    for (const auto& c : plan) {
+      if (!c.required) {
+        assert(!(c.boundary > 1800 && c.boundary < 2600));
+      }
+    }
+    // Check that grid/learned points inside [1800, 2600) snapped to 1800.
+    bool saw_1800 = false;
+    for (const auto& c : plan) {
+      if (c.boundary == 1800 && !c.required) saw_1800 = true;
+    }
+    assert(saw_1800);
+    // Also verify IsBranchPoint matches RetentionPolicy branch classification.
+    Fixture f;
+    const auto a = f.Add({1, 2, 3, 4}, RetentionPurpose::kContinuation);
+    const auto b = f.Add({1, 2, 5, 6}, RetentionPurpose::kContinuation);
+    (void)b;
+    f.Add({1, 2, 7, 8}, RetentionPurpose::kContinuation);
+    const auto root = f.Add({1, 2}, RetentionPurpose::kBranchPoint);
+    assert(f.policy.IsBranchPoint(root));
+    assert(!f.policy.IsBranchPoint(a));
+  }
 }

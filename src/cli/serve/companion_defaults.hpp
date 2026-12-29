@@ -206,26 +206,31 @@ namespace detail {
     if (!out.draft_model_path.empty())
       out.speculative = "dflash2";
   } else if (arch == "inkling2") {
-    // Eagle3 draft (Neutrino-2's eagle3_v2 head, served through the
-    // dspark backend by draft_kind) measured faster than the native
-    // DSpark/DFlash2 drafts on this arch, so it is the default when a
-    // matching file sits beside the model; DSpark remains the fallback.
-    auto eagle = detail::GgufContaining(dir, "eagle");
-    if (eagle.empty()) {
-      eagle = detail::GgufContaining(dir, "neutrino");
-      std::erase_if(eagle, [](const std::filesystem::path& p) {
-        return detail::LowerAscii(p.filename().string()).find("draft") ==
-               std::string::npos;
-      });
-    }
-    // Prefer an explicit draft file over a same-family backbone GGUF
-    // (e.g. neutrino-2-draft.gguf next to neutrino-2-packed.gguf).
-    out.draft_model_path = detail::Pick(eagle, "draft");
+    // Prefer the native DFlash2 draft (served through the dspark backend by
+    // draft kind) when present beside the model, then fall back to the
+    // Eagle3/Neutrino-2 draft, and finally to DSpark.
+    out.draft_model_path =
+        detail::Pick(detail::GgufContaining(dir, "dflash2"), "q4_k_m");
     if (!out.draft_model_path.empty()) {
-      out.default_draft_tokens = 4;
+      out.default_draft_tokens = 7;
     } else {
-      out.draft_model_path =
-          detail::Pick(detail::GgufWithPrefix(dir, "dspark-"), "bf16");
+      auto eagle = detail::GgufContaining(dir, "eagle");
+      if (eagle.empty()) {
+        eagle = detail::GgufContaining(dir, "neutrino");
+        std::erase_if(eagle, [](const std::filesystem::path& p) {
+          return detail::LowerAscii(p.filename().string()).find("draft") ==
+                 std::string::npos;
+        });
+      }
+      // Prefer an explicit draft file over a same-family backbone GGUF
+      // (e.g. neutrino-2-draft.gguf next to neutrino-2-packed.gguf).
+      out.draft_model_path = detail::Pick(eagle, "draft");
+      if (!out.draft_model_path.empty()) {
+        out.default_draft_tokens = 4;
+      } else {
+        out.draft_model_path =
+            detail::Pick(detail::GgufWithPrefix(dir, "dspark-"), "bf16");
+      }
     }
     if (!out.draft_model_path.empty())
       out.speculative = "dspark";

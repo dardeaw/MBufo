@@ -178,6 +178,13 @@ public:
   // a copy: the bytes count as kBackingMaterialized and against RAM, and the
   // converted charge is committed payload outside the pool.
   [[nodiscard]] ResourceReservation ReserveShared(std::size_t);
+  // Lock-atomic non-throwing admission headroom queries for callers deciding
+  // whether a request or checkpoint fits before allocating or evicting.
+  [[nodiscard]] std::size_t AvailableBytes(ResourceCategory) const noexcept;
+  [[nodiscard]] bool CanReserve(ResourceCategory,
+                                std::size_t bytes) const noexcept;
+  [[nodiscard]] std::size_t ShortfallBytes(ResourceCategory,
+                                             std::size_t bytes) const noexcept;
   [[nodiscard]] ResourceSnapshot Snapshot() const;
   [[nodiscard]] ResourceLimits Limits() const;
   // Initialization only, before workers start: lower limits after execution
