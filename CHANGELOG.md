@@ -13,7 +13,7 @@ host staging buffers (#29), lock-atomic cache budget queries and multimodal
 capture snapping (#29), Glimmer DFlash2 Top16 speedup on large-vocab models
 (#31), and fixes for Inkling Q6_K block decode (#27), Q6_K alignment UB,
 Gemma4 verify-cost prior scale, Inkling probe lock, and the Flash-Next MTP
-draft-planner regression (#30). Also adds the Hy4.1 quality card (#26).
+draft-planner regression (#30), switches the Inkling companion default draft back to Eagle3 after measurement, and refreshes the Glimmer llama.cpp comparison table (#33). Also adds the Hy4.1 quality card (#26).
 
 ### Speculative decoding planning (Q1)
 
@@ -30,7 +30,7 @@ draft-planner regression (#30). Also adds the Hy4.1 quality card (#26).
   - Exact descending order with lower-index-first tie breaking, arbitrary `stride >= vocab`, tail `< 16`, all `-inf`, and NaN skipping; wired into both `DsparkSession::DraftBlock` (C1) and `DsparkBatch::DraftBlocks` (C2+).
   - GPU `DecodeQ4KRow256`, `DflashGatherSelectSingleKernel`, and `DflashGatherSelectBatchKernel` read device-resident `selector_successor.weight` / `selector_predecessor.weight`, eliminating mid-round stream synchronization, full-vocab D2H logit copies, CPU `Top16`/`SelectorRowF32` loops, and host staging buffers.
   - Microbenchmark at `vocab = 201024`: 7 rows `0.401 ms -> 0.199 ms` (2.02x), 14 rows 2.33x, 28 rows 2.59x, 56 rows `3.745 ms -> 1.086 ms` (3.45x); Inkling-2-Mini DFlash2 RSS dropped `16773 MiB -> 15416 MiB`.
-- **Inkling default draft** (`src/cli/serve/companion_defaults.hpp`, `model_mapping.json`, `docs/models/inkling-2-mini/README.md`) (#29): prefers `Inkling-2-Mini-DFlash2-Q4_K_M.gguf` via `--speculative dspark` (`default_draft_tokens = 7`) over the `neutrino-2-draft.gguf` Eagle3 draft (4) and BF16 `dspark-*.gguf` fallbacks.
+- **Inkling default draft** (`src/cli/serve/companion_defaults.hpp`, `model_mapping.json`, `docs/models/inkling-2-mini/README.md`, `tests/server/companion_defaults_test.cpp`) (#29, #33): companion auto-discovery defaults to the Eagle3/Neutrino-2 draft (`neutrino-2-draft.gguf`, `default_draft_tokens = 4`), falling back to DFlash2 (7), then DSpark BF16. (#29 initially preferred DFlash2; #33 switches the default back after measurement: C8 throughput is +22.6% higher with Eagle3, `104.8 vs 85.5 tok/s`, with lower RAM footprint due to the 32,826-token restricted vocabulary.)
 
 ### Cache guards, capture snapping, and runner plans (Q3/Q4)
 
@@ -41,6 +41,7 @@ draft-planner regression (#30). Also adds the Hy4.1 quality card (#26).
 ### Performance
 
 - **Glimmer DFlash2 Top16 speedup** (`src/models/glimmer/draft_engine.cpp`) (#31): `DraftSession::ScoreLattices` uses the shared GPU `Top16` kernel when `selector_top_k == 16 && vocab >= 180000` (Muse Glimmer 1.5 30B; Flint v1.1 at 150K vocab keeps the existing `Dflash2TopK` path after A/B showed mixed results). Because positive `logit_scale` and `final_logit_softcapping` are strictly monotonic, raw logits are ranked first and `ScaleInplace`/`SoftCap` apply only to the winning Top-16 values instead of scanning the full vocabulary twice. Back-to-back A/B on Muse Glimmer 1.5 30B: 30/30 exact `completion_sha256` parity, C1 `69.43 -> 69.67 tok/s`, C2 `103.83 -> 106.53 tok/s`, C4 `118.23 -> 122.16 tok/s`, C8 `124.49 -> 123.00 tok/s`; benchmark tables refreshed in `README.md`, `docs/BENCHMARKS.md`, `docs/benchmarks/concurrent_throughput.json`, and `docs/models/muse-glimmer-1.5/BENCHMARKS.md`.
+- **Glimmer llama.cpp comparison refresh** (`docs/models/muse-glimmer-1.5/BENCHMARKS.md`) (#33): re-measured MBufo numbers with recomputed deltas against the recorded `llama.cpp 4066b9d40` column (standalone greedy prompts, since the original prompts are not stored in the repository): prefill ~2K `537.7 tok/s` (+37% vs 392), essay `20.8 tok/s` (-22% vs 26.6), Python class `32.9 tok/s` (+18% vs 28.0), JSON array `37.9 tok/s` (+7% vs 35.4), three concurrent requests `50.9 tok/s` (+72% vs 29.5).
 
 ### Fixes
 
