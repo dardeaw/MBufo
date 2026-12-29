@@ -423,6 +423,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/gemm/trellis_moe.hip
     src/core/compute/gemm/router_gemv.hip
     src/core/compute/gemm/argmax.hip
+    src/core/compute/gemm/topk.hip
     src/core/compute/pooling/pooling_norm.hip
     src/core/compute/gemm/gemm.hpp
     src/core/compute/gemm/gemm_device.cuh
@@ -451,6 +452,7 @@ if (ENGINE_ENABLE_HIP)
     src/core/compute/gemm/trellis_moe.hip
     src/core/compute/gemm/router_gemv.hip
     src/core/compute/gemm/argmax.hip
+    src/core/compute/gemm/topk.hip
     src/core/compute/pooling/pooling_norm.hip PROPERTIES LANGUAGE HIP)
   # The Wave64 WMMA instantiation needs wavefrontsize64 (the same per-file
   # flag the model libs use for their WMMA TUs); this file holds no wave32

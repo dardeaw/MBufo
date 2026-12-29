@@ -115,7 +115,7 @@ int main() {
              .speculative.empty(),
          "small qwen35 -> off");
 
-  // Inkling: eagle3 draft (by name) wins over DSpark; DSpark is fallback.
+  // Inkling: DFlash2 wins over Eagle3/Neutrino draft; DSpark is fallback.
   Touch(root / "ink" / "dspark-Inkling-Q8_0.gguf");
   Touch(root / "ink" / "dspark-Inkling-BF16.gguf");
   d = CompanionDefaultsFor("inkling2", root / "ink" / "Inkling.gguf");
@@ -124,9 +124,18 @@ int main() {
          "inkling -> BF16 dspark (fallback)");
   Touch(root / "ink" / "neutrino-2-draft.gguf");
   d = CompanionDefaultsFor("inkling2", root / "ink" / "Inkling.gguf");
-  Expect(d.speculative == "dspark" && fs::path(d.draft_model_path).filename() ==
-                                          "neutrino-2-draft.gguf",
-         "inkling -> eagle3 neutrino draft preferred");
+  Expect(d.speculative == "dspark" &&
+             fs::path(d.draft_model_path).filename() ==
+                 "neutrino-2-draft.gguf" &&
+             d.default_draft_tokens == 4,
+         "inkling -> eagle3 neutrino draft over dspark");
+  Touch(root / "ink" / "Inkling-2-Mini-DFlash2-Q4_K_M.gguf");
+  d = CompanionDefaultsFor("inkling2", root / "ink" / "Inkling.gguf");
+  Expect(d.speculative == "dspark" &&
+             fs::path(d.draft_model_path).filename() ==
+                 "Inkling-2-Mini-DFlash2-Q4_K_M.gguf" &&
+             d.default_draft_tokens == 7,
+         "inkling -> DFlash2 preferred over eagle3 and dspark");
   Touch(root / "ds" / "dspark" / "DeepSeek-DSpark-draft.gguf");
   Expect(CompanionDefaultsFor("deepseek41", root / "ds" / "DeepSeek.gguf")
                  .speculative == "dspark",

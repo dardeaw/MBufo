@@ -595,6 +595,17 @@ bool LaunchRouterStaggerGemv(const float* x, const float* w, float* out,
 void Argmax(const float* logits, ArgmaxCandidate* scratch, std::int32_t* out,
             std::uint32_t n_tokens, std::uint32_t vocab, hipStream_t stream);
 
+struct TopKCandidate {
+  float value;
+  std::int32_t index;
+};
+inline constexpr std::uint32_t kTopKMaxParts = 64;
+/// Exact descending Top-16 per row (lower index first on ties, NaNs skipped).
+/// `scratch` holds `n_tokens * kTopKMaxParts * 16` candidates.
+void Top16(const float* logits, TopKCandidate* scratch, float* out_vals,
+           std::int32_t* out_ids, std::uint32_t n_tokens, std::uint32_t vocab,
+           std::uint32_t stride, hipStream_t stream);
+
 
 // Phase C-3 (27B decode triage, mirrors QwenGemmMode::kHipDecode): narrow
 // decode GEMV over the shared cores. kQ8KBlock runs the existing core Q8K

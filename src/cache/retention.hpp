@@ -30,6 +30,10 @@ struct CapturePlanRequest {
   std::span<const Rows> already_retained;
   // Keeps the shallowest eligible grid points, including retained ones.
   std::size_t grid_limit{4};
+  // Half-open token spans (e.g. image placeholder regions) that optional grid
+  // and learned checkpoints avoid splitting; points falling inside are snapped
+  // back to the span start when that remains strictly after `reused`.
+  std::span<const std::pair<Rows, Rows>> avoid_ranges{};
 };
 // One optional grid point per twelve private states the RAM budget holds,
 // up to four. Speculative edit boundaries then cannot crowd out the
@@ -150,6 +154,7 @@ public:
   void Touch(CheckpointId);
   void Remove(CheckpointId);
   [[nodiscard]] std::uint32_t Rank(CheckpointId) const;
+  [[nodiscard]] bool IsBranchPoint(CheckpointId) const;
   [[nodiscard]] std::size_t Size() const { return size_; }
   [[nodiscard]] std::size_t RetainedPayloadBytes() const noexcept;
 

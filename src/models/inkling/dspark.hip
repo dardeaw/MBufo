@@ -1140,12 +1140,10 @@ struct DsparkSession::Impl {
   std::int32_t* d2_candi{nullptr};
   float* d2_vals{nullptr};  // [8, 16] top-16 values
   std::int32_t* d2_ids{nullptr};
+  core::compute::gemm::TopKCandidate* d2_topk_scratch{nullptr};
   float* d2_h16f{nullptr};    // [8, hidden] F16-rounded normed rows
   float* d2_fcbuf{nullptr};   // [512, 4*hidden] staged features
   float* d2_enc{nullptr};     // [512, hidden] fc output / encoded rows
-  std::vector<float> h_succ;  // host staging for gathered rows
-  std::vector<float> h_pred;
-  std::vector<float> h_panc;
   std::vector<float> h_feats;  // host-staged [n, 4*hidden] features
   __half* k_self{nullptr};
   __half* v_self{nullptr};
@@ -1259,14 +1257,15 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(const DsparkModel& model,
         !alloc(&im.d2_candi, 8ULL * 64ULL * sizeof(std::int32_t), "d2_candi") ||
         !alloc(&im.d2_vals, 8ULL * 16ULL * sizeof(float), "d2_vals") ||
         !alloc(&im.d2_ids, 8ULL * 16ULL * sizeof(std::int32_t), "d2_ids") ||
+        !alloc(&im.d2_topk_scratch,
+               8ULL * static_cast<std::size_t>(core::compute::gemm::kTopKMaxParts) *
+                   16ULL * sizeof(core::compute::gemm::TopKCandidate),
+               "d2_topk_scratch") ||
         !alloc(&im.d2_h16f, 8ULL * H * sizeof(float), "d2_h16f") ||
         !alloc(&im.d2_fcbuf, 512ULL * 4ULL * H * sizeof(float), "d2_fcbuf") ||
         !alloc(&im.d2_enc, 512ULL * H * sizeof(float), "d2_enc")) {
       return nullptr;
     }
-    im.h_succ.resize(8ULL * 64ULL * 256ULL);
-    im.h_pred.resize(8ULL * 64ULL * 256ULL);
-    im.h_panc.resize(256ULL);
   }
   // Eagle3 processes context in 512-token chunks so d_ctx_buf only needs 512
   // rows (4.7 MiB instead of 1.2 GiB at 131k ctx).
@@ -1341,36 +1340,132 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(const DsparkModel& model,
 }
 
 namespace {
-// Decodes one 256-column Q4_K row of a selector codebook.
-constexpr std::size_t kSelectorRowBytes = 144;
-void SelectorRowF32(const std::uint8_t* blk, float* dst) {
+__device__ __forceinline__ void DecodeQ4KRow256(const std::uint8_t* blk,
+                                                float* dst,
+                                                std::uint32_t tid) {
   __half d, dmin;
-  std::memcpy(&d, blk, 2);
-  std::memcpy(&dmin, blk + 2, 2);
-  const float df = __half2float(d), mf = __half2float(dmin);
+  memcpy(&d, blk, 2);
+  memcpy(&dmin, blk + 2, 2);
+  const float df = __half2float(d);
+  const float mf = __half2float(dmin);
   const std::uint8_t* scp = blk + 4;
   const std::uint8_t* qs = blk + 16;
-  std::uint8_t sc8[8], mn8[8];
-  for (std::uint32_t j = 0; j < 4U; ++j) {
-    sc8[j] = scp[j] & 63U;
-    mn8[j] = scp[j + 4U] & 63U;
-  }
-  for (std::uint32_t j = 4U; j < 8U; ++j) {
-    sc8[j] = static_cast<std::uint8_t>((scp[j + 4U] & 0x0FU) |
-                                       ((scp[j - 4U] >> 6U) << 4U));
-    mn8[j] = static_cast<std::uint8_t>((scp[j + 4U] >> 4U) |
-                                       ((scp[j] >> 6U) << 4U));
-  }
-  for (std::uint32_t k = 0; k < 4U; ++k) {
-    const float d1 = df * static_cast<float>(sc8[2U * k]);
-    const float m1 = mf * static_cast<float>(mn8[2U * k]);
-    const float d2 = df * static_cast<float>(sc8[2U * k + 1U]);
-    const float m2 = mf * static_cast<float>(mn8[2U * k + 1U]);
-    for (std::uint32_t e = 0; e < 32U; ++e) {
-      const std::uint8_t byte = qs[k * 32U + e];
-      dst[k * 64U + e] = static_cast<float>(byte & 0x0FU) * d1 - m1;
-      dst[k * 64U + 32U + e] = static_cast<float>(byte >> 4U) * d2 - m2;
+  const std::uint32_t k = tid >> 5U;    // 0..3
+  const std::uint32_t e = tid & 31U;    // 0..31
+  const std::uint32_t s_lo = 2U * k;
+  const std::uint32_t s_hi = s_lo + 1U;
+  const auto load_sc = [&](std::uint32_t idx) -> std::uint8_t {
+    if (idx < 4U) return static_cast<std::uint8_t>(scp[idx] & 63U);
+    return static_cast<std::uint8_t>((scp[idx + 4U] & 0x0FU) |
+                                     ((scp[idx - 4U] >> 6U) << 4U));
+  };
+  const auto load_mn = [&](std::uint32_t idx) -> std::uint8_t {
+    if (idx < 4U) return static_cast<std::uint8_t>(scp[idx + 4U] & 63U);
+    return static_cast<std::uint8_t>((scp[idx + 4U] >> 4U) |
+                                     ((scp[idx] >> 6U) << 4U));
+  };
+  const float d1 = df * static_cast<float>(load_sc(s_lo));
+  const float m1 = mf * static_cast<float>(load_mn(s_lo));
+  const float d2 = df * static_cast<float>(load_sc(s_hi));
+  const float m2 = mf * static_cast<float>(load_mn(s_hi));
+  const std::uint8_t byte = qs[k * 32U + e];
+  dst[k * 64U + e] = static_cast<float>(byte & 0x0FU) * d1 - m1;
+  dst[k * 64U + 32U + e] = static_cast<float>(byte >> 4U) * d2 - m2;
+}
+
+__global__ void DflashGatherSelectSingleKernel(
+    const std::int32_t* __restrict__ ids,
+    const std::uint8_t* __restrict__ succ_table,
+    const std::uint8_t* __restrict__ pred_table, std::int32_t anchor_token,
+    std::uint32_t sel_vocab_rows, std::uint32_t n_cand,
+    float* __restrict__ out_succ, float* __restrict__ out_pred,
+    float* __restrict__ out_anchor) {
+  const std::uint32_t item = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  if (item == n_cand) {
+    if (anchor_token >= 0 &&
+        static_cast<std::uint32_t>(anchor_token) < sel_vocab_rows) {
+      DecodeQ4KRow256(
+          pred_table + static_cast<std::size_t>(anchor_token) * 144ULL,
+          out_anchor, tid);
+    } else {
+      out_anchor[tid] = 0.0F;
+      out_anchor[tid + 128U] = 0.0F;
     }
+    return;
+  }
+  const std::int32_t tok = ids[item];
+  float* ds = out_succ + static_cast<std::size_t>(item) * 256ULL;
+  float* dp = out_pred + static_cast<std::size_t>(item) * 256ULL;
+  if (tok >= 0 && static_cast<std::uint32_t>(tok) < sel_vocab_rows) {
+    const std::size_t off = static_cast<std::size_t>(tok) * 144ULL;
+    DecodeQ4KRow256(succ_table + off, ds, tid);
+    DecodeQ4KRow256(pred_table + off, dp, tid);
+  } else {
+    ds[tid] = 0.0F;
+    ds[tid + 128U] = 0.0F;
+    dp[tid] = 0.0F;
+    dp[tid + 128U] = 0.0F;
+  }
+}
+
+struct DflashBatchSelect {
+  static constexpr std::uint32_t kDraft = DsparkModel::kMaxDraft;
+  static constexpr std::uint32_t kRank = 256;
+  static constexpr std::uint32_t kTop = 16;
+  float vals[kDraft * kTop];
+  std::int32_t ids[kDraft * kTop];
+  float succ[kDraft * kTop * kRank];
+  float pred[kDraft * kTop * kRank];
+  float anchor[kRank];
+};
+
+struct DflashBatchAnchors {
+  std::int32_t id[DsparkBatch::kMaxLanes];
+};
+
+__global__ void DflashGatherSelectBatchKernel(
+    const float* __restrict__ topk_vals,
+    const std::int32_t* __restrict__ topk_ids,
+    const std::uint8_t* __restrict__ succ_table,
+    const std::uint8_t* __restrict__ pred_table, DflashBatchAnchors anchors,
+    std::uint32_t sel_vocab_rows, DflashBatchSelect* __restrict__ selects) {
+  constexpr std::uint32_t kCand = DflashBatchSelect::kDraft * DflashBatchSelect::kTop;
+  const std::uint32_t items_per_lane = kCand + 1U;
+  const std::uint32_t lane = blockIdx.x / items_per_lane;
+  const std::uint32_t item = blockIdx.x % items_per_lane;
+  const std::uint32_t tid = threadIdx.x;
+  DflashBatchSelect& sel = selects[lane];
+  const std::size_t lane_base = static_cast<std::size_t>(lane) * kCand;
+  if (item == kCand) {
+    if (tid < kCand) {
+      sel.vals[tid] = topk_vals[lane_base + tid];
+      sel.ids[tid] = topk_ids[lane_base + tid];
+    }
+    const std::int32_t anchor_tok = anchors.id[lane];
+    if (anchor_tok >= 0 &&
+        static_cast<std::uint32_t>(anchor_tok) < sel_vocab_rows) {
+      DecodeQ4KRow256(
+          pred_table + static_cast<std::size_t>(anchor_tok) * 144ULL,
+          sel.anchor, tid);
+    } else {
+      sel.anchor[tid] = 0.0F;
+      sel.anchor[tid + 128U] = 0.0F;
+    }
+    return;
+  }
+  const std::int32_t tok = topk_ids[lane_base + item];
+  float* ds = sel.succ + static_cast<std::size_t>(item) * 256ULL;
+  float* dp = sel.pred + static_cast<std::size_t>(item) * 256ULL;
+  if (tok >= 0 && static_cast<std::uint32_t>(tok) < sel_vocab_rows) {
+    const std::size_t off = static_cast<std::size_t>(tok) * 144ULL;
+    DecodeQ4KRow256(succ_table + off, ds, tid);
+    DecodeQ4KRow256(pred_table + off, dp, tid);
+  } else {
+    ds[tid] = 0.0F;
+    ds[tid + 128U] = 0.0F;
+    dp[tid] = 0.0F;
+    dp[tid + 128U] = 0.0F;
   }
 }
 
@@ -1965,104 +2060,30 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
     core::compute::gemm::SoftCap(im0.d_logits, mi.softcap,
                                  static_cast<std::size_t>(n_draft) * vocab,
                                  im0.stream);
-    // Selector (greedy): head logits -> top-64 shortlist -> exact rescore
-    // -> top-16 -> codebook transition walk. All selection math runs
-    // host-side on staged logits/hidden rows; the walk itself is the
-    // device DflashSelectKernel.
+    // Selector (greedy): head logits -> GPU top-16 -> codebook transition walk.
+    // Only the 16 candidate IDs per draft row are copied back for codebook
+    // row gathering; values and IDs stay on device in d2_vals/d2_ids.
     {
       const std::uint32_t vocab = im0.vocab_rows;
-      std::vector<float> h_logits(static_cast<std::size_t>(n_draft) * vocab);
-      std::vector<float> h_hid(static_cast<std::size_t>(n_blk) * H);
-      WaitStream(im0.stream);
-      if (hipMemcpy(h_logits.data(), im0.d_logits,
-                    h_logits.size() * sizeof(float),
-                    hipMemcpyDeviceToHost) != hipSuccess ||
-          hipMemcpy(h_hid.data(), im0.d2_h, h_hid.size() * sizeof(float),
-                    hipMemcpyDeviceToHost) != hipSuccess) {
-        if (error_msg != nullptr)
-          *error_msg = "dspark: selector staging failed";
-        return false;
-      }
+      core::compute::gemm::Top16(im0.d_logits, im0.d2_topk_scratch, im0.d2_vals,
+                                 im0.d2_ids, n_draft, vocab, vocab,
+                                 im0.stream);
       // hid = sel_hidden @ h16(rows 1..n_draft) on device (F32 GEMM path)
       DsparkGemm(mi.sel_hidden, im0.d2_h + H, im0.d_x16, im0.d_wdq, wdq_bytes,
                  im0.d_preq, 256ULL * 1024ULL, im0.d2_hid, n_draft, 256U, H,
                  im0.stream);
-      // top-64 shortlist per row from the exact head logits.
-      struct Cand {
-        float v;
-        std::int32_t id;
-      };
-      std::vector<Cand> shortlist(static_cast<std::size_t>(n_draft) * 64U);
-      for (std::uint32_t r = 0; r < n_draft; ++r) {
-        Cand* lst = &shortlist[static_cast<std::size_t>(r) * 64U];
-        std::uint32_t nb = 0;
-        for (std::uint32_t v = 0; v < vocab; ++v) {
-          const float val = h_logits[static_cast<std::size_t>(r) * vocab + v];
-          std::uint32_t at = nb;
-          while (at > 0 &&
-                 (lst[at - 1].v < val ||
-                  (lst[at - 1].v == val && lst[at - 1].id > (std::int32_t)v))) {
-            --at;
-          }
-          if (at >= 64U)
-            continue;
-          const std::uint32_t lim = std::min(63U, nb);
-          for (std::uint32_t i2 = lim; i2 > at; --i2)
-            lst[i2] = lst[i2 - 1];
-          lst[at] = {val, static_cast<std::int32_t>(v)};
-          if (nb < 64U)
-            ++nb;
-        }
-      }
-      std::vector<float> h_vals(static_cast<std::size_t>(n_draft) * 16U);
-      std::vector<std::int32_t> h_ids(static_cast<std::size_t>(n_draft) * 16U);
-      for (std::uint32_t r = 0; r < n_draft; ++r) {
-        Cand* lst = &shortlist[static_cast<std::size_t>(r) * 64U];
-        float* vals = &h_vals[static_cast<std::size_t>(r) * 16U];
-        std::int32_t* ids = &h_ids[static_cast<std::size_t>(r) * 16U];
-        for (std::uint32_t k = 0; k < 16U; ++k) {
-          vals[k] = lst[k].v;
-          ids[k] = lst[k].id;
-        }
-      }
-      if (hipMemcpyAsync(im0.d2_vals, h_vals.data(),
-                         h_vals.size() * sizeof(float), hipMemcpyHostToDevice,
-                         im0.stream) != hipSuccess ||
-          hipMemcpyAsync(im0.d2_ids, h_ids.data(),
-                         h_ids.size() * sizeof(std::int32_t),
-                         hipMemcpyHostToDevice, im0.stream) != hipSuccess) {
+      // Gather and dequantize codebook rows directly on device (zero D2H/H2D
+      // round-trip and zero mid-round sync).
+      const std::uint32_t n_cand = n_draft * 16U;
+      hipLaunchKernelGGL(
+          DflashGatherSelectSingleKernel, dim3(n_cand + 1U), dim3(128), 0,
+          im0.stream, im0.d2_ids,
+          static_cast<const std::uint8_t*>(mi.sel_succ.ptr),
+          static_cast<const std::uint8_t*>(mi.sel_pred.ptr), anchor_token,
+          mi.sel_vocab_rows, n_cand, im0.d2_succ, im0.d2_pred, im0.d2_panc);
+      if (hipGetLastError() != hipSuccess) {
         if (error_msg != nullptr)
-          *error_msg = "dspark: selector upload failed";
-        return false;
-      }
-      // Gather codebook rows for the 16*n_draft candidates + anchor.
-      {
-        const auto* gp = static_cast<const std::uint8_t*>(mi.sel_pred.ptr);
-        const auto* gs = static_cast<const std::uint8_t*>(mi.sel_succ.ptr);
-        const auto row_f32 = [](const std::uint8_t* base, std::int32_t tok,
-                                float* dst) {
-          SelectorRowF32(base + static_cast<std::size_t>(tok) *
-                                    kSelectorRowBytes,
-                         dst);
-        };
-        for (std::uint32_t i = 0; i < n_draft * 16U; ++i) {
-          row_f32(gs, h_ids[i],
-                  &im0.h_succ[static_cast<std::size_t>(i) * 256U]);
-          row_f32(gp, h_ids[i],
-                  &im0.h_pred[static_cast<std::size_t>(i) * 256U]);
-        }
-        row_f32(gp, anchor_token, im0.h_panc.data());
-      }
-      if (hipMemcpyAsync(im0.d2_succ, im0.h_succ.data(),
-                         im0.h_succ.size() * sizeof(float),
-                         hipMemcpyHostToDevice, im0.stream) != hipSuccess ||
-          hipMemcpyAsync(im0.d2_pred, im0.h_pred.data(),
-                         im0.h_pred.size() * sizeof(float),
-                         hipMemcpyHostToDevice, im0.stream) != hipSuccess ||
-          hipMemcpyAsync(im0.d2_panc, im0.h_panc.data(), 256U * sizeof(float),
-                         hipMemcpyHostToDevice, im0.stream) != hipSuccess) {
-        if (error_msg != nullptr)
-          *error_msg = "dspark: codebook upload failed";
+          *error_msg = "dspark: selector gather launch failed";
         return false;
       }
       DflashSelectSeq seq{};
@@ -2415,35 +2436,6 @@ template<typename MatT>
                                 stream) == ::mbufo::core::quant::Status::kOk;
 }
 
-// The 16 largest values of a row in descending order, lower index first among
-// equals. Blocks that cannot beat the current floor are skipped.
-void Top16(const float* row, std::uint32_t n, float* vals, std::int32_t* ids) {
-  constexpr std::uint32_t kTop = 16U;
-  constexpr std::uint32_t kBlock = 64U;
-  std::uint32_t held = 0;
-  for (std::uint32_t at = 0; at < n; at += kBlock) {
-    const std::uint32_t end = std::min(n, at + kBlock);
-    if (held == kTop) {
-      float peak = row[at];
-      for (std::uint32_t i = at + 1U; i < end; ++i)
-        peak = row[i] > peak ? row[i] : peak;
-      if (!(peak > vals[kTop - 1U]))
-        continue;
-    }
-    for (std::uint32_t i = at; i < end; ++i) {
-      const float v = row[i];
-      if (held == kTop && !(v > vals[kTop - 1U]))
-        continue;
-      std::uint32_t slot = held < kTop ? held++ : kTop - 1U;
-      for (; slot > 0U && vals[slot - 1U] < v; --slot) {
-        vals[slot] = vals[slot - 1U];
-        ids[slot] = ids[slot - 1U];
-      }
-      vals[slot] = v;
-      ids[slot] = static_cast<std::int32_t>(i);
-    }
-  }
-}
 }  // namespace
 
 struct DsparkBatch::Impl {
@@ -2452,14 +2444,7 @@ struct DsparkBatch::Impl {
   static constexpr std::uint32_t kRank = 256;
   static constexpr std::uint32_t kTop = 16;
 
-  // Selector inputs and results of one lane, staged as one block.
-  struct Select {
-    float vals[kDraft * kTop];
-    std::int32_t ids[kDraft * kTop];
-    float succ[kDraft * kTop * kRank];
-    float pred[kDraft * kTop * kRank];
-    float anchor[kRank];
-  };
+  using Select = DflashBatchSelect;
 
   const DsparkModel* model{nullptr};
   std::uint32_t vocab{0};
@@ -2474,19 +2459,22 @@ struct DsparkBatch::Impl {
   std::uint8_t* e_preq{nullptr};
   std::int32_t* e_arg{nullptr};
   core::compute::gemm::ArgmaxCandidate* e_arg_scratch{nullptr};
+  core::compute::gemm::TopKCandidate* topk_scratch{nullptr};
+  float* topk_vals{nullptr};
+  std::int32_t* topk_ids{nullptr};
   std::size_t wdq_bytes{0};
   std::int32_t *tok{nullptr}, *pos{nullptr}, *out{nullptr};
   Select* select{nullptr};
-  float* host_logits{nullptr};
-  Select* host_select{nullptr};
+  std::int32_t* host_chosen{nullptr};
+  float* host_conf{nullptr};
 
   ~Impl() {
     for (void* p : allocs)
       (void)hipFree(p);
-    if (host_logits != nullptr)
-      (void)hipHostFree(host_logits);
-    if (host_select != nullptr)
-      (void)hipHostFree(host_select);
+    if (host_chosen != nullptr)
+      (void)hipHostFree(host_chosen);
+    if (host_conf != nullptr)
+      (void)hipHostFree(host_conf);
   }
 };
 
@@ -2551,14 +2539,16 @@ std::unique_ptr<DsparkBatch> DsparkBatch::Create(const DsparkModel& model,
          alloc(im.hid, kMaxRows * std::size_t{Impl::kRank}) &&
          alloc(im.conf, std::size_t{kMaxRows}) &&
          alloc(im.select, std::size_t{kMaxLanes}) &&
-         CheckHip(hipHostMalloc(&im.host_logits,
-                                kMaxRows * static_cast<std::size_t>(vocab_rows) *
-                                    sizeof(float),
-                                0),
-                  error_msg, "batch host logits") &&
-         CheckHip(hipHostMalloc(&im.host_select,
-                                kMaxLanes * sizeof(Impl::Select), 0),
-                  error_msg, "batch host selector");
+         alloc(im.topk_scratch,
+               kMaxRows * std::size_t{core::compute::gemm::kTopKMaxParts} *
+                   std::size_t{Impl::kTop}) &&
+         alloc(im.topk_vals, kMaxRows * std::size_t{Impl::kTop}) &&
+         alloc(im.topk_ids, kMaxRows * std::size_t{Impl::kTop}) &&
+         CheckHip(hipHostMalloc(&im.host_chosen,
+                                kMaxRows * sizeof(std::int32_t), 0),
+                  error_msg, "batch host chosen") &&
+         CheckHip(hipHostMalloc(&im.host_conf, kMaxRows * sizeof(float), 0),
+                  error_msg, "batch host conf");
   }
   if (!ok)
     return nullptr;
@@ -3047,41 +3037,19 @@ bool DsparkBatch::DraftBlocks(std::span<Draft> lanes,
   core::compute::gemm::SoftCap(im.logits, mi.softcap,
                                static_cast<std::size_t>(drafts) * im.vocab,
                                stream);
-  if (!CheckHip(hipMemcpyAsync(
-                    im.host_logits, im.logits,
-                    static_cast<std::size_t>(drafts) * im.vocab * sizeof(float),
-                    hipMemcpyDeviceToHost, stream),
-                error_msg, "copy draft logits"))
-    return false;
-  WaitStream(stream);
-  if (!CheckHip(hipStreamSynchronize(stream), error_msg, "sync draft logits"))
-    return false;
-
-  const auto* succ = static_cast<const std::uint8_t*>(
-      mi.reader->FindTensor("selector_successor.weight")->data);
-  const auto* pred = static_cast<const std::uint8_t*>(
-      mi.reader->FindTensor("selector_predecessor.weight")->data);
-  for (std::uint32_t i = 0; i < count; ++i) {
-    Impl::Select& sel = im.host_select[i];
-    for (std::uint32_t r = 0; r < kDraft; ++r) {
-      Top16(im.host_logits +
-                (static_cast<std::size_t>(i) * kDraft + r) * im.vocab,
-            im.usable_vocab, sel.vals + r * kTop, sel.ids + r * kTop);
-    }
-    for (std::uint32_t c = 0; c < kDraft * kTop; ++c) {
-      const std::size_t row =
-          static_cast<std::size_t>(sel.ids[c]) * kSelectorRowBytes;
-      SelectorRowF32(succ + row, sel.succ + static_cast<std::size_t>(c) * kRank);
-      SelectorRowF32(pred + row, sel.pred + static_cast<std::size_t>(c) * kRank);
-    }
-    SelectorRowF32(pred + static_cast<std::size_t>(lanes[i].anchor_token) *
-                              kSelectorRowBytes,
-                   sel.anchor);
-  }
-  if (!CheckHip(hipMemcpyAsync(im.select, im.host_select,
-                               count * sizeof(Impl::Select),
-                               hipMemcpyHostToDevice, stream),
-                error_msg, "copy selector rows"))
+  core::compute::gemm::Top16(im.logits, im.topk_scratch, im.topk_vals,
+                             im.topk_ids, drafts, im.usable_vocab, im.vocab,
+                             stream);
+  DflashBatchAnchors anchors{};
+  for (std::uint32_t i = 0; i < count; ++i)
+    anchors.id[i] = lanes[i].anchor_token;
+  hipLaunchKernelGGL(
+      DflashGatherSelectBatchKernel,
+      dim3(count * (kDraft * kTop + 1U)), dim3(128), 0, stream, im.topk_vals,
+      im.topk_ids, static_cast<const std::uint8_t*>(mi.sel_succ.ptr),
+      static_cast<const std::uint8_t*>(mi.sel_pred.ptr), anchors,
+      mi.sel_vocab_rows, im.select);
+  if (!CheckHip(hipGetLastError(), error_msg, "selector gather launch"))
     return false;
   for (std::uint32_t i = 0; i < count; ++i) {
     Impl::Select& sel = im.select[i];
@@ -3098,22 +3066,21 @@ bool DsparkBatch::DraftBlocks(std::span<Draft> lanes,
     hipLaunchKernelGGL(DflashSelectKernel, dim3(1), dim3(256), 0, stream,
                        mi.softcap, seq);
   }
-  std::array<std::int32_t, kMaxRows> chosen{};
-  std::array<float, kMaxRows> confidence{};
-  WaitStream(stream);
-  if (!CheckHip(hipMemcpyAsync(chosen.data(), im.out,
+  if (!CheckHip(hipMemcpyAsync(im.host_chosen, im.out,
                                drafts * sizeof(std::int32_t),
                                hipMemcpyDeviceToHost, stream),
                 error_msg, "copy drafts") ||
-      !CheckHip(hipMemcpyAsync(confidence.data(), im.conf,
+      !CheckHip(hipMemcpyAsync(im.host_conf, im.conf,
                                drafts * sizeof(float), hipMemcpyDeviceToHost,
                                stream),
-                error_msg, "copy draft confidence") ||
-      !CheckHip(hipStreamSynchronize(stream), error_msg, "sync drafts"))
+                error_msg, "copy draft confidence"))
+    return false;
+  WaitStream(stream);
+  if (!CheckHip(hipStreamSynchronize(stream), error_msg, "sync drafts"))
     return false;
   for (std::uint32_t i = 0; i < count; ++i) {
-    std::copy_n(chosen.begin() + i * kDraft, kDraft, lanes[i].tokens.begin());
-    std::copy_n(confidence.begin() + i * kDraft, kDraft,
+    std::copy_n(im.host_chosen + i * kDraft, kDraft, lanes[i].tokens.begin());
+    std::copy_n(im.host_conf + i * kDraft, kDraft,
                 lanes[i].confidence.begin());
   }
   return true;

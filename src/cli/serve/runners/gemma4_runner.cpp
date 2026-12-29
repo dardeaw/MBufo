@@ -657,10 +657,16 @@ public:
           if (!Gemma4Session::DraftBatch(group, &error) ||
               !Gemma4Session::VerifyBatch(group, &error))
             throw std::runtime_error("Gemma4 decode failed: " + error);
-          for (std::size_t k = 0; k < width; ++k)
+          for (std::size_t k = 0; k < width; ++k) {
             owner->Settle(group, k,
                           RequireGemma4State(decodes[ids[k]].state.get()),
                           working[ids[k]], steps[ids[k]]);
+            steps[ids[k]].execution_plan = {
+                .kind = width > 1 ? TextExecutionPlanKind::kBatched
+                                  : TextExecutionPlanKind::kSerial,
+                .physical_width = width,
+            };
+          }
           if (!Gemma4Session::CommitBatch(group))
             throw std::runtime_error("Gemma4 decode commit failed");
         } catch (...) {

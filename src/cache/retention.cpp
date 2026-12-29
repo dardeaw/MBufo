@@ -39,6 +39,13 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
   if (previous != r.prompt)
     throw std::invalid_argument("incomplete adapter prefill plan");
   std::vector<CaptureCandidate> result;
+  const auto snap_outside_avoid = [&](Rows boundary) -> Rows {
+    for (const auto& [start, end] : r.avoid_ranges) {
+      if (boundary > start && boundary < end)
+        boundary = start;
+    }
+    return boundary;
+  };
   const auto add = [&](Rows boundary, CheckpointPurpose purpose,
                        bool required) {
     if (!boundary || boundary < r.reused ||
@@ -70,6 +77,7 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
       if (pass != passes.begin() && position - *std::prev(pass) <= 128 &&
           *std::prev(pass) > r.reused && *std::prev(pass) - r.reused >= 2048)
         position = *std::prev(pass);
+      position = snap_outside_avoid(position);
       if (position > r.reused && position - r.reused >= 2048 &&
           r.prompt - position > 128) {
         add(position, CheckpointPurpose::kGrid, false);
@@ -84,9 +92,12 @@ std::vector<CaptureCandidate> PlanCaptures(const Adapter& adapter,
     for (const auto& c : result)
       if (c.boundary > r.reused && c.boundary <= position)
         planned = std::max(planned, c.boundary);
-    if (planned && position - planned <= 64)
-      position = planned;
-    add(position, CheckpointPurpose::kLearned, false);
+    position = snap_outside_avoid(position);
+    if (position > r.reused && position - r.reused >= 512) {
+      if (planned && position - planned <= 64)
+        position = planned;
+      add(position, CheckpointPurpose::kLearned, false);
+    }
   }
   std::ranges::sort(result, {}, &CaptureCandidate::boundary);
   return result;
@@ -726,5 +737,11 @@ std::uint32_t RetentionPolicy::Rank(CheckpointId id) const {
   if (i == limit_)
     throw std::invalid_argument("unknown retained checkpoint");
   return Priority(i);
+}
+bool RetentionPolicy::IsBranchPoint(CheckpointId id) const {
+  const auto i = Find(id);
+  if (i == limit_)
+    throw std::invalid_argument("unknown retained checkpoint");
+  return Branch(i);
 }
 }  // namespace mbufo::cache

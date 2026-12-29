@@ -405,6 +405,35 @@ PersistencePin ResourceCharge::PinPersistence() const {
 PersistencePin ResourceReservation::PinPersistence() const {
   return PersistencePin(Pin(token_));
 }
+std::size_t ResourceLedger::AvailableBytes(
+    ResourceCategory category) const noexcept {
+  if (Index(category) >= kResourceCategoryCount || category == Spill ||
+      category == Chunk)
+    return 0;
+  const std::lock_guard lock(state_->mutex);
+  const auto& s = state_->snapshot;
+  const auto& limits = state_->limits;
+  const std::size_t total_avail =
+      limits.total_bytes > s.total_bytes ? limits.total_bytes - s.total_bytes
+                                         : 0;
+  const std::size_t pool_avail =
+      category == Staging
+          ? (limits.staging_bytes > s.bytes[Index(Staging)]
+                 ? limits.staging_bytes - s.bytes[Index(Staging)]
+                 : 0)
+          : (limits.ram_bytes > s.ram_bytes ? limits.ram_bytes - s.ram_bytes
+                                            : 0);
+  return std::min(total_avail, pool_avail);
+}
+bool ResourceLedger::CanReserve(ResourceCategory category,
+                                std::size_t bytes) const noexcept {
+  return bytes != 0 && AvailableBytes(category) >= bytes;
+}
+std::size_t ResourceLedger::ShortfallBytes(ResourceCategory category,
+                                           std::size_t bytes) const noexcept {
+  const std::size_t avail = AvailableBytes(category);
+  return bytes > avail ? bytes - avail : 0;
+}
 ResourceLimits ResourceLedger::Limits() const {
   const std::lock_guard lock(state_->mutex);
   return state_->limits;
