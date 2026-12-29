@@ -3,9 +3,9 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
-## v1.10.0 (2026-12-29) - Shared Q1 speculative planning, GPU DFlash2 Top16 selection, and Inkling Q6_K fixes
+## v1.9.6 (2026-12-29) - Shared Q1 speculative planning, GPU DFlash2 Top16 selection, and Inkling Q6_K fixes
 
-Minor release since v1.9.5. Adds shared Q1 draft planning with measured
+Patch release since v1.9.5. Adds shared Q1 draft planning with measured
 acceptance survival and per-regime pass-cost calibration across all six
 speculative engines (#28), a two-stage GPU `Top16` kernel for DFlash2
 candidate selection and gather that removes full-vocab D2H logit copies and
