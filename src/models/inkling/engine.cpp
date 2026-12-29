@@ -4544,41 +4544,24 @@ double ExpectedAccept(float confidence) {
 }
 }  // namespace
 
-void Session::PlanJointDrafts(std::span<const DraftChain> chains,
-                              std::span<const std::uint32_t> limits,
-                              std::size_t drafted,
-                              std::span<std::uint32_t> drafts) {
+void Session::PlanJointDrafts(
+    std::span<const DraftChain> chains, std::span<const std::uint32_t> limits,
+    std::size_t drafted, std::span<std::uint32_t> drafts,
+    const speculative::PassCostCalibrator* costs) {
   const std::size_t n = chains.size();
   std::ranges::fill(drafts, 0U);
-  std::array<std::uint32_t, kMaxJointRounds> length{};
-  std::size_t rows = n;
-  std::size_t drafting = 0;
-  double tokens = static_cast<double>(n);
-  double best = tokens / (JointPassMs(rows) + JointDraftMs(drafted));
-  // Rows go to the lane most likely to use the next one; every prefix of that
-  // order is a candidate plan.
-  for (;;) {
-    std::size_t pick = n;
-    double gain = 0.0;
-    for (std::size_t i = 0; i < n; ++i) {
-      if (length[i] < limits[i] && chains[i][length[i]] > gain) {
-        pick = i;
-        gain = chains[i][length[i]];
-      }
-    }
-    if (pick == n)
-      break;
-    drafting += length[pick]++ == 0 ? 1U : 0U;
-    ++rows;
-    tokens += gain;
-    const double rate =
-        tokens /
-        (JointPassMs(rows) + JointDraftMs(drafted != 0 ? drafted : drafting));
-    if (rate > best) {
-      best = rate;
-      std::copy_n(length.begin(), n, drafts.begin());
-    }
-  }
+  const auto verify_ms = [&](std::size_t rows) {
+    const double prior = JointPassMs(rows);
+    return costs != nullptr ? costs->EstimateVerifyMs(rows, prior) : prior;
+  };
+  const auto draft_ms = [&](std::size_t lanes) {
+    const double prior = JointDraftMs(lanes);
+    return costs != nullptr ? costs->EstimateDraftMs(lanes, prior) : prior;
+  };
+  const auto keep = speculative::PlanDraftsWithDraftCost(
+      chains, limits, drafted, DsparkBatch::kMaxRows, verify_ms, draft_ms);
+  for (std::size_t i = 0; i < n; ++i)
+    drafts[i] = static_cast<std::uint32_t>(keep[i]);
 }
 
 core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
@@ -4648,12 +4631,16 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
   }
   // Lanes whose recent proposals would have paid for themselves draft; the
   // others look again from time to time.
+  const bool has_selector =
+      model.dspark_ != nullptr &&
+      model.dspark_->kind() == DsparkModel::Kind::kDflash2;
   std::array<std::uint32_t, kMaxJointRounds> lengths{};
   std::array<DraftChain, kMaxJointRounds> chains{};
+  std::array<DraftChain, kMaxJointRounds> predicted{};
   for (std::size_t i = 0; i < n; ++i)
-    chains[i] = rounds[i].session->joint_chain_;
+    rounds[i].session->joint_accept_.FillReach(chains[i]);
   PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n), 0,
-                  std::span(lengths).first(n));
+                  std::span(lengths).first(n), &model.joint_.costs);
   for (std::size_t i = 0; i < n; ++i) {
     Session& s = *rounds[i].session;
     auto& streak = s.dspark_plain_streak_;
@@ -4677,10 +4664,16 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
   }
   const ModelWeights& w = *model.weights_;
   if (drafting != 0 && model.joint_.drafter != nullptr) {
+    const auto draft_t0 = std::chrono::steady_clock::now();
     if (!model.joint_.drafter->DraftBlocks(
             std::span(drafts).first(drafting), w.token_embd, w.output,
             w.token_embd_norm, lead.stream_, error_msg))
       return core::engine::BatchExecStatus::kError;
+    const double draft_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - draft_t0)
+            .count();
+    model.joint_.costs.ObserveDraftMs(drafting, draft_ms, JointDraftMs(drafting));
   } else {
     for (std::size_t i = 0; i < n; ++i) {
       if (lengths[i] == 0)
@@ -4695,22 +4688,28 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
     }
   }
   if (drafting != 0 && model.joint_.drafter != nullptr) {
-    // Only proposals worth a row are verified.
+    // Only proposals worth a row are verified. Drafters with a confidence
+    // selector calibrate predicted reach against actual outcomes; drafters
+    // without a selector (e.g. Eagle3) rely on measured per-step survival.
     for (std::size_t i = 0; i < n; ++i) {
       if (lengths[i] == 0) {
         limits[i] = 0;
         continue;
       }
-      double chain = 1.0;
-      auto& average = rounds[i].session->joint_chain_;
-      for (std::size_t k = 0; k < chains[i].size(); ++k) {
-        chain *= ExpectedAccept(drafts[draft_of[i]].confidence[k]);
-        chains[i][k] = chain;
-        average[k] = 0.7 * average[k] + 0.3 * chain;
+      if (has_selector) {
+        double chain = 1.0;
+        for (std::size_t k = 0; k < predicted[i].size(); ++k) {
+          chain *= ExpectedAccept(drafts[draft_of[i]].confidence[k]);
+          predicted[i][k] = static_cast<float>(chain);
+        }
+        rounds[i].session->joint_accept_.CalibrateReach(predicted[i],
+                                                        chains[i]);
+      } else {
+        rounds[i].session->joint_accept_.FillReach(chains[i]);
       }
     }
     PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n),
-                    drafting, std::span(lengths).first(n));
+                    drafting, std::span(lengths).first(n), &model.joint_.costs);
     for (std::size_t i = 0; i < n; ++i) {
       if (limits[i] == 0)
         continue;
@@ -4736,6 +4735,7 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
     }
   }
   const auto rows = static_cast<std::uint32_t>(tokens.size());
+  const auto verify_t0 = std::chrono::steady_clock::now();
   lead.joint_ = true;
   lead.joint_all_logits_ = true;
   lead.save_sconv_prefixes_ = verifying;
@@ -4757,6 +4757,11 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
         joint.argmax, rows, lead.vocab_rows_, stream);
   }
   WaitStream(stream);
+  const double verify_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - verify_t0)
+          .count();
+  model.joint_.costs.ObserveVerifyMs(rows, verify_ms, JointPassMs(rows));
   if (verifying && !Check(hipMemcpyAsync(argmax.data(), joint.argmax,
                                          rows * sizeof(std::int32_t),
                                          hipMemcpyDeviceToHost, stream),
@@ -4790,14 +4795,31 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
       if (r.sampler != nullptr) {
         accepted = s.VerifySampled(s.host_all_logits_.data(), r.token, proposed,
                                    *r.sampler, r.boundary);
+        if (has_selector && model.joint_.drafter != nullptr) {
+          s.joint_accept_.ObservePredicted(
+              std::span<const float>(predicted[i]).first(lengths[i]), accepted);
+        } else {
+          s.joint_accept_.Observe(lengths[i], accepted);
+        }
       } else {
         while (accepted < lengths[i] &&
                argmax[seg.row + accepted] == proposed[accepted])
           ++accepted;
         s.UpdateDraftStats(lengths[i], accepted);
+        bool hit_boundary = false;
         for (std::uint32_t k = 0; k < accepted; ++k) {
-          if (std::ranges::find(r.boundary, proposed[k]) != r.boundary.end())
+          if (std::ranges::find(r.boundary, proposed[k]) != r.boundary.end()) {
             accepted = k + 1U;
+            hit_boundary = true;
+            break;
+          }
+        }
+        const std::size_t obs_draft = hit_boundary ? accepted : lengths[i];
+        if (has_selector && model.joint_.drafter != nullptr && obs_draft > 0) {
+          s.joint_accept_.ObservePredicted(
+              std::span<const float>(predicted[i]).first(obs_draft), accepted);
+        } else {
+          s.joint_accept_.Observe(obs_draft, accepted);
         }
         if (s.greedy_logprobs_) {
           for (std::uint32_t k = 0; k < accepted; ++k) {

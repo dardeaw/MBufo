@@ -2299,9 +2299,11 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         fixed += p.chain.size();
       }
     }
+    const auto& verify_costs = requests[0].session->model_->verify_costs_;
     const auto keep = speculative::PlanDrafts(
         reach, fixed, kVerifyBatchMaxRows, [&](std::size_t rows) {
-          return MtpVerifyMs(rows, lanes, context, profile);
+          const double prior = MtpVerifyMs(rows, lanes, context, profile);
+          return static_cast<float>(verify_costs.EstimateVerifyMs(rows, prior));
         });
     for (std::size_t j = 0; j < planned.size(); ++j) {
       auto& p = pending[planned[j]];
@@ -2374,6 +2376,19 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     const auto forward_start = std::chrono::steady_clock::now();
     if (!exec.ForwardBatch(group, error_msg))
       return false;
+    if (!with_chunk && any_speculative) {
+      std::size_t verify_rows = 0;
+      for (std::size_t i = begin; i < end; ++i)
+        verify_rows += items[i].batch.tokens.size();
+      const double forward_ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - forward_start)
+              .count();
+      const double prior =
+          MtpVerifyMs(verify_rows, end - begin, context, profile);
+      requests[0].session->model_->verify_costs_.ObserveVerifyMs(
+          verify_rows, forward_ms, prior);
+    }
     if (with_chunk && std::getenv("MBUFO_MIXED_LOG") != nullptr) {
       const auto now = std::chrono::steady_clock::now();
       std::uint32_t verify_rows = 0;

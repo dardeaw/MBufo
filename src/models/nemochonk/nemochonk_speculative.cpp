@@ -657,8 +657,10 @@ std::vector<speculative::DraftProposal> NemoChonkMtpDraftBackend::ProposeBatch(
              draft.reach < (lane.top ? sampled_gate : Engine::kJointDraftFloor);
     });
   }
-  const auto keep = speculative::PlanDrafts(reach, fixed, Engine::kMaxBatchRows,
-                                            &Engine::JointVerifyMs);
+  const auto& nemo_engine = shared_->engine();
+  const auto keep = speculative::PlanDrafts(
+      reach, fixed, Engine::kMaxBatchRows,
+      [&](std::size_t rows) { return nemo_engine.CalibratedJointVerifyMs(rows); });
   for (std::size_t i = 0; i < requests.size(); ++i) {
     if (reach[i].empty())
       continue;

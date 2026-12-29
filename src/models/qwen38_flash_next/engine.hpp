@@ -4,6 +4,7 @@
 #include <cstddef>
 #include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -163,6 +164,7 @@ private:
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   mutable std::unique_ptr<Dflash2> dflash_;
+  mutable speculative::PassCostCalibrator verify_costs_;
   std::vector<std::int32_t> d2_specials_;
   bool d2_subset_{false};
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;

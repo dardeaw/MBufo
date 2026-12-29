@@ -304,17 +304,24 @@ mbufo::speculative::DraftProposal DflyDraftBackend::Propose(
   return p;
 }
 
+void DflyDraftBackend::AcceptFeedback(
+    std::span<const tokenization::TokenId> accepted,
+    tokenization::TokenId /*correction_token*/) {
+  if (last_drafted_ > 0) {
+    accept_model_.Observe(last_drafted_, accepted.size());
+    last_drafted_ = 0;
+  }
+}
+
 std::vector<mbufo::speculative::DraftProposal> DflyDraftBackend::ProposeBatch(
     std::span<const mbufo::speculative::DraftProposalRequest> requests) {
   auto proposals = mbufo::speculative::IDraftBackend::ProposeBatch(requests);
-  // Apply MBufo shared PlanDrafts to trim low-confidence rows across lanes.
+  // Apply MBufo shared PlanDrafts with measured per-step acceptance until the
+  // DFly2 head emits per-token confidence probabilities.
   std::vector<std::vector<float>> reach(proposals.size());
   for (std::size_t i = 0; i < proposals.size(); ++i) {
-    float c = 1.0f;
-    for (std::size_t d = 0; d < proposals[i].tokens.size(); ++d) {
-      c *= 0.7f;  // placeholder until DFly2 head emits per-token confidence
-      reach[i].push_back(c);
-    }
+    reach[i].resize(proposals[i].tokens.size());
+    accept_model_.FillReach(reach[i]);
   }
   constexpr std::size_t kMaxVerifyRows = 16;
   const auto keep = mbufo::speculative::PlanDrafts(
@@ -324,6 +331,9 @@ std::vector<mbufo::speculative::DraftProposal> DflyDraftBackend::ProposeBatch(
     if (keep[i] < proposals[i].tokens.size()) {
       proposals[i].tokens.resize(keep[i]);
     }
+  }
+  if (!proposals.empty()) {
+    last_drafted_ = proposals[0].tokens.size();
   }
   return proposals;
 }

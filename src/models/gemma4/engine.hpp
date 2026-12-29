@@ -13,6 +13,7 @@
 
 #include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/sampling.hpp"
 #include "src/models/gemma4/mtp.hpp"
@@ -113,6 +114,7 @@ private:
   // eject actually returns UMA residency; previously these were cleared
   // without freeing and leaked ~100GiB across load/eject cycles.
   mutable std::vector<void*> device_allocations_;
+  mutable speculative::PassCostCalibrator verify_costs_;
   // The MTP head its sessions share, and the file it came from.
   std::weak_ptr<MtpDrafter> mtp_;
   std::string mtp_path_;

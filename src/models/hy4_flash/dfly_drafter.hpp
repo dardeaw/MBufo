@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "src/core/speculative/draft_backend.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include "src/models/hy4_flash/kv_scheme.hpp"
 
 namespace mbufo::models::hy4_flash {
@@ -41,10 +42,19 @@ class DflyDraftBackend final : public mbufo::speculative::IDraftBackend {
   [[nodiscard]] std::vector<mbufo::speculative::DraftProposal> ProposeBatch(
       std::span<const mbufo::speculative::DraftProposalRequest> requests) override;
 
-  void Reset() noexcept override { shared_kv_.committed_len = 0; }
+  void AcceptFeedback(std::span<const tokenization::TokenId> accepted,
+                      tokenization::TokenId correction_token) override;
+
+  void Reset() noexcept override {
+    shared_kv_.committed_len = 0;
+    accept_model_.Reset();
+    last_drafted_ = 0;
+  }
 
  private:
   Hy4SharedKvView shared_kv_{};
+  mbufo::speculative::MeasuredAcceptModel accept_model_{0.90, 0.70, 2.0};
+  std::size_t last_drafted_{0};
 };
 
 }  // namespace mbufo::models::hy4_flash

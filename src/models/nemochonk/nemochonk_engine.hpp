@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "src/core/speculative/draft_plan.hpp"
+
 #include "src/core/compute/attention/flash_decode_kernel.hpp"
 #include "src/core/hip/pinned_copy.hpp"
 #include "src/core/hip/scratch_arena.hpp"
@@ -267,6 +269,10 @@ public:
     return rows <= 8    ? 22.0f + 2.6f * r
            : rows <= 16 ? 30.0f + 2.7f * r
                         : 52.0f + 2.4f * r;
+  }
+  [[nodiscard]] float CalibratedJointVerifyMs(std::size_t rows) const noexcept {
+    return static_cast<float>(
+        verify_costs_.EstimateVerifyMs(rows, JointVerifyMs(rows)));
   }
   /// Most drafts a long context match proposes (NemoChonkMtpDraftBackend).
   static constexpr int kLookupDepth = kMaxVerifyRows - 1;
@@ -604,6 +610,7 @@ private:
   float* batch_snap_{};       // lanes 1.. of VerifyBatch (lane 0: snap_)
   float* lane_h_{};           // [kMaxVerifyRows][3072]: a lane's xh_all
   std::vector<Lane> verify_lanes_;
+  speculative::PassCostCalibrator verify_costs_;
   // Verification: recurrent state after each of the first rows - 1 rows,
   // per GDP block ordinal.
   std::vector<int> gdp_ordinal_;  // per block, -1 for MQA

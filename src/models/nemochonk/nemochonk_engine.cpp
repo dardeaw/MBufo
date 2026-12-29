@@ -2197,6 +2197,7 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
   }
   Scratch& sc = *decode_scratch_;
   sc.screen = screen;
+  const auto vb_t0 = std::chrono::steady_clock::now();
   try {
     LanesPass(lanes, all, logits_out);
   } catch (...) {
@@ -2204,6 +2205,11 @@ void Engine::VerifyBatch(std::span<Session* const> sessions,
     throw;
   }
   sc.screen.reset();
+  const double vb_ms =
+      std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - vb_t0)
+          .count();
+  verify_costs_.ObserveVerifyMs(all.size(), vb_ms, JointVerifyMs(all.size()));
   verify_lanes_ = std::move(lanes);
 }
 

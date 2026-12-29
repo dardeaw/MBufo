@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include "src/core/engine/device_memory_owner.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include "src/core/engine/engine_batch.hpp"
 #include <cstdint>
 #include <functional>
@@ -102,6 +103,7 @@ class Model final : public std::enable_shared_from_this<Model>,
   mutable std::vector<void*> device_allocations_;
   mutable void* mixed_scratch_{nullptr};
   mutable std::size_t mixed_scratch_bytes_{0};
+  mutable speculative::PassCostCalibrator verify_costs_;
 
   friend class Session;
 };
