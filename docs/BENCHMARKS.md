@@ -27,7 +27,7 @@ Latest results only. Details of each model are in its card,
 | Hy4.1-Flash (220B-A12B) | `Q4_K_M`, DFly2-B6 | 886 @2K, 976 @4K, 950 @8K, 762 @250K (single-pass 8K peak: 1,022) | 21–57; 8 clients 64 output (116 incl. prompt) | Not supported by llama.cpp | Pass | [Card](models/hy4.1-flash/BENCHMARKS.md) |
 | Hy4-Flash (220B-A12B) | `Q4_K_M`, DFly2-B6 | 873 @2K, 969 @4K, 961 @8K, 753 @250K (single-pass 8K: 1,013) | 19–52; 8 clients 60 output (107 incl. prompt) | Not supported by llama.cpp | Pass | [Card](models/hy4-flash/BENCHMARKS.md) |
 | Mistral 5 Nano (95B-A7B Preview) | `MXFP4_MOE`, MTP | 2,040 @2K, 1,957 @250K | 49–79; 8 clients 145 in total | Not supported by llama.cpp | Pass | [Card](models/mistral-5-nano/BENCHMARKS.md) |
-| Muse Glimmer 1.5 (30B dense) | `UD-Q4_K_XL`, DFlash2 | 550 @2K, 361 @250K | 19–68; 8 clients 92 in total | llama.cpp `3f4c934` | Pass | [Card](models/muse-glimmer-1.5/BENCHMARKS.md) |
+| Muse Glimmer 1.5 (30B dense) | `UD-Q4_K_XL`, DFlash2 | 550 @2K, 361 @250K | 19–60; 8 clients 123 in total | llama.cpp `3f4c934` | Pass | [Card](models/muse-glimmer-1.5/BENCHMARKS.md) |
 | Qwen4-35B-A3B | `UD-Q4_K_M`, DFlash2 | 3,000 @2K, 2,524 @250K | 70–133; 8 clients 192 in total | llama.cpp `4066b9d40` | Pass | [Card](models/qwen4-35b-a3b/BENCHMARKS.md) |
 | Swift Qwen4-35B-A3B | `Q4_K_XL`, MTP | 2,803 @2K, 2,274 @250K | 77–96 | — | Pass | [Card](models/swift-qwen4-35b-a3b/BENCHMARKS.md) |
 | Inkling-2-Mini | `UD-Q4_K_M`, Eagle3 | 2,091 @2K, 1,019 @250K | 48–64; 8 clients 105 in total | Not supported by llama.cpp | Pass | [Card](models/inkling-2-mini/BENCHMARKS.md) |

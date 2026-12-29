@@ -100,10 +100,10 @@ official sampling (temp 1.0) in every row, not the temperature in the first colu
 <!-- bench:conc-throughput -->
 | Clients | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1** | 123.1 | 113.5 | 98.2 | 29.4 | 54.7 | 64.0 | 46.3 | 33.5 |
-| **2** | 138.7 | 129.4 | 131.1 | 38.3 | 64.2 | 83.3 | 52.2 | 49.1 |
-| **4** | 167.4 | 180.1 | 143.1 | 54.2 | 83.5 | 99.5 | 64.1 | 67.3 |
-| **8** | 191.9 | 218.0 | 145.2 | 64.1 | 91.6 | 112.5 | 104.8 | 78.9 |
+| **1** | 123.1 | 113.5 | 98.2 | 29.4 | 69.7 | 64.0 | 46.3 | 33.5 |
+| **2** | 138.7 | 129.4 | 131.1 | 38.3 | 106.5 | 83.3 | 52.2 | 49.1 |
+| **4** | 167.4 | 180.1 | 143.1 | 54.2 | 122.2 | 99.5 | 64.1 | 67.3 |
+| **8** | 191.9 | 218.0 | 145.2 | 64.1 | 123.0 | 112.5 | 104.8 | 78.9 |
 <!-- /bench -->
 
 Total output of all clients together, 256 tokens per reply, prompt: copy code, then write an article (`tools/bench/serving_bench.py throughput`).
