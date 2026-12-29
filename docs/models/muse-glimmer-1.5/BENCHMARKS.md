@@ -72,11 +72,16 @@ default batch size and draft length.
 
 | | MBufo | llama.cpp | Delta |
 | --- | ---: | ---: | ---: |
-| Prefill, ~2K tokens | 540 tok/s | 392 tok/s | +38% |
-| Decode, essay | 25.6 tok/s | 26.6 tok/s | -4% |
-| Decode, Python class | 39.5 tok/s | 28.0 tok/s | +41% |
-| Decode, JSON array | 102.4 tok/s | 35.4 tok/s | +189% |
-| Decode, three requests together | 40.4 tok/s | 29.5 tok/s | +37% |
+| Prefill, ~2K tokens | 538 tok/s | 392 tok/s | +37% |
+| Decode, essay | 20.8 tok/s | 26.6 tok/s | -22% |
+| Decode, Python class | 32.9 tok/s | 28.0 tok/s | +18% |
+| Decode, JSON array | 37.9 tok/s | 35.4 tok/s | +7% |
+| Decode, three requests together | 50.9 tok/s | 29.5 tok/s | +72% |
+
+MBufo column re-measured with standalone greedy prompts (384 output tokens,
+`--kv-quant q8`, DFlash2 on); exact original prompts are not stored in the
+repository, so deltas are recomputed against the recorded llama.cpp `4066b9d40`
+column.
 
 ## Verification suite
 
