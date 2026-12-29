@@ -1392,6 +1392,11 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   add_test(NAME draft_registry_test COMMAND draft_registry_test)
   set_tests_properties(draft_registry_test PROPERTIES LABELS "cpu;speculative")
 
+  add_executable(draft_plan_test tests/core/test_draft_plan.cpp)
+  target_link_libraries(draft_plan_test PRIVATE mbufo_core)
+  add_test(NAME draft_plan_test COMMAND draft_plan_test)
+  set_tests_properties(draft_plan_test PROPERTIES LABELS "cpu;speculative")
+
   add_executable(openai_chat_test
     tests/cli/openai_chat_test.cpp
     src/cli/serve/logging.cpp

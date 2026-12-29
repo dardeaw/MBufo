@@ -2800,7 +2800,12 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
   std::vector<std::vector<float>> reach(count);
   for (std::uint32_t i = 0; i < count; ++i)
     reach[i] = std::move(proposals[i].reach);
-  const auto keep = speculative::PlanDrafts(reach, 0, kMaxVerify, &VerifyMs);
+  const auto& verify_costs = items[0].session->model_->verify_costs_;
+  const auto keep = speculative::PlanDrafts(
+      reach, 0, kMaxVerify, [&](std::size_t rows) {
+        return static_cast<float>(
+            verify_costs.EstimateVerifyMs(rows, VerifyMs(rows)));
+      });
   std::vector<SyncedLedger::Surgery> surgeries;
   surgeries.reserve(count);
   for (std::uint32_t i = 0; i < count; ++i) {
@@ -2836,6 +2841,15 @@ bool Session::SpeculativeStepBatch(std::span<SpecBatchItem> items, std::string* 
   if (!VerifyBatch(vitems, vbest, row_offset, error_msg)) return false;
   stage("verify", 99);
   const auto tp2 = std::chrono::steady_clock::now();
+  {
+    std::size_t vrows = 0;
+    for (const auto& vi : vitems)
+      vrows += vi.tokens.size();
+    const double vms =
+        std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+    items[0].session->model_->verify_costs_.ObserveVerifyMs(
+        vrows, vms, VerifyMs(vrows));
+  }
   auto& i0 = *items[0].session->impl_;
   const std::size_t vocab = i0.host_logits.size();
   hipStream_t stream = 0;

@@ -20,6 +20,7 @@
 #include "src/core/gguf_reader.hpp"
 #include "src/core/image.hpp"
 #include "src/core/sampling.hpp"
+#include "src/core/speculative/draft_plan.hpp"
 #include "src/models/inkling/dspark.hpp"
 #include "src/models/inkling/vision.hpp"
 #include "src/models/inkling/weights.hpp"
@@ -168,6 +169,7 @@ class Model final : public std::enable_shared_from_this<Model>,
     float* logits{nullptr};                // [DsparkBatch::kMaxRows, vocab]
     std::int32_t* argmax{nullptr};
     void* argmax_scratch{nullptr};
+    speculative::PassCostCalibrator costs;
   };
   JointScratch joint_;
   [[nodiscard]] bool EnsureJointScratch(std::uint32_t vocab_rows,
@@ -267,7 +269,7 @@ class Session final {
     std::vector<std::int32_t> out;
   };
   // Probability that a lane's first k + 1 proposals are all accepted.
-  using DraftChain = std::array<double, DsparkModel::kMaxDraft>;
+  using DraftChain = std::array<float, DsparkModel::kMaxDraft>;
   static constexpr std::size_t kMaxJointRounds = DsparkBatch::kMaxLanes;
   /// Runs one round for up to kMaxJointRounds sessions: every lane drafts in
   /// one pass, and one target pass verifies the proposals worth a row. A lone
@@ -420,10 +422,8 @@ class Session final {
   double dspark_acc_sum_{kDraftPriorAccepted};
   double dspark_rej_sum_{kDraftPriorRejected};
   std::uint32_t dspark_plain_streak_{0};
-  // Running average of the chains seen in joint rounds; starts optimistic.
-  static constexpr DraftChain kInitialChain{0.7,  0.5,  0.35, 0.25,
-                                            0.17, 0.12, 0.08};
-  DraftChain joint_chain_{kInitialChain};
+  // Censored per-step acceptance and drafter calibration for joint rounds.
+  speculative::MeasuredAcceptModel joint_accept_{0.85, 0.65, 2.0};
   // Rounds without a draft before proposals are looked at again; doubles while
   // none is worth a row.
   static constexpr std::uint32_t kMinProbe = 4;
@@ -438,7 +438,7 @@ public:
     dspark_acc_sum_ = kDraftPriorAccepted;
     dspark_rej_sum_ = kDraftPriorRejected;
     dspark_plain_streak_ = 0;
-    joint_chain_ = kInitialChain;
+    joint_accept_.Reset();
     joint_probe_every_ = kMinProbe;
   }
   void SetGreedyLogprobs(std::optional<std::uint32_t> count) {
@@ -450,10 +450,11 @@ private:
   // Verify lengths with the most expected tokens per unit of time. `limits`
   // holds each lane's cap. `drafted` lanes already paid for their proposals;
   // 0 charges each chosen lane for drafting.
-  static void PlanJointDrafts(std::span<const DraftChain> chains,
-                              std::span<const std::uint32_t> limits,
-                              std::size_t drafted,
-                              std::span<std::uint32_t> drafts);
+  static void PlanJointDrafts(
+      std::span<const DraftChain> chains,
+      std::span<const std::uint32_t> limits, std::size_t drafted,
+      std::span<std::uint32_t> drafts,
+      const speculative::PassCostCalibrator* costs = nullptr);
   // Drops the padding rows at the end of the vocabulary from `rows` rows.
   [[nodiscard]] bool MaskPadding(float* logits, std::size_t rows,
                                  std::string* error_msg);
