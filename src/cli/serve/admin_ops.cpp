@@ -46,6 +46,7 @@
 
 #include "mbufo_build_version.hpp"
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
+#include "src/cli/serve/release_tag.hpp"
 #include "src/core/crypto/sha256.hpp"
 #include "src/core/json.hpp"
 #include "src/core/platform/fs.hpp"
@@ -1218,62 +1219,6 @@ struct UpdateCheckCache {
 };
 
 UpdateCheckCache g_upd_cache;
-
-struct SemverTag {
-  int major{0};
-  int minor{0};
-  int patch{0};
-  bool mbufo_prefixed{false};
-  bool valid{false};
-};
-
-SemverTag ParseSemverTag(std::string_view tag) {
-  SemverTag res;
-  if (tag.rfind("mbufo-v", 0) == 0) {
-    res.mbufo_prefixed = true;
-    tag.remove_prefix(7);
-  } else if (!tag.empty() && tag.front() == 'v') {
-    tag.remove_prefix(1);
-  } else {
-    return {};
-  }
-  auto parse_num = [&](std::string_view sv, int* out) -> bool {
-    if (sv.empty())
-      return false;
-    long v = 0;
-    for (char c : sv) {
-      if (!std::isdigit(static_cast<unsigned char>(c)))
-        return false;
-      v = v * 10 + (c - '0');
-      if (v > 999999)
-        return false;
-    }
-    *out = static_cast<int>(v);
-    return true;
-  };
-  const std::size_t d1 = tag.find('.');
-  if (d1 == std::string_view::npos)
-    return {};
-  const std::size_t d2 = tag.find('.', d1 + 1);
-  if (d2 == std::string_view::npos)
-    return {};
-  std::string_view tail = tag.substr(d2 + 1);
-  if (const auto dash = tail.find('-'); dash != std::string_view::npos) {
-    tail = tail.substr(0, dash);
-  }
-  if (!parse_num(tag.substr(0, d1), &res.major) ||
-      !parse_num(tag.substr(d1 + 1, d2 - d1 - 1), &res.minor) ||
-      !parse_num(tail, &res.patch)) {
-    return {};
-  }
-  res.valid = true;
-  return res;
-}
-
-bool SemverGreater(const SemverTag& a, const SemverTag& b) {
-  return std::tie(a.major, a.minor, a.patch) >
-         std::tie(b.major, b.minor, b.patch);
-}
 
 std::string RandomHex(std::size_t num_bytes) {
   std::vector<std::uint8_t> buf(num_bytes, 0);
@@ -2752,44 +2697,23 @@ HttpResponse HandleUpdateCheck(const HttpRequest& req) {
       try {
         auto tags = json::parse(tbody);
         if (tags.is_array()) {
-          std::string best_mbufo_name, best_mbufo_sha;
-          SemverTag best_mbufo_ver;
-          std::string best_any_name, best_any_sha;
-          SemverTag best_any_ver;
-
+          SemverTag best;
           for (const auto& t : tags.items()) {
             if (!t.is_object())
               continue;
             const std::string name = t.member_str("name");
             const SemverTag sv = ParseSemverTag(name);
-            if (!sv.valid)
+            if (!sv.valid || (best.valid && !SemverGreater(sv, best)))
               continue;
-            std::string sha;
+            best = sv;
+            g_upd_cache.remote_tag = name;
+            g_upd_cache.remote_sha.clear();
             if (const auto* co = t.find("commit");
                 co != nullptr && co->is_object()) {
-              sha = co->member_str("sha");
-            }
-            if (sv.mbufo_prefixed) {
-              if (!best_mbufo_ver.valid || SemverGreater(sv, best_mbufo_ver)) {
-                best_mbufo_ver = sv;
-                best_mbufo_name = name;
-                best_mbufo_sha = sha;
-              }
-            } else {
-              if (!best_any_ver.valid || SemverGreater(sv, best_any_ver)) {
-                best_any_ver = sv;
-                best_any_name = name;
-                best_any_sha = sha;
-              }
+              g_upd_cache.remote_sha = co->member_str("sha");
             }
           }
-          if (best_mbufo_ver.valid) {
-            g_upd_cache.remote_tag = best_mbufo_name;
-            g_upd_cache.remote_sha = best_mbufo_sha;
-          } else if (best_any_ver.valid) {
-            g_upd_cache.remote_tag = best_any_name;
-            g_upd_cache.remote_sha = best_any_sha;
-          } else {
+          if (!best.valid) {
             g_upd_cache.check_error =
                 "No semantic release tags found on GitHub";
           }
