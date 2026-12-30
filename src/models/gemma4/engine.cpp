@@ -1177,6 +1177,23 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     return nullptr;
   }
   model_owner->tokenizer_ = std::move(tokenizer);
+  if (const auto* meta = model_owner->reader_->FindMetadata(
+          "tokenizer.ggml.suppress_tokens")) {
+    const auto collect = [&](const auto* ids) {
+      if (ids == nullptr) {
+        return;
+      }
+      for (const auto id : *ids) {
+        const auto token = static_cast<std::uint64_t>(id);
+        if (token < model_owner->weights_->config.vocab_size) {
+          model_owner->suppressed_tokens_.push_back(
+              static_cast<std::uint32_t>(token));
+        }
+      }
+    };
+    collect(std::get_if<std::vector<std::int64_t>>(&meta->value));
+    collect(std::get_if<std::vector<std::uint64_t>>(&meta->value));
+  }
   if (!options.vision_model_path.empty()) {
     auto vision = Gemma4Vision::Load(options.vision_model_path,
                                      model_owner->weights_->config.hidden_size,
@@ -3709,6 +3726,18 @@ void Session::ForwardFinish(Session& s, std::uint32_t n,
   StagedGemm(w.output, c.vocab_size, last_row, s.impl_->logits, logit_rows,
              s.impl_->w_slab, s.impl_->x_slab, stream, c.final_logit_softcapping,
              nullptr, false, s.impl_->gemv_stage, s.impl_->gemv_stage_cap, s.impl_->preq_scratch, s.impl_->preq_bytes);
+  // Masked here, at the only LM head, so host sampling, GPU argmax, joint
+  // lanes and draft verification all see the same logits.
+  constexpr int kNegativeInfinityBits = static_cast<int>(0xFF800000U);
+  for (const auto token : s.model_->suppressed_tokens_) {
+    for (std::uint32_t row = 0; row < logit_rows; ++row) {
+      (void)hipMemsetD32Async(
+          reinterpret_cast<hipDeviceptr_t>(
+              s.impl_->logits + static_cast<std::size_t>(row) * c.vocab_size +
+              token),
+          kNegativeInfinityBits, 1, stream);
+    }
+  }
 
   if (getenv("GEMMA4_DUMP_HEAD") != nullptr && n <= 72) {
     hipDeviceSynchronize();

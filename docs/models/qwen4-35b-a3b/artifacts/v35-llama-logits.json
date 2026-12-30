@@ -1,0 +1,29 @@
+{
+  "method": "MBufo greedy generation without speculation, F16 KV, 500 steps per prompt, top 10 probabilities kept; the same token ids fed step by step to llama.cpp, F16 KV.",
+  "reference": "llama.cpp 4066b9d40",
+  "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
+  "UD-Q4_K_M": {
+    "prompts": 6,
+    "steps": 3000,
+    "top1_agreement": 0.9453,
+    "mbufo_token_outside_reference_top10": 0,
+    "top10_total_variation": {
+      "mean": 0.0532,
+      "median": 0.0014,
+      "p99": 0.4493,
+      "max": 0.757
+    }
+  },
+  "UD-Q4_K_XL": {
+    "prompts": 6,
+    "steps": 3000,
+    "top1_agreement": 0.951,
+    "mbufo_token_outside_reference_top10": 0,
+    "top10_total_variation": {
+      "mean": 0.0495,
+      "median": 0.001,
+      "p99": 0.3991,
+      "max": 0.735
+    }
+  }
+}

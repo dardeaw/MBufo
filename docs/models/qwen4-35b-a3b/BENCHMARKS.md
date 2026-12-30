@@ -66,3 +66,20 @@ default prompt (repeat code, then write an article), 256 output tokens, temp 0,
 | 2 | 4 | 138.7 | 79.3 | 12.7 / 13.3 ms | 3.59 / 3.74 s | 1,341 |
 | 4 | 20 | 167.4 | 51.6 | 20.5 / 22.4 ms | 5.66 / 6.20 s | 1,356 |
 | 8 | 40 | 191.9 | 30.9 | 34.2 / 39.2 ms | 9.78 / 10.53 s | 1,356 |
+
+## Unsloth Dynamic v3.5 files
+
+The tables above were measured on the previous `UD-Q4_K_M` files. Single stream, `-c 262144`, `--sessions 1`, f16 KV, DFlash2, server sampling defaults, one run each ([raw](artifacts/v35-bench.json)):
+
+| Measure | previous UD-Q4_K_M | v3.5 UD-Q4_K_M | v3.5 UD-Q4_K_XL |
+| --- | ---: | ---: | ---: |
+| Prefill, 2048 target (tok/s) | 2,718 | 2,854 | 2,866 |
+| Prefill, 8192 target (tok/s) | 2,898 | 2,976 | 2,841 |
+| Prefill, 32768 target (tok/s) | 2,884 | 2,826 | 2,910 |
+| Prefill, 131072 target (tok/s) | 2,692 | 2,675 | 2,689 |
+| Prefill, 250000 target (tok/s) | 2,523 | 2,504 | 2,529 |
+| Decode, prose (tok/s) | 82 | 84 | 88 |
+| Decode, fib (tok/s) | 126 | 131 | 147 |
+| Decode, json (tok/s) | 136 | 122 | 128 |
+| Decode, code (tok/s) | 111 | 159 | 120 |
+| Decode, repeat (tok/s) | 172 | 143 | 147 |

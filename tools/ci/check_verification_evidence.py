@@ -16,6 +16,9 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mbufo.quality.verdict import uncovered_failures  # noqa: E402
+
 FIELD_LABELS = (
     "Binary SHA-256",
     "Raw JSON evidence path",
@@ -26,6 +29,7 @@ FIELD_LABELS = (
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 NA = re.compile(r"^N/A(?:\b|\()", re.IGNORECASE)
 SOURCE_PREFIXES = ("src/models/", "src/cli/serve/")
+ACCEPTED_VERDICTS = ("passed", "model-limited")
 
 
 def is_na(value: str | None) -> bool:
@@ -64,8 +68,8 @@ def validate_pr_fields(body: str, evidence_required: bool) -> tuple[dict[str, st
         errors.append("Binary SHA-256 must be 64 hexadecimal characters or N/A")
     if raw and not is_na(raw) and not raw.lower().endswith(".json"):
         errors.append("Raw JSON evidence path must end in .json or be N/A")
-    if verdict and not is_na(verdict) and verdict.lower() != "passed":
-        errors.append("Verdict must be passed or N/A")
+    if verdict and not is_na(verdict) and verdict.lower() not in ACCEPTED_VERDICTS:
+        errors.append("Verdict must be passed, model-limited or N/A")
     if skip and not is_na(skip) and skip.lower() not in {"none", "no", "0"}:
         for item in skip.split(";"):
             if ":" not in item or not item.split(":", 1)[1].strip():
@@ -76,8 +80,8 @@ def validate_pr_fields(body: str, evidence_required: bool) -> tuple[dict[str, st
             errors.append("evidence required: Binary SHA-256 is missing or invalid")
         if not raw or is_na(raw) or not raw.lower().endswith(".json"):
             errors.append("evidence required: Raw JSON evidence path is missing or invalid")
-        if not verdict or is_na(verdict) or verdict.lower() != "passed":
-            errors.append("evidence required: Verdict must be passed")
+        if not verdict or is_na(verdict) or verdict.lower() not in ACCEPTED_VERDICTS:
+            errors.append("evidence required: Verdict must be passed or model-limited")
         if not skip or is_na(skip):
             errors.append("evidence required: Required suites SKIP must be declared")
         if not repro or is_na(repro) or repro.upper() in {"TODO", "TBD"}:
@@ -90,6 +94,43 @@ def safe_repo_path(value: Any) -> bool:
         return False
     path = PurePosixPath(value)
     return not path.is_absolute() and ".." not in path.parts and value not in {".", ""}
+
+
+def accepted_row(row: dict[str, Any], raw_path: str | None) -> bool:
+    """A ledger row for this evidence that passed, or failed only for model reasons."""
+    evidence = row.get("evidence")
+    if not isinstance(evidence, dict) or evidence.get("path") != raw_path:
+        return False
+    if row.get("verdict") == "passed":
+        return True
+    results = (row.get("report") or {}).get("results")
+    return (
+        row.get("verdict") == "failed"
+        and isinstance(results, list) and bool(results)
+        and all(isinstance(result, dict) for result in results)
+        and bool(row.get("limitations"))
+        and not uncovered_failures(results, row["limitations"])
+    )
+
+
+def validate_limited_change(
+    fields: dict[str, str | None],
+    changed_files: list[str],
+    read_head_file: Callable[[str], str | None],
+) -> list[str]:
+    """A model-limited verdict must be backed by a ledger row in this PR."""
+    raw_path = fields["Raw JSON evidence path"]
+    for path in changed_files:
+        if not (path.startswith("docs/models/") and path.endswith(".jsonl")):
+            continue
+        for line in (read_head_file(path) or "").splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict) and row.get("limitations") and accepted_row(row, raw_path):
+                return []
+    return ["model-limited needs a ledger row in this PR whose failures are all covered"]
 
 
 def validate_new_model(
@@ -163,10 +204,7 @@ def validate_new_model(
 
     raw_path = fields["Raw JSON evidence path"]
     candidates = [
-        row for row in rows
-        if row.get("verdict") == "passed"
-        and isinstance(row.get("evidence"), dict)
-        and row["evidence"].get("path") == raw_path
+        row for row in rows if accepted_row(row, raw_path)
     ]
     if not candidates:
         errors.append(f"new engine {model_id}: no passed ledger entry matches the PR raw JSON path")
@@ -189,17 +227,19 @@ def validate_new_model(
         return errors
 
     required_suites = entry["suites"]
+    # Suites whose only failures are accepted limitations still count as run.
+    open_failures = set(uncovered_failures(results, row.get("limitations")))
     passed_suites = {
-        result.get("suite") for result in results if result.get("status") == "PASS"
+        result.get("suite") for result in results
+        if result.get("status") == "PASS" or not any(
+            item.startswith(f"{result.get('suite')}/") for item in open_failures)
     }
     missing_suites = [suite for suite in required_suites if suite not in passed_suites]
     if missing_suites:
         errors.append(f"new engine {model_id}: required suites not passed: {', '.join(missing_suites)}")
-    for result in results:
-        if result.get("suite") in required_suites and result.get("status") != "PASS":
-            errors.append(
-                f"new engine {model_id}: required suite {result.get('suite')} has status {result.get('status')}"
-            )
+    for failure in sorted(open_failures):
+        if failure.split("/", 1)[0] in required_suites:
+            errors.append(f"new engine {model_id}: required check not passed: {failure}")
     return errors
 
 
@@ -221,6 +261,8 @@ def evaluate_pr(
     } if isinstance(models, list) else {}
     for model_id in sorted(new_model_ids):
         errors.extend(validate_new_model(model_id, by_id.get(model_id), fields, read_head_file))
+    if (fields["Verdict"] or "").lower() == "model-limited" and not new_model_ids:
+        errors.extend(validate_limited_change(fields, changed_files, read_head_file))
     return errors
 
 

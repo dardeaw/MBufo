@@ -129,6 +129,34 @@ and schema version. Large tensor/logit dumps stay outside Git. Keep small
 independent fixtures and concise results needed to reproduce qualification;
 see [benchmark artifact retention](BENCHMARKS.md).
 
+How a model's quality is judged, and against what, is defined in
+[QUALITY_METHOD.md](QUALITY_METHOD.md).
+
+## Output budget
+
+The live gate asks for up to 4096 tokens per check and waits 900 s per request
+(`--max-tokens`, `--timeout`). A check whose reply uses the whole budget without
+answering is reported as `BUDGET`: the run is inconclusive, not failed, and needs
+a larger budget before it counts as evidence. The report and the quality ledger
+record the budget that was used.
+
+## Model and quantization limitations
+
+A failed check stays `failed`. The release gate accepts it as `model-limited`
+only when the same GGUF shows the same behaviour in llama.cpp. Record one entry
+per check and attach it with `tools/ci/quality.py ledger --limitations FILE`:
+
+```json
+[{"suite": "text", "check": "chat_nonstream_greedy", "cause": "model",
+  "reference": "llama.cpp 4066b9d40",
+  "evidence": {"path": "parity.json", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+  "note": "llama.cpp repeats the same phrase"}]
+```
+
+`cause` is `model` or `quantization`; use `quantization` only when a higher
+precision file of the same model passes. Crashes, load failures, `ERROR` and
+`SKIP` results cannot be excused.
+
 ## Matched-token and layer comparisons
 
 Tokenize once and feed the same predetermined history to teacher and
