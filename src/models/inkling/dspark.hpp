@@ -115,7 +115,16 @@ public:
   [[nodiscard]] bool RestoreSnapshot(const Snapshot& snap,
                                      std::string* error_msg);
 
+  /// Keeps the drafting context at the end of the prompt, and returns to it
+  /// after generation moved on. Rewind only after a successful mark.
+  [[nodiscard]] bool MarkFrontier(std::string* error_msg);
+  [[nodiscard]] bool RewindToFrontier(std::string* error_msg);
+
 private:
+  [[nodiscard]] bool CopyFrontier(bool save, std::string* error_msg);
+  // First context row of `layer` a snapshot at `pos` has to keep.
+  [[nodiscard]] std::uint32_t FirstContextRow(std::uint32_t layer,
+                                              std::uint32_t pos) const noexcept;
   friend class DsparkBatch;
   DsparkSession() = default;
   struct Impl;

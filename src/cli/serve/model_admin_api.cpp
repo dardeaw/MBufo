@@ -100,6 +100,7 @@ struct GgufCatalogFacts {
   std::uint64_t native_context{0};
   bool yarn_extension_supported{false};
   bool npu_capable{false};
+  bool fusion_capable{false};
   std::string rope_scaling_type;
   double rope_scaling_factor{0.0};
   std::uint64_t rope_scaling_original_context{0};
@@ -162,6 +163,7 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
   }
   facts.npu_capable =
       (a == "embedding_gemma2" || a == "bert" || qwen3_encoder);
+  facts.fusion_capable = (a == "inkling2");
   if (a == "clip") {
     facts.mmproj_has_audio_encoder =
         reader->FindTensor("mm.a.input_projection.weight") != nullptr;
@@ -169,6 +171,17 @@ GgufCatalogFacts ReadGgufCatalogFacts(const std::string& path) {
         reader->FindTensor("v.patch_norm.1.weight") != nullptr;
   }
   return facts;
+}
+
+/// Compute devices a GGUF model can load on.
+json::Value AllowedDevicesJson(const GgufCatalogFacts& facts) {
+  json::Value devices = json::Value::array();
+  devices.push_back("gpu");
+  if (facts.npu_capable)
+    devices.push_back("npu");
+  if (facts.fusion_capable)
+    devices.push_back("fusion");
+  return devices;
 }
 
 /// KV options the requested model actually honors, in UI preference order.
@@ -629,13 +642,131 @@ struct ModelAdminService::NpuHolderStorage {
 };
 
 ModelAdminService::ModelAdminService(std::shared_ptr<ModelRegistry> registry,
-                                     ModelLoader loader, MemoryProbe probe)
+                                     ModelLoader loader, MemoryProbe probe,
+                                     DeviceUsageProbe usage,
+                                     std::filesystem::path observed_file)
     : registry_(std::move(registry)),
       loader_(std::move(loader)),
       probe_(std::move(probe)),
+      usage_(std::move(usage)),
+      observed_(observed_file.empty() ? nullptr
+                                      : std::make_unique<ObservedMemoryStore>(
+                                            std::move(observed_file))),
       npu_holder_(std::make_unique<NpuHolderStorage>()) {}
 
 ModelAdminService::~ModelAdminService() = default;
+
+std::uint64_t ModelAdminService::DeviceUsageBytes() const {
+  if (!usage_)
+    return 0;
+  const auto info = usage_();
+  return info.has_value() ? info->usage_bytes : 0;
+}
+
+std::string ModelAdminService::ExceedsDevice(const LoadMemory& memory) const {
+  const auto device = usage_ ? usage_() : std::nullopt;
+  if (!device.has_value() || memory.gate_bytes <= device->budget_bytes)
+    return {};
+  return "this configuration needs ~" +
+         std::to_string(memory.total_bytes >> 20) +
+         " MiB and the device allows " +
+         std::to_string(device->budget_bytes >> 20) +
+         " MiB; nothing was ejected. Lower the context or change the device";
+}
+
+ModelMemoryFacts ModelAdminService::CachedFacts(
+    const std::string& path) const {
+  std::error_code ec;
+  const auto written = std::filesystem::last_write_time(path, ec);
+  if (ec)
+    return {};
+  const std::lock_guard<std::mutex> lock(facts_mutex_);
+  if (const auto it = facts_.find(path);
+      it != facts_.end() && it->second.written == written)
+    return it->second.facts;
+  std::uint64_t weights = 0;
+  for (const auto& shard : CollectGgufShards(path)) {
+    const auto size = std::filesystem::file_size(shard, ec);
+    if (ec)
+      continue;
+    const std::uint64_t streamed = GgufSsdPleBytes(shard);
+    weights += size > streamed ? size - streamed : size;
+  }
+  ModelMemoryFacts facts;
+  facts.weight_bytes = weights;
+  if (const auto reader = core::GgufReader::OpenFile(path))
+    facts = ReadModelMemoryFacts(*reader, weights);
+  facts_[path] = {written, facts};
+  return facts;
+}
+
+ModelAdminService::LoadMemory ModelAdminService::PlanMemory(
+    const AdminLoadRequest& request) const {
+  LoadMemory out;
+  const ModelMemoryFacts facts = CachedFacts(request.path);
+  if (facts.weight_bytes == 0)
+    return out;
+  MemoryRequest memory{.device = request.device,
+                       .max_context = request.max_context,
+                       .sessions = request.session_count,
+                       .kv_quant = request.kv_cache_quant};
+  if (request.speculative != "off" && !request.draft_model_path.empty())
+    memory.draft_bytes = TotalGgufBytes(request.draft_model_path);
+  if (!request.vision_model_path.empty())
+    memory.vision_bytes = TotalGgufBytes(request.vision_model_path);
+
+  if (memory.max_context == 0)
+    memory.max_context = facts.native_context;
+  out.estimate = EstimateLoadMemory(facts, memory);
+  out.key = ObservedMemoryStore::Key(request.path, memory);
+  out.total_bytes = out.estimate.Total();
+  if (observed_ != nullptr) {
+    if (const auto seen = observed_->Find(out.key)) {
+      out.total_bytes = *seen;
+      out.measured = true;
+    }
+  }
+  // The budget moves a little between queries: a load within 1% is attempted.
+  out.gate_bytes = out.measured || out.estimate.exact
+                       ? out.total_bytes / 100 * 99
+                       : EstimateResidentBytes(request.path);
+  return out;
+}
+
+std::uint64_t ModelAdminService::ResidentBytesOf(
+    const ModelRegistry::Info& info) const {
+  if (info.path.empty())
+    return 0;
+  // Alone on the device, the model holds whatever the process has committed.
+  if (info.backend != "npu" && registry_->List().size() == 1) {
+    if (const auto used = DeviceUsageBytes(); used != 0)
+      return used;
+  }
+  AdminLoadRequest request;
+  request.path = info.path;
+  request.max_context = info.max_context;
+  request.session_count = std::max<std::size_t>(1, info.total_sessions);
+  request.kv_cache_quant = info.config.kv_cache_quant;
+  request.speculative = info.config.speculative;
+  request.draft_model_path = info.config.draft_model_path;
+  request.vision_model_path = info.config.vision_model_path;
+  request.device = NormalizeComputeDevice(info.backend);
+  return PlanMemory(request).total_bytes;
+}
+
+void ModelAdminService::RecordLoad(const std::string& key,
+                                   std::uint64_t usage_before,
+                                   bool others_loaded) {
+  constexpr std::uint64_t kCleanProcessBytes = std::uint64_t{512} << 20;
+  if (observed_ == nullptr || key.empty() || failed_load_.load() ||
+      (!others_loaded && usage_before > kCleanProcessBytes))
+    return;
+  const std::uint64_t after = DeviceUsageBytes();
+  if (after <= usage_before)
+    return;
+  if (!observed_->Record(key, after - usage_before))
+    Logger::Warn("admin", "event=observed_memory_write_failed");
+}
 
 HttpResponse ModelAdminService::Handle(const HttpRequest& req) {
   if (req.method == "GET" &&
@@ -712,6 +843,8 @@ HttpResponse ModelAdminService::Handle(const HttpRequest& req) {
     return HandleDiskCacheDelete(req);
   if (req.path == "/admin/load" && req.method == "POST")
     return HandleLoad(req);
+  if (req.path == "/admin/estimate" && req.method == "POST")
+    return HandleEstimate(req);
   if (req.path == "/admin/load/cancel" && req.method == "POST")
     return HandleLoadCancel(req);
   if (req.path == "/admin/reload" && req.method == "POST")
@@ -844,6 +977,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
       row["rope_scaling_factor"] = facts.rope_scaling_factor;
       row["rope_scaling_original_context"] =
           facts.rope_scaling_original_context;
+      row["allowed_devices"] = AllowedDevicesJson(facts);
     }
     row["speculative_mode"] =
         info.config.speculative.empty() ? "off" : info.config.speculative;
@@ -857,8 +991,7 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
     row["busy"] = info.active_sessions > 0;
     const std::size_t file_bytes =
         info.path.empty() ? 0 : TotalGgufBytes(info.path);
-    const std::size_t est_bytes =
-        info.path.empty() ? 0 : EstimateResidentBytes(info.path);
+    const std::size_t est_bytes = ResidentBytesOf(info);
     row["file_size_mib"] = file_bytes >> 20;
     row["estimated_resident_mib"] = est_bytes >> 20;
     // True device residency when the backend can report one; the
@@ -872,6 +1005,10 @@ HttpResponse ModelAdminService::HandleList(const HttpRequest&) {
       if (dev_bytes > 0) row["device_resident_mib"] = dev_bytes >> 20;
     }
     row["backend"] = info.backend.empty() ? "gpu" : info.backend;
+    if (gpu_list.size() == 1 && info.backend != "npu") {
+      if (const auto used = DeviceUsageBytes(); used != 0)
+        row["measured_resident_mib"] = used >> 20;
+    }
 
     int lru_rank = -1;
     for (std::size_t i = 0; i < lru_order.size(); ++i) {
@@ -1488,12 +1625,9 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     item["actionable"] = true;
     item["execution_kind"] = "gguf";
     item["npu_capable"] = facts.npu_capable;
+    item["fusion_capable"] = facts.fusion_capable;
     {
-      json::Value devs = json::Value::array();
-      devs.push_back("gpu");
-      if (facts.npu_capable)
-        devs.push_back("npu");
-      item["allowed_devices"] = std::move(devs);
+      item["allowed_devices"] = AllowedDevicesJson(facts);
       json::Value nqs = json::Value::array();
       if (facts.npu_capable) {
         if (facts.architecture == "embedding_gemma2") {
@@ -2106,8 +2240,10 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
       !want_dev_id.empty() ? FindSidecarSpec(want_dev_id) : nullptr;
   request.device = body.member_str(
       "device", pre_sc ? std::string(pre_sc->backend) : std::string("gpu"));
-  if (request.device != "gpu" && request.device != "npu") {
-    return AdminErr(400, "Bad Request", "device must be 'gpu' or 'npu'",
+  if (request.device != "gpu" && request.device != "npu" &&
+      request.device != "fusion") {
+    return AdminErr(400, "Bad Request",
+                    "device must be 'gpu', 'npu', or 'fusion'",
                     "invalid_device");
   }
   request.npu_quant = body.member_str("npu_quant", "");
@@ -2225,6 +2361,12 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
     return AdminErr(400, "Bad Request", "'path' is required", "missing_path");
   {
     const GgufCatalogFacts gf = ReadGgufCatalogFacts(request.path);
+    if (request.device == "fusion" && !gf.fusion_capable) {
+      return AdminErr(400, "Bad Request",
+                      "GGUF architecture '" + gf.architecture +
+                          "' does not support device='fusion'",
+                      "invalid_device");
+    }
     if (request.device == "npu" && !gf.npu_capable) {
       return AdminErr(400, "Bad Request",
                       "GGUF architecture '" + gf.architecture +
@@ -2268,7 +2410,10 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   // is short, LRU-eject other loaded models until it fits. A probe that
   // reports nothing (no HIP) skips the gate and loads optimistically.
   json::Value evicted = json::Value::array();
-  const std::size_t needed = EstimateResidentBytes(request.path);
+  const LoadMemory memory = PlanMemory(request);
+  const std::size_t needed = memory.gate_bytes;
+  if (const auto refusal = ExceedsDevice(memory); !refusal.empty())
+    return AdminErr(409, "Conflict", refusal, "insufficient_memory");
   if (probe_ && needed > 0) {
     auto free_bytes = probe_();
     if (free_bytes.has_value() && *free_bytes < needed) {
@@ -2323,6 +2468,8 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   } clear_guard{this};
 
   const std::uint64_t t_load_start = NowSteadyMs();
+  const std::uint64_t usage_before = DeviceUsageBytes();
+  const bool others_loaded = !registry_->List().empty();
   std::string error;
   std::shared_ptr<TextGenerationBackend> backend;
   {
@@ -2330,6 +2477,7 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
     backend = loader_(request, &error);
   }
   if (backend == nullptr) {
+    failed_load_.store(true);
     mbufo::core::npu::NpuServableRegistry::Global().Remove(request.id);
     const bool cancelled = request.cancel != nullptr &&
                            request.cancel->load(std::memory_order_relaxed);
@@ -2351,6 +2499,7 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   if (!registry_->Add(request.id, request.aliases, std::move(backend), &error,
                       std::move(reg_cfg)))
     return AdminErr(409, "Conflict", error, "register_failed");
+  RecordLoad(memory.key, usage_before, others_loaded);
   if (set_default) {
     std::string def_err;
     (void)registry_->SetDefault(request.id, &def_err);
@@ -2363,9 +2512,124 @@ HttpResponse ModelAdminService::HandleLoad(const HttpRequest& req) {
   resp["backend"] = request.device;
   resp["status"] = "loaded";
   resp["load_ms"] = static_cast<std::size_t>(load_ms);
-  resp["estimated_resident_mib"] = needed >> 20;
+  resp["estimated_resident_mib"] = memory.total_bytes >> 20;
   if (!evicted.empty())
     resp["evicted"] = std::move(evicted);
+  return AdminOk(std::move(resp));
+}
+
+HttpResponse ModelAdminService::HandleEstimate(const HttpRequest& req) {
+  json::Value body;
+  try {
+    body = json::parse(req.body);
+  } catch (const std::exception& e) {
+    return AdminErr(400, "Bad Request", e.what(), "parse_error");
+  }
+  if (!body.is_object())
+    return AdminErr(400, "Bad Request", "expected a JSON object",
+                    "invalid_body");
+  AdminLoadRequest request;
+  request.path = body.member_str("path");
+  if (request.path.empty())
+    return AdminErr(400, "Bad Request", "'path' is required", "missing_path");
+  request.device = NormalizeComputeDevice(body.member_str("device", "gpu"));
+  request.max_context = static_cast<std::uint32_t>(
+      body.member_size("max_context", body.member_size("context_length", 0)));
+  request.session_count = std::max<std::size_t>(
+      1, body.member_size("session_count", body.member_size("sessions", 1)));
+  request.kv_cache_quant = body.member_str(
+      "kv_cache_quant",
+      body.member_str("kv_quant", std::string(kDefaultKvQuant)));
+  request.speculative = body.member_str("speculative", "off");
+  request.draft_model_path = body.member_str("draft_model_path");
+  request.vision_model_path =
+      body.member_str("vision_model_path", body.member_str("mmproj_path"));
+  const std::string target = body.member_str("target_id");
+
+  const LoadMemory memory = PlanMemory(request);
+  if (memory.total_bytes == 0)
+    return AdminErr(404, "Not Found", "model file is not readable",
+                    "missing_file");
+
+  json::Value resp = json::Value::object();
+  resp["device"] = request.device;
+  resp["total_mib"] = memory.total_bytes >> 20;
+  resp["source"] = memory.measured         ? "measured"
+                   : memory.estimate.exact ? "calculated"
+                                           : "rough";
+  json::Value parts = json::Value::array();
+  for (const auto& part : memory.estimate.parts) {
+    json::Value row = json::Value::object();
+    row["key"] = part.key;
+    row["label"] = part.label;
+    row["mib"] = part.bytes >> 20;
+    parts.push_back(std::move(row));
+  }
+  resp["parts"] = std::move(parts);
+  if (const auto host = platform::QueryHostMemory())
+    resp["host_available_mib"] =
+        static_cast<std::size_t>(host->available_bytes >> 20);
+
+  const auto free_now = probe_ ? probe_() : std::nullopt;
+  if (!free_now.has_value()) {
+    resp["free_mib"] = json::Value(nullptr);
+    return AdminOk(std::move(resp));
+  }
+  std::uint64_t free_bytes = *free_now;
+  std::uint64_t others = 0;
+  const auto loaded = registry_ != nullptr ? registry_->List()
+                                           : std::vector<ModelRegistry::Info>{};
+  const auto resident = [&](const std::string& id) -> std::uint64_t {
+    for (const auto& info : loaded)
+      if (info.id == id)
+        return ResidentBytesOf(info);
+    return 0;
+  };
+  // A reload frees the model it replaces first.
+  if (!target.empty())
+    free_bytes += resident(target);
+  for (const auto& info : loaded)
+    if (info.id != target)
+      others += ResidentBytesOf(info);
+  resp["free_mib"] = free_bytes >> 20;
+  resp["other_models_mib"] = others >> 20;
+
+  // The same order and rule as the load gate.
+  json::Value evict = json::Value::array();
+  std::uint64_t available = free_bytes;
+  const std::uint64_t held = !target.empty() ? resident(target) : 0;
+  json::Value kept = json::Value::array();
+  if (registry_ != nullptr) {
+    const auto candidates = registry_->LruCandidates();
+    for (const auto& info : loaded) {
+      if (info.id != target && std::find(candidates.begin(), candidates.end(),
+                                         info.id) == candidates.end())
+        kept.push_back(info.id);
+    }
+    for (const auto& victim : candidates) {
+      if (available >= memory.gate_bytes)
+        break;
+      if (victim == target)
+        continue;
+      available += resident(victim);
+      evict.push_back(victim);
+    }
+  }
+  const bool fits = available >= memory.gate_bytes;
+  const std::uint64_t evicted = available - free_bytes;
+  resp["evicted_mib"] = evicted >> 20;
+  // Device memory is host memory here: below this the OS starts paging.
+  if (const auto host = platform::QueryHostMemory())
+    resp["host_low"] =
+        host->available_bytes + held + evicted < memory.total_bytes;
+  resp["fits_now"] = free_bytes >= memory.gate_bytes;
+  resp["fits_after_evict"] = fits;
+  resp["shortfall_mib"] =
+      fits ? std::size_t{0}
+           : static_cast<std::size_t>((memory.gate_bytes - available) >> 20);
+  resp["evict"] = std::move(evict);
+  // Loaded models that are never ejected automatically.
+  resp["protected"] = std::move(kept);
   return AdminOk(std::move(resp));
 }
 
@@ -2812,6 +3076,12 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
     return AdminErr(400, "Bad Request", "'path' is required", "missing_path");
   {
     const GgufCatalogFacts gf = ReadGgufCatalogFacts(request.path);
+    if (request.device == "fusion" && !gf.fusion_capable) {
+      return AdminErr(400, "Bad Request",
+                      "GGUF architecture '" + gf.architecture +
+                          "' does not support device='fusion'",
+                      "invalid_device");
+    }
     if (request.device == "npu" && !gf.npu_capable) {
       return AdminErr(400, "Bad Request",
                       "GGUF architecture '" + gf.architecture +
@@ -2864,8 +3134,10 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   request.kv_cache_quant_supplied = true;
   request.device = body.member_str(
       "device", old_info->backend.empty() ? "gpu" : old_info->backend);
-  if (request.device != "gpu" && request.device != "npu") {
-    return AdminErr(400, "Bad Request", "device must be 'gpu' or 'npu'",
+  if (request.device != "gpu" && request.device != "npu" &&
+      request.device != "fusion") {
+    return AdminErr(400, "Bad Request",
+                    "device must be 'gpu', 'npu', or 'fusion'",
                     "invalid_device");
   }
   request.npu_quant = body.member_str("npu_quant", old_info->config.npu_quant);
@@ -2938,6 +3210,9 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
     }
   } clear_guard{this};
 
+  if (const auto refusal = ExceedsDevice(PlanMemory(request));
+      !refusal.empty())
+    return AdminErr(409, "Conflict", refusal, "insufficient_memory");
   std::string rm_err;
   ClearBackendRetainedCaches(target_id, registry_.get());
   if (!registry_->Remove(target_id, &rm_err))
@@ -2974,7 +3249,8 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   };
 
   json::Value evicted = json::Value::array();
-  const std::size_t needed = EstimateResidentBytes(request.path);
+  const LoadMemory memory = PlanMemory(request);
+  const std::size_t needed = memory.gate_bytes;
   if (probe_ && needed > 0) {
     auto free_bytes = probe_();
     if (free_bytes.has_value() && *free_bytes < needed) {
@@ -3039,7 +3315,7 @@ HttpResponse ModelAdminService::HandleReload(const HttpRequest& req) {
   resp["status"] = "reloaded";
   resp["is_default"] = set_default;
   resp["load_ms"] = static_cast<std::size_t>(load_ms);
-  resp["estimated_resident_mib"] = needed >> 20;
+  resp["estimated_resident_mib"] = memory.total_bytes >> 20;
   if (!evicted.empty())
     resp["evicted"] = std::move(evicted);
   return AdminOk(std::move(resp));

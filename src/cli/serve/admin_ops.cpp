@@ -1,4 +1,5 @@
 #include "src/cli/serve/admin_ops.hpp"
+#include "src/cli/serve/memory_estimate.hpp"
 
 #include <curl/curl.h>
 #include <signal.h>
@@ -1753,9 +1754,7 @@ bool ParseDefaultModelJson(const json::Value& v, DefaultModelConfig* out) {
       1, v.member_size("session_count", v.member_size("sessions", 1)));
   d.kv_cache_quant =
       v.member_str("kv_cache_quant", std::string(kDefaultKvQuant));
-  d.device = v.member_str("device", "gpu");
-  if (d.device != "gpu" && d.device != "npu")
-    d.device = "gpu";
+  d.device = NormalizeComputeDevice(v.member_str("device", "gpu"));
   d.npu_quant = v.member_str("npu_quant");
   d.speculative = v.member_str("speculative");
   d.draft_model_path = v.member_str("draft_model_path");
@@ -2923,6 +2922,11 @@ bool SeedServerConfigIfMissing(const fs::path& path, const ServerConfig& seed,
   if (fs::exists(path, ec))
     return true;
   return WritePrivateFileAtomic(path, ServerConfigToJson(seed).dump(), error);
+}
+
+fs::path ActiveConfigPath() {
+  std::lock_guard<std::mutex> lock(g_rt.mu);
+  return ActiveConfigPathLocked();
 }
 
 void InitServerRuntime(const fs::path& config_path, int running_port,

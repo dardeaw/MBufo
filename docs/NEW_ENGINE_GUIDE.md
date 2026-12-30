@@ -339,6 +339,12 @@ omitting prompt cache requires an explicit exemption in
   separate. Never discard a sampled token from its own probability.
 - Verification needs the row-invariant decode attention of 2.2. Drafts reuse the
   engine's existing KV store; do not add a new KV layout for a draft.
+- A drafter that keeps its own context stores no more rows per layer than it
+  reads: `min(max_context, attention window + rejected-block margin)`, as a ring.
+  When a ring can wrap, keep a copy at the prompt frontier so a rewind drafts
+  from the right rows. Declare the storage in `DRAFT_KV_STORAGE`
+  (`tools/ci/contract_audit.py`) and count the bytes in
+  `src/cli/serve/memory_estimate.cpp`.
 - Provide `AcceptFeedback`, `PrimeTargetContext` / `AppendTargetContext` and the
   draft snapshot payloads when the draft carries state, so continuation caches
   stay correct. Declare `RequiresTargetHiddenStates` and the exact

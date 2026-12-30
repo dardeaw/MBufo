@@ -31,6 +31,13 @@ void RmsNormGamma(const float* x, const float* weight, float* out,
 void RmsNormGamma(const float* x, const float* weight, __half* out,
                   std::uint32_t n_tokens, std::uint32_t hidden, float eps,
                   hipStream_t stream);
+/// The F16-row overloads of the norm, mix and gate kernels carry the streams
+/// between a bank mix and the GEMM it feeds in wide batches. Mixes are weighted
+/// means of unit-RMS rows, so they fit. For hidden sizes this returns true for.
+[[nodiscard]] bool HalfRowsSupported(std::uint32_t hidden);
+void RmsNormGamma(const __half* x, const float* weight, __half* out,
+                  std::uint32_t n_tokens, std::uint32_t hidden, float eps,
+                  hipStream_t stream);
 // RMSNorm without gamma (value stream, gate inputs, message keys).
 void RmsNormNoGamma(const float* x, float* out, std::uint32_t n_tokens,
                     std::uint32_t hidden, float eps, hipStream_t stream);
@@ -92,8 +99,8 @@ void AttentionDecode(const float* q, const __half* k_cache,
                      std::uint32_t n_kv_heads, std::uint32_t head_dim,
                      std::uint32_t rel_extent, float scale,
                      hipStream_t stream, float* splitk_scratch = nullptr);
-// Prefill batches wider than this read linear KV rows [0, start_pos + n);
-// narrower ones read the window ring in place.
+// Prefill batches wider than this, and those without `splitk_scratch`, read
+// linear KV rows [0, start_pos + n); the others read the window ring in place.
 inline constexpr std::uint32_t kMaxRingBatch = 8;
 void AttentionPrefill(const float* q, const __half* k_cache,
                       const __half* v_cache, const float* sinks,
@@ -121,8 +128,8 @@ void SnapPush(const float* h, float* bank, std::uint32_t n_tokens,
               hipStream_t stream);
 // dst[t] = bank[t][slot], dst being a two-slot bank [n_tokens, 2, hidden].
 void SnapSlice(const float* bank, std::uint32_t stride, std::uint32_t slot,
-               float* dst, std::uint32_t n_tokens, std::uint32_t hidden,
-               hipStream_t stream);
+               float* dst, std::uint32_t dst_stride, std::uint32_t n_tokens,
+               std::uint32_t hidden, hipStream_t stream);
 
 void StoreKvF16(const float* k_in, const float* v_in, __half* k_cache,
                 __half* v_cache, std::uint32_t n_tokens,
@@ -195,6 +202,21 @@ void MultiQueryResAttnDirect(const float* bank, std::uint32_t n_bank,
                              std::uint32_t hidden, float scale,
                              hipStream_t stream);
 
+// F16 outputs: two states and four queries; the bank plus `extra_state` with
+// one query, or three when `out1` and `out2` are set.
+void MultiQueryResAttn4(const float* states, std::uint32_t state_stride,
+                        const float* q0, const float* q1, const float* q2,
+                        const float* q3, __half* out0, __half* out1,
+                        __half* out2, __half* out3, std::uint32_t n_tokens,
+                        std::uint32_t hidden, float scale, hipStream_t stream);
+void MultiQueryResAttnDirect(const float* bank, std::uint32_t n_bank,
+                             std::uint32_t bank_stride,
+                             const float* extra_state, bool push_extra_to_bank,
+                             const float* queries, __half* out0, __half* out1,
+                             __half* out2, std::uint32_t n_tokens,
+                             std::uint32_t hidden, float scale,
+                             hipStream_t stream);
+
 // Gate fusion: fg = tanh(fg_raw), mg = sigmoid(mg_raw),
 // out = (1 - fg) * h + mg * msg. (mg = sigmoid is a documented assumption;
 // the spec pins tanh only for the forget path.)
@@ -202,6 +224,12 @@ void FuseGateProjApply(const float* h, const float* msg, const float* g64,
                        const __half* forget_w, const __half* gain_w, float* out,
                        std::uint32_t n_tokens, std::uint32_t hidden,
                        std::uint32_t rank, hipStream_t stream);
+
+// Rank-64 gates over F16 rows.
+void FuseGateProjApply(const __half* h, const __half* msg, const float* g64,
+                       const __half* forget_w, const __half* gain_w,
+                       __half* out, std::uint32_t n_tokens,
+                       std::uint32_t hidden, hipStream_t stream);
 
 void GateFuseApply(const float* h, const float* msg, const float* fg_raw,
                    const float* mg_raw, float* out, std::uint32_t n_tokens,
@@ -212,6 +240,9 @@ void FusedPairNormDown(const float* h, const float* msg, const __half* down_w,
                        float* out, std::uint32_t n_tokens, std::uint32_t hs,
                        std::uint32_t rank, float eps, hipStream_t stream);
 
+void PairNormConcat(const __half* h, const __half* msg, __half* pair,
+                    std::uint32_t n_tokens, std::uint32_t hidden, float eps,
+                    hipStream_t stream);
 // Writes to `pair16` instead when it is set.
 void PairNormConcat(const float* h, const float* msg, float* pair,
                     __half* pair16, std::uint32_t n_tokens,

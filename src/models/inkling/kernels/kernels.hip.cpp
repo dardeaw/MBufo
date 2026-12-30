@@ -1,11 +1,13 @@
 #include "src/models/inkling/kernels/kernels.hpp"
-#include "src/core/compute/attention/blocked_kv_codec.hpp"
-#include "src/core/compute/attention/flash_wmma_bias.hpp"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
+
+#include "src/core/compute/attention/blocked_kv_codec.hpp"
+#include "src/core/compute/attention/flash_wmma_bias.hpp"
 
 namespace mbufo::models::inkling::kernels {
 namespace fwmma = ::mbufo::core::compute::flash_wmma_gqa;
@@ -68,22 +70,32 @@ __device__ __forceinline__ void StoreQuad(__half* row, std::uint32_t i,
                  __builtin_bit_cast(unsigned, __floats2half2_rn(v.z, v.w)));
 }
 
+__device__ __forceinline__ float4 LoadQuad(const float* row, std::uint32_t i) {
+  return reinterpret_cast<const float4*>(row)[i];
+}
+__device__ __forceinline__ float4 LoadQuad(const __half* row, std::uint32_t i) {
+  const uint2 h = reinterpret_cast<const uint2*>(row)[i];
+  const float2 lo = __half22float2(__builtin_bit_cast(__half2, h.x));
+  const float2 hi = __half22float2(__builtin_bit_cast(__half2, h.y));
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
 // A 256-thread block holds one hidden row in registers, three quads per thread
 // at most, so every row kernel reads its inputs once.
 constexpr std::uint32_t kRowQuads = 3;
 constexpr std::uint32_t kMaxRowHidden = kRowQuads * 256U * 4U;
 
-template<typename Out>
-__global__ void RmsNormGammaKernel(const float* x, const float* w, Out* out,
+template<typename In, typename Out>
+__global__ void RmsNormGammaKernel(const In* x, const float* w, Out* out,
                                    std::uint32_t hidden, float eps) {
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * hidden;
-  const float4* row = reinterpret_cast<const float4*>(x + base);
   float4 v[kRowQuads];
   float sum = 0.0F;
 #pragma unroll
   for (std::uint32_t j = 0; j < kRowQuads; ++j) {
     const std::uint32_t i = threadIdx.x + j * 256U;
-    v[j] = i < hidden / 4U ? row[i] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    v[j] = i < hidden / 4U ? LoadQuad(x + base, i)
+                           : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
     sum += Dot4(v[j], v[j]);
   }
   const float inv =
@@ -132,9 +144,11 @@ __global__ void StoreKvF16Kernel(const float* k_in, const float* v_in,
   const std::size_t src_off = static_cast<std::size_t>(tok) * kv_stride;
   const std::size_t dst_off =
       static_cast<std::size_t>(KvSlot(wrap, start_pos + tok)) * kv_stride;
-  for (std::size_t i = threadIdx.x; i < kv_stride; i += blockDim.x) {
-    k_cache[dst_off + i] = __float2half(k_in[src_off + i]);
-    v_cache[dst_off + i] = __float2half(v_in[src_off + i]);
+  for (std::uint32_t i = threadIdx.x; i < kv_stride / 4U; i += blockDim.x) {
+    StoreQuad(k_cache + dst_off, i,
+              reinterpret_cast<const float4*>(k_in + src_off)[i]);
+    StoreQuad(v_cache + dst_off, i,
+              reinterpret_cast<const float4*>(v_in + src_off)[i]);
   }
 }
 
@@ -188,26 +202,89 @@ __global__ void StaticSconv1TokAddKernel(const float* __restrict__ x,
   state[i * 3 + 2] = s1;
 }
 
-__global__ void StaticSconvParKernel(const float* __restrict__ src,
-                                     const float* __restrict__ state,
-                                     const float* __restrict__ taps,
-                                     float* __restrict__ out,
-                                     std::uint32_t n_tokens, std::uint32_t dim,
-                                     float norm, bool accumulate) {
-  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  const std::uint32_t t = blockIdx.y;
-  if (i >= dim || t >= n_tokens) return;
-  const float t0 = taps[i * 4 + 3];
-  const float t1 = taps[i * 4 + 2];
-  const float t2 = taps[i * 4 + 1];
-  const float t3 = taps[i * 4];
-  const float cur = src[static_cast<std::size_t>(t) * dim + i];
-  const float x1 = (t >= 1U) ? src[static_cast<std::size_t>(t - 1U) * dim + i] : state[i * 3];
-  const float x2 = (t >= 2U) ? src[static_cast<std::size_t>(t - 2U) * dim + i] : state[i * 3 + (1U - t)];
-  const float x3 = (t >= 3U) ? src[static_cast<std::size_t>(t - 3U) * dim + i] : state[i * 3 + (2U - t)];
-  const float conv = t0 * cur + t1 * x1 + t2 * x2 + t3 * x3;
-  const std::size_t at = static_cast<std::size_t>(t) * dim + i;
-  out[at] = (conv + cur) * norm + (accumulate ? out[at] : 0.0F);
+// Four neighbouring channels of a short convolution over a run of tokens. One
+// thread keeps the filter window in registers, so every input row is read once
+// per run. `delta` (nullable) adds per-token, per-head taps.
+constexpr std::uint32_t kSconvRun = 16;
+
+__global__ void SconvRunKernel(const float* __restrict__ src,
+                               const float* __restrict__ state,
+                               const float* __restrict__ taps,
+                               const float* __restrict__ delta,
+                               float* __restrict__ out, std::uint32_t n_tokens,
+                               std::uint32_t dim, std::uint32_t head_dim,
+                               float norm, bool accumulate) {
+  const std::uint32_t quads = dim / 4U;
+  const std::uint32_t at = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t first = at / quads * kSconvRun;
+  const std::uint32_t quad = at % quads;
+  if (first >= n_tokens)
+    return;
+  const auto* rows = reinterpret_cast<const float4*>(src) + quad;
+  auto* dst = reinterpret_cast<float4*>(out) + quad;
+  // t[c] holds channel c's taps, oldest input first.
+  float4 t[4];
+  float past[4][3];
+#pragma unroll
+  for (std::uint32_t c = 0; c < 4U; ++c)
+    t[c] = reinterpret_cast<const float4*>(taps)[quad * 4U + c];
+  // Input `back` steps before token `first`; the state holds the steps before
+  // token 0, most recent first.
+#pragma unroll
+  for (std::uint32_t back = 1U; back <= 3U; ++back) {
+    float4 v;
+    if (first >= back) {
+      v = rows[static_cast<std::size_t>(first - back) * quads];
+    } else {
+      const float* old = state + quad * 12U + (back - 1U - first);
+      v = make_float4(old[0], old[3], old[6], old[9]);
+    }
+    past[0][back - 1U] = v.x;
+    past[1][back - 1U] = v.y;
+    past[2][back - 1U] = v.z;
+    past[3][back - 1U] = v.w;
+  }
+  const std::uint32_t heads = delta != nullptr ? dim / head_dim : 0U;
+  const std::uint32_t head = delta != nullptr ? quad * 4U / head_dim : 0U;
+  const std::uint32_t end =
+      first + kSconvRun < n_tokens ? first + kSconvRun : n_tokens;
+  for (std::uint32_t tok = first; tok < end; ++tok) {
+    const std::size_t row = static_cast<std::size_t>(tok) * quads;
+    const float4 in = rows[row];
+    const float4 dl =
+        delta != nullptr
+            ? reinterpret_cast<const float4*>(
+                  delta)[static_cast<std::size_t>(tok) * heads + head]
+            : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    const float cur[4] = {in.x, in.y, in.z, in.w};
+    float y[4];
+#pragma unroll
+    for (std::uint32_t c = 0; c < 4U; ++c) {
+      const float conv =
+          (t[c].w + dl.x) * cur[c] + (t[c].z + dl.y) * past[c][0] +
+          (t[c].y + dl.z) * past[c][1] + (t[c].x + dl.w) * past[c][2];
+      y[c] = (conv + cur[c]) * norm;
+      past[c][2] = past[c][1];
+      past[c][1] = past[c][0];
+      past[c][0] = cur[c];
+    }
+    float4 v = make_float4(y[0], y[1], y[2], y[3]);
+    if (accumulate) {
+      const float4 old = dst[row];
+      v = make_float4(v.x + old.x, v.y + old.y, v.z + old.z, v.w + old.w);
+    }
+    dst[row] = v;
+  }
+}
+
+void LaunchSconvRun(const float* src, const float* state, const float* taps,
+                    const float* delta, float* out, std::uint32_t n_tokens,
+                    std::uint32_t dim, std::uint32_t head_dim, float norm,
+                    bool accumulate, hipStream_t stream) {
+  const std::uint32_t runs = (n_tokens + kSconvRun - 1U) / kSconvRun;
+  hipLaunchKernelGGL(SconvRunKernel, dim3((runs * (dim / 4U) + 255U) / 256U),
+                     dim3(256), 0, stream, src, state, taps, delta, out,
+                     n_tokens, dim, head_dim, norm, accumulate);
 }
 
 __global__ void DynamicSconv1TokKernel(const float* __restrict__ x,
@@ -232,29 +309,6 @@ __global__ void DynamicSconv1TokKernel(const float* __restrict__ x,
   state[i * 3] = cur;
   state[i * 3 + 1] = s0;
   state[i * 3 + 2] = s1;
-}
-
-__global__ void DynamicSconvParKernel(const float* __restrict__ src,
-                                      const float* __restrict__ state,
-                                      const float* __restrict__ taps,
-                                      const float* __restrict__ delta,
-                                      float* __restrict__ out,
-                                      std::uint32_t n_tokens, std::uint32_t dim,
-                                      std::uint32_t head_dim, float norm) {
-  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  const std::uint32_t t = blockIdx.y;
-  if (i >= dim || t >= n_tokens) return;
-  const std::uint32_t head = i / head_dim;
-  const float* dl =
-      delta + (static_cast<std::size_t>(t) * (dim / head_dim) + head) * 4;
-  const float* tp = taps + static_cast<std::size_t>(i) * 4;
-  const float cur = src[static_cast<std::size_t>(t) * dim + i];
-  const float x1 = (t >= 1U) ? src[static_cast<std::size_t>(t - 1U) * dim + i] : state[i * 3];
-  const float x2 = (t >= 2U) ? src[static_cast<std::size_t>(t - 2U) * dim + i] : state[i * 3 + (1U - t)];
-  const float x3 = (t >= 3U) ? src[static_cast<std::size_t>(t - 3U) * dim + i] : state[i * 3 + (2U - t)];
-  const float conv = (tp[3] + dl[0]) * cur + (tp[2] + dl[1]) * x1 +
-                     (tp[1] + dl[2]) * x2 + (tp[0] + dl[3]) * x3;
-  out[static_cast<std::size_t>(t) * dim + i] = (conv + cur) * norm;
 }
 
 __global__ void UpdateSconvStateKernel(const float* __restrict__ src,
@@ -488,29 +542,31 @@ __global__ void RmsNormRowsKernel(const float* x, float* out,
 }
 
 // rel layout per token: [n_heads x 16]; clip layout: [n_heads x 16]
-// (head-major, matching TensorRef [rows=heads, cols=16]).
+// (head-major, matching TensorRef [rows=heads, cols=16]). One thread per head.
 __global__ void RelClipTauKernel(float* r, const float* clip, const float* tau,
-                                 std::uint32_t n_heads, float clip_val) {
-  const std::uint32_t tok = blockIdx.x;
-  const std::uint32_t head = blockIdx.y;
-  float* row = r + (static_cast<std::size_t>(tok) * n_heads + head) * 16;
-  const float* cl = clip + static_cast<std::size_t>(head) * 16;
-  for (std::uint32_t e = threadIdx.x; e < 16; e += blockDim.x) {
-    row[e] *= cl[e];
+                                 std::uint32_t rows, std::uint32_t n_heads,
+                                 float clip_val) {
+  const std::uint32_t row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows)
+    return;
+  float4* v = reinterpret_cast<float4*>(r) + static_cast<std::size_t>(row) * 4U;
+  const float4* cl =
+      reinterpret_cast<const float4*>(clip) + (row % n_heads) * 4U;
+  float4 x[4];
+  float total = 0.0F;
+#pragma unroll
+  for (std::uint32_t i = 0; i < 4U; ++i) {
+    const float4 a = v[i];
+    const float4 c = cl[i];
+    x[i] = make_float4(a.x * c.x, a.y * c.y, a.z * c.z, a.w * c.w);
+    total += Dot4(x[i], x[i]);
   }
-  __syncthreads();
-  float sum = 0.0F;
-  for (std::uint32_t e = threadIdx.x; e < 16; e += blockDim.x) {
-    sum += row[e] * row[e];
-  }
-  const float total = BlockHiddenSum(sum);
-  float f = tau[tok];
-  if (total > clip_val * clip_val) {
+  float f = tau[row / n_heads];
+  if (total > clip_val * clip_val)
     f *= clip_val / sqrtf(total);
-  }
-  for (std::uint32_t e = threadIdx.x; e < 16; e += blockDim.x) {
-    row[e] *= f;
-  }
+#pragma unroll
+  for (std::uint32_t i = 0; i < 4U; ++i)
+    v[i] = make_float4(x[i].x * f, x[i].y * f, x[i].z * f, x[i].w * f);
 }
 
 // Fused causal attention with per-token sinks and relative-bias gather.
@@ -1705,11 +1761,11 @@ __global__ void ScatterAddWeightedKernel(const float* x, const float* weights,
 // stay in registers, so norms, dots and the mix share a single read. `push`
 // also appends the extra state to the bank.
 constexpr std::uint32_t kMaxResStates = 5;
-template<std::uint32_t kStates, std::uint32_t kOuts>
+template<std::uint32_t kStates, std::uint32_t kOuts, typename Out>
 __global__ void __launch_bounds__(256)
     ResAttnMixKernel(float* bank, std::uint32_t n_bank,
                      std::uint32_t bank_stride, const float* extra, bool push,
-                     const float* query, float* out0, float* out1, float* out2,
+                     const float* query, Out* out0, Out* out1, Out* out2,
                      std::uint32_t hidden, float scale, float eps) {
   constexpr std::uint32_t kSums = kStates * (1U + kOuts);
   __shared__ float s_part[8][kSums];
@@ -1764,7 +1820,7 @@ __global__ void __launch_bounds__(256)
     for (std::uint32_t k = 0; k < 8U; ++k)
       part[e] += s_part[k][e];
   }
-  float* const outs[3] = {out0, out1, out2};
+  Out* const outs[3] = {out0, out1, out2};
 #pragma unroll
   for (std::uint32_t o = 0; o < kOuts; ++o) {
     float w[kStates];
@@ -1803,12 +1859,12 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-template<std::uint32_t kStates>
+template<std::uint32_t kStates, typename Out>
 void LaunchResAttnMix(std::uint32_t n_states, std::uint32_t n_tokens,
                       float* bank, std::uint32_t n_bank, std::uint32_t stride,
                       const float* extra, bool push, const float* query,
-                      float* out0, float* out1, float* out2,
-                      std::uint32_t hidden, float scale, hipStream_t stream) {
+                      Out* out0, Out* out1, Out* out2, std::uint32_t hidden,
+                      float scale, hipStream_t stream) {
   if constexpr (kStates < kMaxResStates) {
     if (n_states != kStates)
       return LaunchResAttnMix<kStates + 1U>(n_states, n_tokens, bank, n_bank,
@@ -1816,13 +1872,13 @@ void LaunchResAttnMix(std::uint32_t n_states, std::uint32_t n_tokens,
                                             out1, out2, hidden, scale, stream);
   }
   if (out1 != nullptr)
-    hipLaunchKernelGGL((ResAttnMixKernel<kStates, 3U>), dim3(n_tokens),
+    hipLaunchKernelGGL((ResAttnMixKernel<kStates, 3U, Out>), dim3(n_tokens),
                        dim3(256), 0, stream, bank, n_bank, stride, extra, push,
                        query, out0, out1, out2, hidden, scale, 1e-6F);
   else
-    hipLaunchKernelGGL((ResAttnMixKernel<kStates, 1U>), dim3(n_tokens),
+    hipLaunchKernelGGL((ResAttnMixKernel<kStates, 1U, Out>), dim3(n_tokens),
                        dim3(256), 0, stream, bank, n_bank, stride, extra, push,
-                       query, out0, nullptr, nullptr, hidden, scale, 1e-6F);
+                       query, out0, out1, out2, hidden, scale, 1e-6F);
 }
 
 // Multi-query attention over a small state bank (message / residual paths).
@@ -1935,10 +1991,18 @@ __global__ void MultiQueryResAttnDirectKernel(
   }
 }
 
+__device__ __forceinline__ float Widen(float v) {
+  return v;
+}
+__device__ __forceinline__ float Widen(__half v) {
+  return __half2float(v);
+}
+
+template<typename Row>
 __global__ void __launch_bounds__(256) FuseGateProjApplyWmmaPrefillKernel(
-    const float* __restrict__ h, const float* __restrict__ msg,
+    const Row* __restrict__ h, const Row* __restrict__ msg,
     const float* __restrict__ g64, const __half* __restrict__ forget_w,
-    const __half* __restrict__ gain_w, float* __restrict__ out,
+    const __half* __restrict__ gain_w, Row* __restrict__ out,
     std::uint32_t n_tokens, std::uint32_t hidden) {
   __shared__ __half s_g[32][72];
   __shared__ __half s_fw[64][72];
@@ -2010,7 +2074,12 @@ __global__ void __launch_bounds__(256) FuseGateProjApplyWmmaPrefillKernel(
       const std::uint32_t tok = tok_base + wt * 16U + static_cast<std::uint32_t>(e) * 2U + half_id;
       if (tok < n_tokens) {
         const std::size_t off = static_cast<std::size_t>(tok) * hidden + hi;
-        out[off] = (1.0F - tanhf(fg_acc[e])) * h[off] + tanhf(mg_acc[e]) * msg[off];
+        const float v = (1.0F - tanhf(fg_acc[e])) * Widen(h[off]) +
+                        tanhf(mg_acc[e]) * Widen(msg[off]);
+        if constexpr (std::is_same_v<Row, __half>)
+          out[off] = __float2half(v);
+        else
+          out[off] = v;
       }
     }
   }
@@ -2209,13 +2278,13 @@ __global__ void FuseGateProjApplyKernel(
 
 // Register-cached float4 fast path for MultiQueryResAttn4 (n_states == 2,
 // 1 global read per state, 1 barrier total instead of 20 barriers).
+template<typename Out>
 __global__ void __launch_bounds__(256) MultiQueryResAttn4S2Kernel(
     const float* __restrict__ states, std::uint32_t state_stride,
     const float* __restrict__ q0, const float* __restrict__ q1,
     const float* __restrict__ q2, const float* __restrict__ q3,
-    float* __restrict__ out0, float* __restrict__ out1,
-    float* __restrict__ out2, float* __restrict__ out3, std::uint32_t hidden,
-    float scale, float eps) {
+    Out* __restrict__ out0, Out* __restrict__ out1, Out* __restrict__ out2,
+    Out* __restrict__ out3, std::uint32_t hidden, float scale, float eps) {
   constexpr std::uint32_t kSums = 10U;  // ss0, ss1, d[0..3][0..1]
   __shared__ float s_part[8][kSums];
   const std::size_t tok = blockIdx.x;
@@ -2275,7 +2344,7 @@ __global__ void __launch_bounds__(256) MultiQueryResAttn4S2Kernel(
   }
   const float inv0 = rsqrtf(part[0] / static_cast<float>(hidden) + eps);
   const float inv1 = rsqrtf(part[1] / static_cast<float>(hidden) + eps);
-  float* const outs[4] = {out0, out1, out2, out3};
+  Out* const outs[4] = {out0, out1, out2, out3};
 #pragma unroll
   for (std::uint32_t q = 0; q < 4U; ++q) {
     const float s0 = part[2U + q * 2U] * inv0 * scale;
@@ -2481,13 +2550,11 @@ __global__ void __launch_bounds__(256) FusedPairNormDownKernel(
   }
 }
 
-template<typename Out>
-__global__ void PairNormConcatKernel(const float* h, const float* msg,
-                                     Out* pair, std::uint32_t hidden,
-                                     float eps) {
+template<typename In, typename Out>
+__global__ void PairNormConcatKernel(const In* h, const In* msg, Out* pair,
+                                     std::uint32_t hidden, float eps) {
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * hidden;
-  const float4* src[2] = {reinterpret_cast<const float4*>(h + base),
-                          reinterpret_cast<const float4*>(msg + base)};
+  const In* src[2] = {h + base, msg + base};
 #pragma unroll
   for (std::uint32_t side = 0; side < 2U; ++side) {
     float4 v[kRowQuads];
@@ -2495,8 +2562,8 @@ __global__ void PairNormConcatKernel(const float* h, const float* msg,
 #pragma unroll
     for (std::uint32_t j = 0; j < kRowQuads; ++j) {
       const std::uint32_t i = threadIdx.x + j * 256U;
-      v[j] =
-          i < hidden / 4U ? src[side][i] : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+      v[j] = i < hidden / 4U ? LoadQuad(src[side], i)
+                             : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
       sum += Dot4(v[j], v[j]);
     }
     const float inv =
@@ -2549,15 +2616,15 @@ __global__ void SnapPushKernel(const float* h, float* bank,
   }
 }
 
-// Packs `slots` consecutive bank rows per token into a dense bank.
+// Copies one bank slot into rows `dst_stride` apart.
 __global__ void SnapSliceKernel(const float* bank, std::uint32_t stride,
                                 std::uint32_t slot, float* dst,
-                                std::uint32_t width) {
+                                std::uint32_t dst_stride, std::uint32_t width) {
   const std::size_t tok = blockIdx.x;
   const float4* src = reinterpret_cast<const float4*>(
       bank + tok * stride + static_cast<std::size_t>(slot) * width);
   for (std::uint32_t i = threadIdx.x; i < width / 4U; i += blockDim.x)
-    reinterpret_cast<float4*>(dst + 2U * tok * width)[i] = src[i];
+    reinterpret_cast<float4*>(dst + tok * dst_stride)[i] = src[i];
 }
 
 }  // namespace
@@ -2565,14 +2632,18 @@ __global__ void SnapSliceKernel(const float* bank, std::uint32_t stride,
 
 const char* KernelsVersion() { return "inkling-fwd-v2-sconv1t"; }
 
+bool HalfRowsSupported(std::uint32_t hidden) {
+  return hidden != 0U && hidden % 64U == 0U && hidden <= kMaxRowHidden;
+}
+
 void RmsNormGamma(const float* x, const float* weight, float* out,
                   std::uint32_t n_tokens, std::uint32_t hidden, float eps,
                   hipStream_t stream) {
   if (n_tokens == 0 || x == nullptr || out == nullptr) return;
   if (hidden % 4U != 0U || hidden > kMaxRowHidden)
     return;
-  hipLaunchKernelGGL((RmsNormGammaKernel<float>), dim3(n_tokens), dim3(256), 0,
-                     stream, x, weight, out, hidden, eps);
+  hipLaunchKernelGGL((RmsNormGammaKernel<float, float>), dim3(n_tokens),
+                     dim3(256), 0, stream, x, weight, out, hidden, eps);
 }
 
 void RmsNormGamma(const float* x, const float* weight, __half* out,
@@ -2582,8 +2653,17 @@ void RmsNormGamma(const float* x, const float* weight, __half* out,
     return;
   if (hidden % 4U != 0U || hidden > kMaxRowHidden)
     return;
-  hipLaunchKernelGGL((RmsNormGammaKernel<__half>), dim3(n_tokens), dim3(256), 0,
-                     stream, x, weight, out, hidden, eps);
+  hipLaunchKernelGGL((RmsNormGammaKernel<float, __half>), dim3(n_tokens),
+                     dim3(256), 0, stream, x, weight, out, hidden, eps);
+}
+
+void RmsNormGamma(const __half* x, const float* weight, __half* out,
+                  std::uint32_t n_tokens, std::uint32_t hidden, float eps,
+                  hipStream_t stream) {
+  if (n_tokens == 0 || !HalfRowsSupported(hidden))
+    return;
+  hipLaunchKernelGGL((RmsNormGammaKernel<__half, __half>), dim3(n_tokens),
+                     dim3(256), 0, stream, x, weight, out, hidden, eps);
 }
 
 void RmsNormNoGamma(const float* x, float* out, std::uint32_t n_tokens,
@@ -2595,8 +2675,8 @@ void RmsNormNoGamma(const float* x, float* out, std::uint32_t n_tokens,
     return;
   }
   if (hidden % 4U != 0U || hidden > kMaxRowHidden) return;
-  hipLaunchKernelGGL((RmsNormGammaKernel<float>), dim3(n_tokens), dim3(256), 0,
-                     stream, x, nullptr, out, hidden, eps);
+  hipLaunchKernelGGL((RmsNormGammaKernel<float, float>), dim3(n_tokens),
+                     dim3(256), 0, stream, x, nullptr, out, hidden, eps);
 }
 
 void AddResidual(float* a, const float* b, std::size_t count,
@@ -2638,9 +2718,8 @@ void StaticSconvForward(const float* x, float* state, const float* taps,
     src = scratch;
   }
   if (src != out) {
-    hipLaunchKernelGGL(StaticSconvParKernel, dim3(blocks, n_tokens), dim3(256),
-                       0, stream, src, state, taps, out, n_tokens, dim, norm,
-                       accumulate);
+    LaunchSconvRun(src, state, taps, nullptr, out, n_tokens, dim, dim, norm,
+                   accumulate, stream);
     if (pfx_out != nullptr) {
       hipLaunchKernelGGL(SaveSconvPrefixesKernel, dim3(blocks, n_tokens),
                          dim3(256), 0, stream, src, state, pfx_out, pfx_stride,
@@ -2680,9 +2759,8 @@ void DynamicSconvForward(const float* x, float* state, const float* taps,
     src = scratch;
   }
   if (src != out) {
-    hipLaunchKernelGGL(DynamicSconvParKernel, dim3(blocks, n_tokens), dim3(256),
-                       0, stream, src, state, taps, delta, out, n_tokens, dim,
-                       head_dim, norm);
+    LaunchSconvRun(src, state, taps, delta, out, n_tokens, dim, head_dim, norm,
+                   false, stream);
     if (pfx_out != nullptr) {
       hipLaunchKernelGGL(SaveSconvPrefixesKernel, dim3(blocks, n_tokens),
                          dim3(256), 0, stream, src, state, pfx_out, pfx_stride,
@@ -2752,8 +2830,9 @@ void RelClipTau(float* r, const float* clip, const float* tau,
   if (n_tokens == 0 || r == nullptr || clip == nullptr || tau == nullptr) {
     return;
   }
-  hipLaunchKernelGGL(RelClipTauKernel, dim3(n_tokens, n_heads), dim3(32), 0,
-                     stream, r, clip, tau, n_heads, clip_val);
+  const std::uint32_t rows = n_tokens * n_heads;
+  hipLaunchKernelGGL(RelClipTauKernel, dim3((rows + 255U) / 256U), dim3(256), 0,
+                     stream, r, clip, tau, rows, n_heads, clip_val);
 }
 
 void AttentionDecode(const float* q, const __half* k_cache,
@@ -2893,8 +2972,7 @@ void AttentionPrefill(const float* q, const __half* k_cache,
   // Session::Init admits only the geometry this launcher supports.
   (void)fwmma::FlashWmmaPrefillBias(
       {q, sinks, rel, rel_bank, out, n_tokens, start_pos, n_heads, n_kv_heads,
-       head_dim, window, n_tokens > kMaxRingBatch ? 0U : window, rel_extent,
-       scale, stream},
+       head_dim, window, /*ring=*/0U, rel_extent, scale, stream},
       k_cache, v_cache);
 }
 
@@ -2930,12 +3008,12 @@ void SnapPush(const float* h, float* bank, std::uint32_t n_tokens,
 }
 
 void SnapSlice(const float* bank, std::uint32_t stride, std::uint32_t slot,
-               float* dst, std::uint32_t n_tokens, std::uint32_t hidden,
-               hipStream_t stream) {
+               float* dst, std::uint32_t dst_stride, std::uint32_t n_tokens,
+               std::uint32_t hidden, hipStream_t stream) {
   if (n_tokens == 0 || hidden % 4U != 0U)
     return;
   hipLaunchKernelGGL(SnapSliceKernel, dim3(n_tokens), dim3(256), 0, stream,
-                     bank, stride, slot, dst, hidden);
+                     bank, stride, slot, dst, dst_stride, hidden);
 }
 
 void StoreKvF16(const float* k_in, const float* v_in, __half* k_cache,
@@ -3027,14 +3105,26 @@ void MultiQueryResAttn4(const float* states, std::uint32_t n_states,
                         float scale, hipStream_t stream) {
   if (n_tokens == 0 || n_states == 0 || n_states > 16U) return;
   if (n_states == 2U && (hidden % 4U) == 0U && hidden <= kMaxRowHidden) {
-    hipLaunchKernelGGL(MultiQueryResAttn4S2Kernel, dim3(n_tokens), dim3(256), 0,
-                       stream, states, state_stride, q0, q1, q2, q3, out0, out1,
-                       out2, out3, hidden, scale, 1e-6F);
+    hipLaunchKernelGGL(MultiQueryResAttn4S2Kernel<float>, dim3(n_tokens),
+                       dim3(256), 0, stream, states, state_stride, q0, q1, q2,
+                       q3, out0, out1, out2, out3, hidden, scale, 1e-6F);
     return;
   }
   hipLaunchKernelGGL(MultiQueryResAttn4Kernel, dim3(n_tokens), dim3(256), 0,
                      stream, states, n_states, state_stride, q0, q1, q2, q3,
                      out0, out1, out2, out3, hidden, scale);
+}
+
+void MultiQueryResAttn4(const float* states, std::uint32_t state_stride,
+                        const float* q0, const float* q1, const float* q2,
+                        const float* q3, __half* out0, __half* out1,
+                        __half* out2, __half* out3, std::uint32_t n_tokens,
+                        std::uint32_t hidden, float scale, hipStream_t stream) {
+  if (n_tokens == 0 || !HalfRowsSupported(hidden))
+    return;
+  hipLaunchKernelGGL(MultiQueryResAttn4S2Kernel<__half>, dim3(n_tokens),
+                     dim3(256), 0, stream, states, state_stride, q0, q1, q2, q3,
+                     out0, out1, out2, out3, hidden, scale, 1e-6F);
 }
 
 void MultiQueryResAttnDirect(const float* bank, std::uint32_t n_bank,
@@ -3069,6 +3159,21 @@ void MultiQueryResAttnDirect(const float* bank, std::uint32_t n_bank,
       1e-6F);
 }
 
+void MultiQueryResAttnDirect(const float* bank, std::uint32_t n_bank,
+                             std::uint32_t bank_stride,
+                             const float* extra_state, bool push_extra_to_bank,
+                             const float* queries, __half* out0, __half* out1,
+                             __half* out2, std::uint32_t n_tokens,
+                             std::uint32_t hidden, float scale,
+                             hipStream_t stream) {
+  if (n_tokens == 0 || n_bank == 0 || n_bank >= kMaxResStates ||
+      !HalfRowsSupported(hidden))
+    return;
+  LaunchResAttnMix<1U>(n_bank + 1U, n_tokens, const_cast<float*>(bank), n_bank,
+                       bank_stride, extra_state, push_extra_to_bank, queries,
+                       out0, out1, out2, hidden, scale, stream);
+}
+
 void MultiQueryResAttn(const float* states, std::uint32_t n_states,
                        std::uint32_t state_stride, const float* queries,
                        std::uint32_t n_queries, float* out,
@@ -3079,13 +3184,25 @@ void MultiQueryResAttn(const float* states, std::uint32_t n_states,
                           hidden, scale, stream);
 }
 
+void FuseGateProjApply(const __half* h, const __half* msg, const float* g64,
+                       const __half* forget_w, const __half* gain_w,
+                       __half* out, std::uint32_t n_tokens,
+                       std::uint32_t hidden, hipStream_t stream) {
+  if (n_tokens == 0 || !HalfRowsSupported(hidden))
+    return;
+  hipLaunchKernelGGL(FuseGateProjApplyWmmaPrefillKernel<__half>,
+                     dim3(hidden / 64U, (n_tokens + 31U) / 32U), dim3(256), 0,
+                     stream, h, msg, g64, forget_w, gain_w, out, n_tokens,
+                     hidden);
+}
+
 void FuseGateProjApply(const float* h, const float* msg, const float* g64,
                        const __half* forget_w, const __half* gain_w, float* out,
                        std::uint32_t n_tokens, std::uint32_t hidden,
                        std::uint32_t rank, hipStream_t stream) {
   if (n_tokens == 0 || hidden == 0 || rank == 0 || rank > 64U) return;
   if (rank == 64U && n_tokens > 8U) {
-    hipLaunchKernelGGL(FuseGateProjApplyWmmaPrefillKernel,
+    hipLaunchKernelGGL(FuseGateProjApplyWmmaPrefillKernel<float>,
                        dim3((hidden + 63U) / 64U, (n_tokens + 31U) / 32U),
                        dim3(256), 0, stream, h, msg, g64, forget_w, gain_w, out,
                        n_tokens, hidden);
@@ -3126,6 +3243,15 @@ void FusedPairNormDown(const float* h, const float* msg, const __half* down_w,
                      0, stream, h, msg, down_w, out, hs, eps);
 }
 
+void PairNormConcat(const __half* h, const __half* msg, __half* pair,
+                    std::uint32_t n_tokens, std::uint32_t hidden, float eps,
+                    hipStream_t stream) {
+  if (n_tokens == 0 || !HalfRowsSupported(hidden))
+    return;
+  hipLaunchKernelGGL((PairNormConcatKernel<__half, __half>), dim3(n_tokens),
+                     dim3(256), 0, stream, h, msg, pair, hidden, eps);
+}
+
 void PairNormConcat(const float* h, const float* msg, float* pair,
                     __half* pair16, std::uint32_t n_tokens,
                     std::uint32_t hidden, float eps, hipStream_t stream) {
@@ -3134,11 +3260,11 @@ void PairNormConcat(const float* h, const float* msg, float* pair,
   if (hidden % 4U != 0U || hidden > kMaxRowHidden)
     return;
   if (pair16 != nullptr)
-    hipLaunchKernelGGL((PairNormConcatKernel<__half>), dim3(n_tokens),
+    hipLaunchKernelGGL((PairNormConcatKernel<float, __half>), dim3(n_tokens),
                        dim3(256), 0, stream, h, msg, pair16, hidden, eps);
   else
-    hipLaunchKernelGGL((PairNormConcatKernel<float>), dim3(n_tokens), dim3(256),
-                       0, stream, h, msg, pair, hidden, eps);
+    hipLaunchKernelGGL((PairNormConcatKernel<float, float>), dim3(n_tokens),
+                       dim3(256), 0, stream, h, msg, pair, hidden, eps);
 }
 
 void BuildRoutedTiles(const std::uint32_t* counts, std::uint32_t n_experts,
@@ -4024,8 +4150,7 @@ static void AttentionPrefillQ8Impl(
   if (n_tokens > 8U || splitk_scratch == nullptr) {
     (void)fwmma::FlashWmmaPrefillBias(
         {q, sinks, rel, rel_bank, out, n_tokens, start_pos, n_heads, n_kv_heads,
-         head_dim, window, n_tokens > kMaxRingBatch ? 0U : window, rel_extent,
-         scale, stream},
+         head_dim, window, /*ring=*/0U, rel_extent, scale, stream},
         k_cache, v_cache);
     return;
   }

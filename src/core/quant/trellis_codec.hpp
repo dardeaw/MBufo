@@ -99,6 +99,30 @@ struct TrellisExpertView {
   }
 };
 
+/// Device-visible staging of one MoE visit split between GPU and NPU. "Hot"
+/// rows run on the NPU, "cold" rows stay on the routed GPU kernels. Positions
+/// index the compacted expert buckets; -1 marks padding.
+struct TrellisHotRows {
+  std::uint32_t rows{0};
+  std::uint32_t cold_rows{0};
+  std::uint32_t dn_stride{0};                   // padded down-projection K
+  const std::int32_t* positions{nullptr};       // [rows]
+  const std::int32_t* experts{nullptr};         // [rows]
+  const std::int32_t* cold_positions{nullptr};  // [cold_rows]
+  // Cold outputs, F16, follow the hot rows in the output staging. Both phases
+  // write `cold_out`; `cold_row` maps a bucket position to its row there.
+  const std::int32_t* cold_row{nullptr};
+  std::uint16_t* cold_out{nullptr};          // [rows + cold_rows, hidden]
+  const std::uint32_t* gpu_counts{nullptr};  // [experts] rows left on GPU
+  std::int32_t* slot_row{nullptr};           // [slots] output row
+  std::int8_t* gu_in{nullptr};               // [rows, hidden]
+  float* gu_scale{nullptr};                  // [rows]
+  const std::uint16_t* gu_out{nullptr};      // [rows, 2*ff] bf16
+  std::int8_t* dn_in{nullptr};               // [rows, dn_stride]
+  float* dn_scale{nullptr};                  // [rows]
+  const std::uint16_t* dn_out{nullptr};      // [rows, hidden] bf16
+};
+
 }  // namespace mbufo::core::quant::trellis
 
 #endif  // MBUFO_CORE_QUANT_TRELLIS_CODEC_HPP_

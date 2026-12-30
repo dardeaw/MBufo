@@ -67,7 +67,7 @@ struct Case {
   bool linear = false;  // windowed, but KV rows stored without wrapping
 };
 
-bool Check(const Case& c, int mode) {
+bool Check(const Case& c, int mode, bool with_sinks = true) {
   std::mt19937 rng(c.n * 31 + c.start * 7 + c.window + mode);
   std::normal_distribution<float> normal(0.0F, 1.0F);
   auto random = [&](std::size_t count) {
@@ -90,9 +90,14 @@ bool Check(const Case& c, int mode) {
   float* d_rel = Upload(rel);
   float* d_bank = Upload(bank);
   float* d_out = Upload(std::vector<float>(q.size(), -7.0F));
-  const fw::BiasPrefillInput in{d_q,      d_sinks, d_rel,   d_bank,   d_out,
-                                c.n,      c.start, kHeads,  kKvHeads, kDim,
-                                c.window, ring,    kExtent, kScale,   nullptr};
+  const fw::BiasPrefillInput in{d_q,      with_sinks ? d_sinks : nullptr,
+                                d_rel,    d_bank,
+                                d_out,    c.n,
+                                c.start,  kHeads,
+                                kKvHeads, kDim,
+                                c.window, ring,
+                                kExtent,  kScale,
+                                nullptr};
   void *d_k = nullptr, *d_v = nullptr;
   bool launched = false;
   if (mode == 0) {
@@ -148,7 +153,7 @@ bool Check(const Case& c, int mode) {
       const float* qr = &q[(std::size_t{t} * kHeads + h) * kDim];
       const float* rr = &rel[(std::size_t{t} * kHeads + h) * kRank];
       std::vector<double> score(qp - lo + 1);
-      double top = sinks[std::size_t{t} * kHeads + h];
+      double top = with_sinks ? sinks[std::size_t{t} * kHeads + h] : -INFINITY;
       for (std::uint32_t p = lo; p <= qp; ++p) {
         const float* kr =
             &k[(std::size_t{ring != 0 ? p % ring : p} * kKvHeads + h / 3) *
@@ -163,7 +168,8 @@ bool Check(const Case& c, int mode) {
         score[p - lo] = s;
         top = std::max(top, s);
       }
-      double sum = std::exp(sinks[std::size_t{t} * kHeads + h] - top);
+      double sum =
+          with_sinks ? std::exp(sinks[std::size_t{t} * kHeads + h] - top) : 0.0;
       std::vector<double> acc(kDim, 0.0);
       for (std::uint32_t p = lo; p <= qp; ++p) {
         const double w = std::exp(score[p - lo] - top);
@@ -202,6 +208,8 @@ int main() {
         Case{700, 256, 256, true}, Case{300, 101, 256, true}})
     for (int mode = 0; mode < 3; ++mode)
       ok = Check(c, mode) && ok;
+  for (int mode = 0; mode < 3; ++mode)
+    ok = Check(Case{17, 0, 0}, mode, false) && ok;
   fw::BiasPrefillInput bad{};
   bad.n_tokens = 1;
   bad.heads = 4;

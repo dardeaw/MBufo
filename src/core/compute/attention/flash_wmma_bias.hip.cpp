@@ -16,6 +16,17 @@ __device__ __forceinline__ std::uint32_t RingSlot(std::uint32_t ring,
 struct F16RingKv {
   F16DenseKv rows;
   std::uint32_t ring;
+  using Raw = uint4;
+  __device__ __forceinline__ uint4 RawK(std::uint32_t slot, std::uint32_t h,
+                                        std::uint32_t c8) const {
+    return rows.RawK(slot, h, c8);
+  }
+  __device__ __forceinline__ uint4 RawV(std::uint32_t slot, std::uint32_t h,
+                                        std::uint32_t c8) const {
+    return rows.RawV(slot, h, c8);
+  }
+  static __device__ __forceinline__ uint4 UnpackK(uint4 raw) { return raw; }
+  static __device__ __forceinline__ uint4 UnpackV(uint4 raw) { return raw; }
   __device__ __forceinline__ std::uint32_t Base(std::uint32_t key) const {
     return RingSlot(ring, key);
   }
@@ -56,8 +67,73 @@ __device__ __forceinline__ uint4 Dequant8(const std::uint8_t* row,
                     PackHalves(x[4], x[5]), PackHalves(x[6], x[7]));
 }
 
+/// The bytes behind Dequant8, still encoded: fetched early, decoded late.
+struct BlockedRaw {
+  std::uint32_t lo, hi, scale;
+};
+template<typename Codec>
+__device__ __forceinline__ BlockedRaw LoadRaw8(const std::uint8_t* row,
+                                               std::uint32_t c8) {
+  const std::uint8_t* block = row + (c8 / 32u) * Codec::kBlockBytes;
+  const std::uint32_t off = c8 % 32u;
+  BlockedRaw raw{};
+  raw.scale = *reinterpret_cast<const std::uint16_t*>(
+      block + Codec::kBlockBytes - 2u);
+  if constexpr (std::is_same_v<Codec, blocked_kv::KvCodecQ4>) {
+    const auto* p = reinterpret_cast<const std::uint16_t*>(block + off / 2u);
+    raw.lo = p[0] | (static_cast<std::uint32_t>(p[1]) << 16);
+  } else {
+    const auto* p = reinterpret_cast<const std::uint16_t*>(block + off);
+    raw.lo = p[0] | (static_cast<std::uint32_t>(p[1]) << 16);
+    raw.hi = p[2] | (static_cast<std::uint32_t>(p[3]) << 16);
+  }
+  return raw;
+}
+template<typename Codec>
+__device__ __forceinline__ uint4 Decode8(BlockedRaw raw) {
+  // One block's worth of layout: eight elements, then the scale.
+  const float scale =
+      blocked_kv::LoadScaleF16(reinterpret_cast<const std::uint8_t*>(&raw.scale));
+  float x[8];
+#pragma unroll
+  for (std::uint32_t e = 0; e < 8; ++e) {
+    if constexpr (std::is_same_v<Codec, blocked_kv::KvCodecQ4>) {
+      x[e] = static_cast<float>(
+                 Codec::DecodeNibble((raw.lo >> (4u * e)) & 0xFu)) *
+             scale;
+    } else {
+      const std::uint32_t word = e < 4u ? raw.lo : raw.hi;
+      x[e] = Codec::Decode(static_cast<typename Codec::Elem>(
+                 (word >> (8u * (e & 3u))) & 0xFFu)) *
+             scale;
+    }
+  }
+  return make_uint4(PackHalves(x[0], x[1]), PackHalves(x[2], x[3]),
+                    PackHalves(x[4], x[5]), PackHalves(x[6], x[7]));
+}
 template<typename KCodec, typename VCodec>
 struct BlockedRingKv {
+  using Raw = BlockedRaw;
+  __device__ __forceinline__ Raw RawK(std::uint32_t slot, std::uint32_t h,
+                                      std::uint32_t c8) const {
+    return LoadRaw8<KCodec>(
+        k.data + static_cast<std::size_t>(slot) * k.row_stride +
+            static_cast<std::size_t>(h) * k.head_stride,
+        c8);
+  }
+  __device__ __forceinline__ Raw RawV(std::uint32_t slot, std::uint32_t h,
+                                      std::uint32_t c8) const {
+    return LoadRaw8<VCodec>(
+        v.data + static_cast<std::size_t>(slot) * v.row_stride +
+            static_cast<std::size_t>(h) * v.head_stride,
+        c8);
+  }
+  static __device__ __forceinline__ uint4 UnpackK(Raw raw) {
+    return Decode8<KCodec>(raw);
+  }
+  static __device__ __forceinline__ uint4 UnpackV(Raw raw) {
+    return Decode8<VCodec>(raw);
+  }
   blocked_kv::BlockedKvView<KCodec> k;
   blocked_kv::BlockedKvView<VCodec> v;
   std::uint32_t ring;
@@ -100,7 +176,7 @@ bool Run(const BiasPrefillInput& in, const Kv& kv) {
   // With three heads per block, wide query tiles win as soon as the second half
   // holds any query: the KV tile read is shared by twice as many rows.
   if (in.n_tokens > 32)
-    LaunchBias<4>(in, kv);
+    LaunchBias<5>(in, kv);
   else
     LaunchBias<2>(in, kv);
   return true;

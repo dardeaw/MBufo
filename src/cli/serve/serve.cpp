@@ -46,6 +46,7 @@
 #include "src/cli/serve/companion_defaults.hpp"
 #include "src/cli/serve/kv_defaults.hpp"
 #include "src/cli/serve/logging.hpp"
+#include "src/cli/serve/memory_estimate.hpp"
 #include "src/cli/serve/model_admin_api.hpp"
 #include "src/cli/serve/npu_vision_service.hpp"
 #include "src/cli/serve/model_registry.hpp"
@@ -53,6 +54,7 @@
 #include "src/cli/serve/npu_sidecar_proxy.hpp"
 #include "src/cli/serve/sampling_request.hpp"
 #include "src/core/diagnostics/gpu_queues.h"
+#include "src/core/platform/device_memory.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime_api.h>
@@ -1939,7 +1941,7 @@ int RunServe(std::span<const char* const> args) {
                     : dm.kv_cache_quant;
             startup_kv_overridden = true;
           }
-          startup_device = (dm.device == "npu") ? "npu" : "gpu";
+          startup_device = server::NormalizeComputeDevice(dm.device);
           startup_npu_quant = (startup_device == "npu") ? dm.npu_quant : "";
           speculative_backend = dm.speculative;
           if (speculative_backend == "mtp") {
@@ -2352,7 +2354,13 @@ int RunServe(std::span<const char* const> args) {
     // Free-memory probe for the load gate + LRU eviction. Combine
     // hipMemGetInfo with /proc/meminfo MemAvailable so unified-memory APUs
     // (Strix Halo) accurately reflect host+GTT memory pressure.
+    // Windows: what the OS still lets this process commit.
     admin_probe = []() -> std::optional<std::size_t> {
+      if (const auto device = platform::QueryDeviceMemory()) {
+        return static_cast<std::size_t>(
+            device->budget_bytes -
+            std::min(device->usage_bytes, device->budget_bytes));
+      }
       std::optional<std::size_t> best;
 #if defined(ENGINE_ENABLE_HIP)
       std::size_t free_bytes = 0, total_bytes = 0;
@@ -2410,7 +2418,10 @@ int RunServe(std::span<const char* const> args) {
                           // VRAM/RAM.
       }
       admin =
-          std::make_shared<server::ModelAdminService>(registry, admin_loader, admin_probe);
+          std::make_shared<server::ModelAdminService>(
+              registry, admin_loader, admin_probe, platform::QueryDeviceMemory,
+              server::admin_ops::ActiveConfigPath().parent_path() /
+                  "observed_memory.json");
       {
         // M6 status plane: NPU descriptors only, no weights loaded.
         auto npu_reg_llm =
@@ -2457,7 +2468,7 @@ int RunServe(std::span<const char* const> args) {
                                  ? std::string(server::kDefaultKvQuant)
                                  : extra.kv_cache_quant;
         req.kv_cache_quant_supplied = !extra.kv_cache_quant.empty();
-        req.device = (extra.device == "npu") ? "npu" : "gpu";
+        req.device = server::NormalizeComputeDevice(extra.device);
         req.npu_quant = (req.device == "npu") ? extra.npu_quant : "";
         req.speculative = extra.speculative;
         req.draft_model_path = extra.draft_model_path;

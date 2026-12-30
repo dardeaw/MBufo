@@ -108,6 +108,48 @@ core::engine::AttentionGeometry InklingEngineModel::AttentionGeometryInfo() cons
   return DescribeAttentionGeometry(*model_);
 }
 
+core::engine::FusionSpec DescribeFusionSpec(const Model& model) {
+  const auto& cfg = model.weights().config;
+  const std::uint32_t h = cfg.hidden_size;
+  const std::uint32_t q_dim = cfg.num_q_heads * cfg.head_dim;
+  const std::uint32_t kv_dim = cfg.num_kv_heads * cfg.head_dim;
+  const std::uint32_t qkvg_n = 2U * (q_dim + kv_dim);
+  const std::uint32_t layers = cfg.num_layers;
+
+  core::engine::FusionSpec spec;
+  spec.min_tokens = model.fusion_min_tokens();
+  spec.supports_bank = true;
+  spec.supports_split_experts = true;
+  spec.kernel_family = "inkling_proj_group_xrt";
+  const auto add = [&](const char* name, std::uint32_t k, std::uint32_t n,
+                       std::uint32_t members) {
+    spec.groups.push_back({.name = name,
+                           .tokens = 2048,
+                           .k = k,
+                           .n_tile = 1024,
+                           .total_n = n,
+                           .member_count = members,
+                           .layers = layers,
+                           .packed_3bo = true});
+  };
+  add("qkv_gate", h, qkvg_n, 4);
+  add("attn_o", q_dim, h, 1);
+  add("q_gate", h, 2U * q_dim, 2);
+
+  // Int8 weights: global layers pack q and gate only, and the q_gate group of
+  // the looped layers is a view of their qkv_gate weights.
+  std::uint64_t bytes = 0;
+  for (const auto& lw : model.weights().layers) {
+    bytes += static_cast<std::uint64_t>(h) * (lw.is_swa ? 2U * q_dim : qkvg_n);
+    bytes += static_cast<std::uint64_t>(q_dim) * h;
+  }
+  // Two rotating activation (int8) and output (bf16) buffers per group.
+  for (const auto& g : spec.groups)
+    bytes += 2ULL * g.tokens * (g.k + 2ULL * g.total_n);
+  spec.extra_resident_bytes = bytes;
+  return spec;
+}
+
 core::engine::ContinuationDeclaration InklingEngineModel::Continuation() const {
   using core::engine::ContinuationFeature;
   return {ContinuationFeature::No("session does not implement SnapshotCapable"), ContinuationFeature::Yes(), ContinuationFeature::No("no cache::Adapter")};

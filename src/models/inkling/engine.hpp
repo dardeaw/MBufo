@@ -5,9 +5,11 @@
 #include <hip/hip_runtime.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -15,8 +17,10 @@
 #include <vector>
 
 #include "src/core/compute/attention/flash_decode_kernel.hpp"
+#include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/engine/engine_batch.hpp"
+#include "src/core/engine/fusion_contract.hpp"
 #include "src/core/gguf_reader.hpp"
 #include "src/core/image.hpp"
 #include "src/core/sampling.hpp"
@@ -52,6 +56,8 @@ struct ModelOptions {
   std::optional<bool> kv_value_4bit;
   std::string vision_model_path;
   std::string dspark_model_path;
+  // Execution target selected by Admin/CLI ("gpu" or "fusion").
+  std::string device_target = "gpu";
 };
 
 class Session;
@@ -113,8 +119,16 @@ class Model final : public std::enable_shared_from_this<Model>,
     return reader_->GetMetadataString("tokenizer.chat_template");
   }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+  [[nodiscard]] std::uint32_t fusion_min_tokens() const noexcept {
+    return fusion_min_tokens_;
+  }
   [[nodiscard]] bool HasVision() const noexcept { return vision_ != nullptr; }
   [[nodiscard]] bool HasDspark() const noexcept { return dspark_ != nullptr; }
+  /// Chunks that advance together in a fusion prefill (Session::ChunkGroup),
+  /// each with its own layer and expert scratch.
+  static constexpr std::uint32_t kGroupChunks = 2;
+  /// Most tokens one prefill step takes (Session::PrefillStep).
+  [[nodiscard]] std::uint32_t MaxPrefillStep() const noexcept;
   [[nodiscard]] std::uint32_t MaxDraftTokens() const noexcept {
     return dspark_ ? dspark_->MaxDraft() : 0;
   }
@@ -162,6 +176,11 @@ class Model final : public std::enable_shared_from_this<Model>,
   mutable std::vector<RegisteredRegion> registered_regions_;
   std::unique_ptr<VisionEncoder> vision_;
   std::unique_ptr<DsparkModel> dspark_;
+  std::unique_ptr<core::engine::IFusionPrefillBackend> fusion_;
+  std::uint32_t fusion_min_tokens_{1024};
+  // Second set of forward scratch for paired prefill chunks (see
+  // Session::ForwardPair). Set when the NPU serves experts.
+  std::vector<std::unique_ptr<Session>> prefill_lanes_;
   // Shared by every session's joint speculative rounds; allocated by the
   // first one.
   struct JointScratch {
@@ -224,8 +243,70 @@ struct SessionSnapshot {
   }
 };
 
-class Session final {
- public:
+/// Buffers whose contents live within one layer visit. Each chunk of a prefill
+/// group has a set.
+struct LayerScratch {
+  float* d_normed_{nullptr};  // [chunk, h]
+  float* d_fuse_a_{nullptr};  // [chunk, h] (fused stream staging)
+  float* d_fuse_b_{nullptr};  // [chunk, h]
+  float* d_fuse_c_{nullptr};  // [chunk, h]
+  float* d_q_{nullptr};       // [chunk, qdim]
+  float* d_k_{nullptr};       // [chunk, kvdim]
+  float* d_v_{nullptr};       // [chunk, kvdim]
+  float* d_rel_{nullptr};     // [chunk, heads*16]
+  float* d_sink_{nullptr};    // [chunk, heads]
+  float* d_gate_{nullptr};    // [chunk, qdim] (o-gate logits)
+  float* d_attn_out_{nullptr};
+  float* d_attn_splitk_{nullptr};  // [chunk, qdim]
+  float* d_proj_out_{nullptr};     // [chunk, h]
+  float* d_conv_delta_{nullptr};   // [chunk, 32] (dynamic sconv weight proj)
+  float* d_tau_{nullptr};          // [chunk] host-filled LogScale taus
+  __half* d_x16_{nullptr};         // [chunk, max(h, qdim, fused)]
+  __half* d_wdq_{nullptr};         // dequant scratch (max m*k)
+  void* d_preq_{nullptr};          // GemvDecode prequant scratch
+  std::size_t preq_bytes_{0};
+  std::size_t wdq_elems_{0};
+  float* d_moe_out_{nullptr};  // [expert rows (>= chunk), h]
+  float* d_pair_{nullptr};     // [chunk, 2h]
+  float* d_g64_{nullptr};      // [chunk, 64]
+  float* d_fg_{nullptr};       // [chunk, h]
+  float* d_mg_{nullptr};       // [chunk, h]
+  float* d_msg_{nullptr};      // [chunk, h] loop message: query stream
+  float* d_kvmsg_{nullptr};    // [chunk, h] loop message: key stream
+  float* d_msgv_{nullptr};     // [chunk, h] loop message: value stream
+  float* d_msgm_{nullptr};     // [chunk, h] loop message: mlp stream
+  std::uint8_t* d_linear_k_{nullptr};
+  std::uint8_t* d_linear_v_{nullptr};
+};
+
+/// Buffers of one expert batch: its rows, their routing and the outputs.
+struct ExpertScratch {
+  float* d_router_logits_{nullptr};  // [chunk, experts]
+  std::int32_t* d_exp_ids_{nullptr};     // [chunk * topk]
+  float* d_exp_weights_{nullptr};        // [chunk * topk]
+  // MoE per-expert staging (max one chunk of rows per expert).
+  __half* d_expert_in16_{nullptr};  // [expert rows, h]
+  float* d_expert_gu_{nullptr};     // [chunk, fused]
+  float* d_expert_act_{nullptr};    // [chunk, ff]
+  __half* d_expert_act16_{nullptr}; // [chunk, ff]
+  float* d_expert_down_{nullptr};   // [chunk, h]
+  // Trellis activation staging: rotated+int8-quantized vectors and one
+  // scale per 576-weight tile. Sized for [slots, hidden] worst case.
+  std::int8_t* d_trellis_q_{nullptr};
+  float* d_trellis_scale_{nullptr};
+  float* d_trellis_part_{nullptr};  // [slots<=64, tiles<=4, rows] split partials
+  std::uint32_t* d_moe_counts_{nullptr};
+  std::int32_t* d_moe_pad_bounds_{nullptr};
+  std::int32_t* d_moe_cursors_{nullptr};
+  std::int32_t* d_moe_rows_token_{nullptr};
+  std::int32_t* d_moe_rows_slot_{nullptr};
+  std::int32_t* d_moe_tiles_{nullptr};
+  std::uint32_t* d_moe_n_tiles_{nullptr};
+  std::size_t moe_tile_cap_{0};
+};
+
+class Session final : private LayerScratch, private ExpertScratch {
+public:
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
@@ -246,6 +327,9 @@ class Session final {
   [[nodiscard]] bool Forward(std::span<const std::int32_t> tokens,
                              std::uint32_t start_pos,
                              std::string* error_msg = nullptr);
+  /// How many of the `remaining` prompt tokens one Forward call should take:
+  /// one chunk, or two where chunks run in pairs.
+  [[nodiscard]] std::uint32_t PrefillStep(std::uint32_t remaining) const;
   [[nodiscard]] std::span<const float> Logits() const noexcept;
   [[nodiscard]] std::uint32_t Length() const noexcept;
   /// Advance several decode lanes by one token each and optionally extend
@@ -335,6 +419,69 @@ class Session final {
  private:
   explicit Session(std::shared_ptr<Model> model);
   [[nodiscard]] bool Init(std::string* error_msg);
+  // Stream and forward scratch only: a lane that advances other sessions.
+  enum class ScratchRole : std::uint8_t {
+    kSession,  // everything
+    kLane,     // everything a chunk needs: no logits
+  };
+  [[nodiscard]] bool InitScratch(ScratchRole role, std::string* error_msg);
+  [[nodiscard]] std::size_t ScratchBytes() const noexcept;
+  [[nodiscard]] bool AllocDraftTaps(std::string* error_msg);
+  // Consecutive chunks that advance together, each from its own host thread, on
+  // one stream: work queued later sees what was queued before. A layer visit
+  // marks the points the next chunk depends on; a chunk reads KV rows and conv
+  // states only after the one before it wrote them. Each chunk has its own
+  // expert batch, so the NPU serves one chunk's experts while the GPU computes
+  // the other's attention.
+  struct ChunkGroup {
+    enum Stage : std::uint32_t {
+      kKvStored,   // attention launched, KV rows and conv state written
+      kAttnAdded,  // attention output drained, post-attention conv state
+                   // written
+      kMoeAdded,   // post-expert conv state written
+      kStages,
+    };
+    ChunkGroup(Session* session, std::uint32_t chunks, std::uint32_t rows,
+               std::uint32_t visits)
+        : owner(session),
+          count(chunks),
+          chunk_rows(rows),
+          marks(static_cast<std::size_t>(visits) * chunks * kStages, 0) {}
+    void Fail();
+    Session* owner;  // whose state the chunks advance
+    std::uint32_t count;
+    std::uint32_t chunk_rows;  // rows of every chunk but the last
+    std::mutex mu;
+    std::condition_variable changed;
+    std::vector<char> marks;    // [visit][chunk][stage], set once queued
+    std::uint32_t captured{0};  // chunks whose rows the drafter has
+    bool failed{false};
+  };
+  struct ChunkOrder {
+    ChunkGroup* group{nullptr};
+    std::uint32_t index{0};
+    std::uint32_t visit{0};
+    // The only chunk whose logits matter.
+    [[nodiscard]] bool Last() const noexcept {
+      return index + 1U == group->count;
+    }
+  };
+  ChunkOrder* order_{nullptr};  // set while a group runs
+  // Marks a stage of the current visit as queued; waits for one of `chunk`'s.
+  void MarkStage(ChunkGroup::Stage stage);
+  [[nodiscard]] bool AwaitStage(ChunkGroup::Stage stage, std::uint32_t chunk);
+  // Waits for a stage of the chunk `back` places earlier, if there is one.
+  [[nodiscard]] bool AwaitEarlier(ChunkGroup::Stage stage, std::uint32_t back);
+  // Runs `tokens` as a group: the GPU works on one chunk while the NPU serves
+  // the other.
+  [[nodiscard]] bool ForwardGroup(std::span<const std::int32_t> tokens,
+                                  std::uint32_t start_pos,
+                                  std::string* error_msg);
+  [[nodiscard]] bool GroupsChunks(std::uint32_t tokens) const noexcept;
+  [[nodiscard]] bool CaptureDraftContext(const Session& from,
+                                         std::uint32_t start_pos,
+                                         std::uint32_t n,
+                                         std::string* error_msg);
   // One prefill/decode chunk; layers 0-5 run once, loop-core layers 6-17 run
   // three passes with message fusion on passes 2/3, layers 18-23 run once.
   [[nodiscard]] bool ForwardChunk(std::span<const std::int32_t> tokens,
@@ -344,6 +491,14 @@ class Session final {
   [[nodiscard]] bool ForwardWithAllLogits(
       std::span<const std::int32_t> tokens, std::uint32_t start_pos,
       std::vector<std::int32_t>* out_argmax, std::string* error_msg);
+  // A verify pass writes its rows over the oldest rows of the full KV rings.
+  // Those come back into the window when proposals are rejected, so a round
+  // keeps them; RestoreSconvPrefix puts back the ones it did not commit.
+  [[nodiscard]] bool KeepRingRows(std::uint32_t pos, std::uint32_t n,
+                                  hipStream_t stream, std::string* error_msg);
+  [[nodiscard]] bool CopyRingRows(std::uint32_t first, std::uint32_t last,
+                                  bool restore, hipStream_t stream,
+                                  std::string* error_msg);
   [[nodiscard]] bool RestoreSconvPrefix(std::uint32_t prefix_idx,
                                         std::string* error_msg);
   bool save_sconv_prefixes_{false};
@@ -381,6 +536,36 @@ class Session final {
                                 float* snap_bank, std::uint32_t snap_stride,
                                 std::uint32_t* snap_count,
                                 std::string* error_msg);
+  // Split-layer state carried from ForwardLayerFront to ForwardLayerBack.
+  struct LayerSplitCtx {
+    bool split_qkv_mix{false};
+    bool wide{false};
+    bool projected{true};
+    bool qin_prequantized{false};
+    bool qin_f16_ready{false};
+    bool multi_gate_rel_done{false};
+    const float* q_in{nullptr};
+    std::chrono::steady_clock::time_point prof_lt{};
+    // Deferred NPU slice jobs submitted during the front half (bank mode).
+    core::compute::gemm::SliceBankCtx bank;
+    bool gate_projected{false};    // bank mode: gate slice submitted in front
+    bool fusion_qkvg_done{false};  // fusion mode: qkv+gate ran on NPU
+    bool fusion_rel_sink_done{
+        false};  // fusion mode: rel+sink overlapped w/ qkvg
+  };
+  bool ForwardLayerFront(std::uint32_t layer, float* hidden, std::uint32_t n,
+                         std::uint32_t start_pos, const float* msg_q,
+                         const float* msg_k, const float* msg_v,
+                         const float* msg_m, float* snap_bank,
+                         std::uint32_t snap_stride, std::uint32_t* snap_count,
+                         LayerSplitCtx& ctx, std::string* error_msg);
+  bool ForwardLayerBack(std::uint32_t layer, float* hidden, std::uint32_t n,
+                        std::uint32_t start_pos, const float* msg_q,
+                        const float* msg_k, const float* msg_v,
+                        const float* msg_m, float* snap_bank,
+                        std::uint32_t snap_stride, std::uint32_t* snap_count,
+                        LayerSplitCtx& ctx, std::string* error_msg);
+
   // MoE block (shared by the FFN path): router + per-expert dense GEMMs +
   // situ activation + weighted scatter-add. Reads ffn_in [n, hidden], writes
   // moe_out [n, hidden].
@@ -396,12 +581,16 @@ class Session final {
   [[nodiscard]] bool ForwardMoeTrellis(const LayerWeights& lw,
                                        const float* ffn_in,
                                        const __half* ffn_in16, float* moe_out,
-                                       std::uint32_t n,
+                                       std::uint32_t n, std::uint32_t layer,
                                        std::string* error_msg);
   // Gated stream fusion into `out` (loop layers, passes 2/3).
+  // Whether a layer's bank mixes, loop messages and fused streams are F16 rows.
+  // The residual stream and the snapshot bank stay F32.
+  [[nodiscard]] bool HalfMixes(std::uint32_t layer, std::uint32_t n) const;
   [[nodiscard]] bool FuseHidden(const float* h, const float* msg,
                                 const LoopTensors& lt, float* out,
-                                std::uint32_t n, std::string* error_msg);
+                                std::uint32_t n, bool half,
+                                std::string* error_msg);
   // Zero the rolling sconv states and snapshot counters (chunk at position 0).
   void ResetStreamState();
 
@@ -409,8 +598,10 @@ class Session final {
   hipStream_t stream_{nullptr};
 
   static constexpr std::uint32_t kChunk = 2048;
-  static constexpr std::uint32_t kMaxSnaps = 12;
+  std::uint32_t max_snaps_{12};  // bank slots; one more than are pushed
   static constexpr std::uint32_t kTopK = 8;
+  // Below this the routed buckets are too small to keep the NPU busy.
+  static constexpr std::uint32_t kExpertOffloadMinTokens = 512;
 
   std::vector<float> host_logits_;
   std::vector<float> host_all_logits_;
@@ -485,62 +676,9 @@ private:
   hipGraphExec_t decode_graph_exec_{nullptr};
   bool capture_by_pos_{false};
   float* d_hidden_{nullptr};     // [chunk, h]
-  float* d_normed_{nullptr};     // [chunk, h]
-  float* d_fuse_a_{nullptr};     // [chunk, h] (fused stream staging)
-  float* d_fuse_b_{nullptr};     // [chunk, h]
-  float* d_fuse_c_{nullptr};     // [chunk, h]
-  float* d_q_{nullptr};          // [chunk, qdim]
-  float* d_k_{nullptr};          // [chunk, kvdim]
-  float* d_v_{nullptr};          // [chunk, kvdim]
-  float* d_rel_{nullptr};        // [chunk, heads*16]
-  float* d_sink_{nullptr};       // [chunk, heads]
-  float* d_gate_{nullptr};       // [chunk, qdim] (o-gate logits)
-  float* d_attn_out_{nullptr};
-  float* d_attn_splitk_{nullptr};   // [chunk, qdim]
-  float* d_proj_out_{nullptr};   // [chunk, h]
-  float* d_conv_delta_{nullptr}; // [chunk, 32] (dynamic sconv weight proj)
-  float* d_tau_{nullptr};        // [chunk] host-filled LogScale taus
-  float* d_router_logits_{nullptr};  // [chunk, experts]
-  std::int32_t* d_exp_ids_{nullptr};     // [chunk * topk]
-  float* d_exp_weights_{nullptr};        // [chunk * topk]
-  __half* d_x16_{nullptr};       // [chunk, max(h, qdim, fused)]
-  __half* d_wdq_{nullptr};       // dequant scratch (max m*k)
-  void* d_preq_{nullptr};        // GemvDecode prequant scratch
-  std::size_t preq_bytes_{0};
-  std::size_t wdq_elems_{0};
-  // MoE per-expert staging (max one chunk of rows per expert).
-  __half* d_expert_in16_{nullptr};  // [chunk, h]
-  float* d_expert_gu_{nullptr};     // [chunk, fused]
-  float* d_expert_act_{nullptr};    // [chunk, ff]
-  __half* d_expert_act16_{nullptr}; // [chunk, ff]
-  float* d_expert_down_{nullptr};   // [chunk, h]
-  // Trellis activation staging: rotated+int8-quantized vectors and one
-  // scale per 576-weight tile. Sized for [slots, hidden] worst case.
-  std::int8_t* d_trellis_q_{nullptr};
-  float* d_trellis_scale_{nullptr};
-  float* d_trellis_part_{nullptr};  // [slots<=64, tiles<=4, rows] split partials
-  float* d_moe_out_{nullptr};       // [chunk, h]
-  std::uint32_t* d_moe_counts_{nullptr};
-  std::int32_t* d_moe_pad_bounds_{nullptr};
-  std::int32_t* d_moe_cursors_{nullptr};
-  std::int32_t* d_moe_rows_token_{nullptr};
-  std::int32_t* d_moe_rows_slot_{nullptr};
-  std::int32_t* d_moe_tiles_{nullptr};
-  std::uint32_t* d_moe_n_tiles_{nullptr};
-  std::size_t moe_tile_cap_{0};
-  // Message path staging.
-  float* d_pair_{nullptr};   // [chunk, 2h]
-  float* d_g64_{nullptr};    // [chunk, 64]
-  float* d_fg_{nullptr};     // [chunk, h]
-  float* d_mg_{nullptr};     // [chunk, h]
-  float* d_msg_{nullptr};    // [chunk, h] loop message: query stream
-  float* d_kvmsg_{nullptr};  // [chunk, h] loop message: key stream
-  float* d_msgv_{nullptr};   // [chunk, h] loop message: value stream
-  float* d_msgm_{nullptr};   // [chunk, h] loop message: mlp stream
   float* d_prevbank_{nullptr};  // [chunk, 2, h] frozen prev-pass bank
-  float* d_snaps_{nullptr};  // [chunk, maxsnaps, h] token-major snapshot bank
-  float* d_h5_{nullptr};     // [chunk, h] layer-5 exit (loop reset point)
-  float* d_hsave_{nullptr};  // [chunk, h] pass snapshot (prev-pass hidden)
+  float* d_snaps_{
+      nullptr};  // [chunk, max_snaps - 1, h] token-major snapshot bank
   // Per-pass sconv slot selected by ForwardChunk (0/1/2 for passes 1/2/3).
   std::uint32_t sconv_slot_{0};
   // Per-layer KV planes (F16, or blocked-Q8 rows when kv_q8_) and sconv
@@ -565,14 +703,15 @@ private:
   // Prefill staging for windowed layers: the last window of rows followed by
   // the new chunk, so a chunk may exceed the ring without evicting its own
   // keys.
-  std::uint8_t* d_linear_k_{nullptr};
-  std::uint8_t* d_linear_v_{nullptr};
   std::uint32_t* d_store_pos_{nullptr};  // blocked store slot scalar (non-graph)
   // Logits / sampling.
   float* d_logits_{nullptr};
   float* d_all_logits_{nullptr};
   std::int32_t* d_argmax_{nullptr};
   std::int32_t* d_all_argmax_{nullptr};
+  std::uint8_t* d_ring_rows_{nullptr};  // [plane, block] K rows, then V rows
+  std::uint32_t ring_base_{0};
+  std::uint32_t ring_rows_{0};
   void* d_argmax_scratch_{nullptr};
   std::uint32_t vocab_rows_{0};
   std::vector<ImageInjection> image_injections_;
@@ -583,13 +722,11 @@ private:
   float* d_dspark_h5_{nullptr};
   float* d_dspark_h23_{nullptr};
   float* d_dspark_h41_{nullptr};
-  float* d_dspark_h48_{nullptr};
   // Eagle3 taps ([chunk, h] each): loop pass1/2/3 outputs + final-norm
   // output, captured in ForwardChunk when the draft kind is eagle3.
   float* d_eagle1_{nullptr};
   float* d_eagle2_{nullptr};
   float* d_eagle3_{nullptr};
-  float* d_eagle4_{nullptr};
   bool eagle_taps_{false};
   std::vector<void*> sconv_bk_k_;
   std::vector<void*> sconv_bk_v_;
