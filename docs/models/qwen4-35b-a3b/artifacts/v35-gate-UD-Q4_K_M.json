@@ -1,0 +1,229 @@
+{
+  "url": "http://127.0.0.1:8749",
+  "model": "Qwen4-35B-A3B",
+  "status": "passed",
+  "verdict": "passed",
+  "passed": true,
+  "budget": {
+    "max_tokens": 4096,
+    "timeout_s": 900
+  },
+  "speculative_mode": "mtp",
+  "supports_images": true,
+  "draft_tokens": 4829,
+  "draft_tokens_accepted": 3195,
+  "results": [
+    {
+      "suite": "discovery",
+      "name": "health_and_metadata",
+      "status": "PASS",
+      "elapsed_s": 0.18,
+      "detail": "ctx=32768 kv=q8 spec=mtp modalities=['text', 'image']",
+      "metrics": {
+        "context_length": 32768,
+        "kv_cache_quant": "q8",
+        "speculative_mode": "mtp",
+        "input_modalities": [
+          "text",
+          "image"
+        ]
+      }
+    },
+    {
+      "suite": "text",
+      "name": "chat_nonstream_greedy",
+      "status": "PASS",
+      "elapsed_s": 0.284,
+      "detail": "finish=stop",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_zh_fact",
+      "status": "PASS",
+      "elapsed_s": 1.529,
+      "detail": "finish=stop matched=4/4 rep=0.00 (n=60)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_trace",
+      "status": "PASS",
+      "elapsed_s": 0.31,
+      "detail": "finish=stop matched=1/1 rep=0.00 (n=0)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_write",
+      "status": "PASS",
+      "elapsed_s": 1.964,
+      "detail": "finish=stop matched=2/2 rep=0.00 (n=47)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_greedy",
+      "status": "PASS",
+      "elapsed_s": 7.23,
+      "detail": "finish=stop tokens=695",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 0.62,
+      "detail": "finish=stop tokens=44",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "stop_sequence",
+      "status": "PASS",
+      "elapsed_s": 0.389,
+      "detail": "stop sequence honoured",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "max_tokens",
+      "status": "PASS",
+      "elapsed_s": 0.154,
+      "detail": "finish=length completion_tokens=8",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tools_noop",
+      "status": "PASS",
+      "elapsed_s": 4.402,
+      "detail": "tool_choice=none suppressed calls",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_stream_greedy",
+      "status": "PASS",
+      "elapsed_s": 0.642,
+      "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 0.512,
+      "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_roundtrip",
+      "status": "PASS",
+      "elapsed_s": 0.854,
+      "detail": "tool result round-trip ok",
+      "metrics": {}
+    },
+    {
+      "suite": "cache",
+      "name": "prefix_reuse",
+      "status": "PASS",
+      "elapsed_s": 3.745,
+      "detail": "prompt=4696 recomputed_repeat=0/4696 (0.0%) recomputed_extend=14/4696 (0.3%)",
+      "metrics": {
+        "prompt_tokens": 4696,
+        "cached_repeat": 4696,
+        "recomputed_repeat": 0,
+        "recompute_repeat_ratio": 0.0,
+        "cached_extend": 4682,
+        "cached_extend_b": 4096,
+        "cached_extend_c": 4682,
+        "recomputed_extend": 14,
+        "recompute_extend_ratio": 0.002981260647359455
+      }
+    },
+    {
+      "suite": "cache",
+      "name": "tool_loop_cache",
+      "status": "PASS",
+      "elapsed_s": 9.119,
+      "detail": "turns=3 prompts=[4911, 9766, 14629] cached=[0, 4911, 9766] max_recompute=0.0%",
+      "metrics": {
+        "prompts": [
+          4911,
+          9766,
+          14629
+        ],
+        "cached": [
+          0,
+          4911,
+          9766
+        ],
+        "recomputed": [
+          0,
+          0
+        ],
+        "max_recompute_ratio": 0.0
+      }
+    },
+    {
+      "suite": "cache",
+      "name": "server_log_cache_audit",
+      "status": "PASS",
+      "elapsed_s": 0.001,
+      "detail": "no reservation_mismatch; kv-contract effective=q8",
+      "metrics": {}
+    },
+    {
+      "suite": "vision",
+      "name": "image_color_split",
+      "status": "PASS",
+      "elapsed_s": 0.725,
+      "detail": "recognized red+blue ('Left: red. Right: blue.')",
+      "metrics": {}
+    },
+    {
+      "suite": "draft",
+      "name": "speculative_execution",
+      "status": "PASS",
+      "elapsed_s": 0.0,
+      "detail": "mode=mtp draft_tokens=2066 accepted=1410",
+      "metrics": {
+        "speculative_mode": "mtp",
+        "draft_tokens": 2066,
+        "draft_tokens_accepted": 1410
+      }
+    },
+    {
+      "suite": "draft",
+      "name": "concurrent_draft_execution",
+      "status": "PASS",
+      "elapsed_s": 32.876,
+      "detail": "C2 draft_tokens=(1156,1607) accepted=(742,1043)",
+      "metrics": {
+        "lane0": {
+          "draft_tokens": 1156,
+          "draft_accepted": 742,
+          "completion_tokens": 1494
+        },
+        "lane1": {
+          "draft_tokens": 1607,
+          "draft_accepted": 1043,
+          "completion_tokens": 1734
+        }
+      }
+    },
+    {
+      "suite": "admin",
+      "name": "memory_and_state",
+      "status": "PASS",
+      "elapsed_s": 0.0,
+      "detail": "rss=7677MiB device_free=90305MiB loaded=1",
+      "metrics": {
+        "process_rss_mib": 7677,
+        "device_free_mib": 90305
+      }
+    }
+  ]
+}
