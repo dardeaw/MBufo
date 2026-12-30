@@ -220,8 +220,36 @@ static void DisablePowerThrottling() {
 #endif
 }
 
+// The HIP runtime prunes its code cache about every 20 minutes and, to limit
+// the size by free disk space, queries the volume first. On Windows that query
+// can fail, which aborts the process ("Can't get available size"). Pruning by
+// age alone needs no query. Runs before the first HIP call.
+static void PruneCodeCacheByAge() {
+#if defined(_WIN32)
+  constexpr const char* kPolicy = "AMD_COMGR_CACHE_POLICY";
+  if (std::getenv(kPolicy) == nullptr) {
+    (void)_putenv_s(kPolicy,
+                    "prune_after=168h:cache_size=0%:cache_size_bytes=0:"
+                    "cache_size_files=0");
+  }
+#endif
+}
+
+// The HIP runtime on Windows keeps an eighth of the GPU memory in freed blocks
+// that the next model cannot always reuse, so switching models near the limit
+// fails. Return freed memory to the OS. Runs before the first HIP call.
+static void ReleaseFreedDeviceMemory() {
+#if defined(_WIN32)
+  constexpr const char* kCacheMib = "GPU_RESOURCE_CACHE_SIZE";
+  if (std::getenv(kCacheMib) == nullptr)
+    (void)_putenv_s(kCacheMib, "64");
+#endif
+}
+
 int main(int argc, char* argv[]) {
   DisablePowerThrottling();
+  PruneCodeCacheByAge();
+  ReleaseFreedDeviceMemory();
   ImportLegacyEnvironment();
   const std::span<const char* const> args(argv, static_cast<std::size_t>(argc));
   return run(args);

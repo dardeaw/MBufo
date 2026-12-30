@@ -34,6 +34,8 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       --npu: #da1a22; /* AMD red, a shade deeper so white text stays readable */
       --on-npu: #ffffff;
       --npu-text: #ff979b;
+      --fusion: #b79cff;
+      --on-fusion: #150b2e;
       --sys: #565c69;
       --green: #3ddc97;
       --green-text: #93f0c7;
@@ -190,6 +192,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     .badge-primary { background: rgba(255, 255, 255, 0.16); color: #fff; border-color: var(--border-strong); }
     .badge-gpu { background: var(--gpu); color: var(--on-gpu); border-color: var(--gpu); font-weight: 700; }
     .badge-npu { background: var(--npu); color: var(--on-npu); border-color: var(--npu); font-weight: 700; }
+    .badge-fusion { background: var(--fusion); color: var(--on-fusion); border-color: var(--fusion); font-weight: 700; }
     .badge-gpu.is-alt { background: transparent; color: var(--gpu-text); }
     .badge-npu.is-alt { background: transparent; color: var(--npu-text); }
     .badge-green { background: rgba(61, 220, 151, 0.14); color: var(--green-text); border-color: rgba(61, 220, 151, 0.38); }
@@ -256,6 +259,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
     .mem-seg.is-gpu { color: var(--on-gpu); }
     .mem-seg.is-npu { color: var(--on-npu); }
+    .mem-seg.is-fusion { color: var(--on-fusion); }
     .mem-seg-preview.is-gpu {
       background: repeating-linear-gradient(45deg, rgba(0, 194, 222, 0.48) 0 8px, rgba(0, 194, 222, 0.20) 8px 16px);
       border: 1px dashed var(--gpu);
@@ -264,6 +268,11 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     .mem-seg-preview.is-npu {
       background: repeating-linear-gradient(45deg, rgba(218, 26, 34, 0.75) 0 8px, rgba(218, 26, 34, 0.35) 8px 16px);
       border: 1px dashed var(--npu-text);
+      color: #fff;
+    }
+    .mem-seg-preview.is-fusion {
+      background: repeating-linear-gradient(45deg, rgba(183, 156, 255, 0.55) 0 8px, rgba(183, 156, 255, 0.22) 8px 16px);
+      border: 1px dashed var(--fusion);
       color: #fff;
     }
     .mem-legend {
@@ -373,6 +382,29 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     .loaded-list > div:not(.model-card), .catalog-list > div:not(.cat-item) { margin: 16px 20px; }
     .is-gpu { --dev: var(--gpu); }
     .is-npu { --dev: var(--npu); }
+    .is-fusion { --dev: var(--fusion); }
+    /* Memory and the load button stay in view while the form scrolls. */
+    .lm-foot {
+      position: sticky;
+      bottom: -22px;
+      margin: 0 -22px -22px;
+      padding: 12px 22px 18px;
+      background: #1b1e27;
+      border-top: 1px solid var(--border-strong);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .lm-mem { background: var(--inset); border: 1px solid var(--border); padding: 10px 12px; border-radius: 8px; font-size: 12px; }
+    .lm-mem.is-bad { border-color: var(--red); }
+    .lm-mem .mem-bar-outer { height: 24px; margin: 8px 0; }
+    .lm-mem .mem-seg { line-height: 22px; }
+    .lm-mem-row { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .lm-mem-msg { margin-top: 6px; }
+    .lm-mem-msg.bad { color: var(--red-text); font-weight: 600; }
+    .lm-mem-msg.warn { color: var(--warn-text); }
+    .lm-mem details { margin-top: 6px; color: var(--muted); }
+    .lm-mem summary { cursor: pointer; }
     .model-card {
       flex-shrink: 0;
       background: var(--panel-alt);
@@ -790,6 +822,11 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       padding: 8px 11px;
       border-radius: 9px;
       font-size: 13px;
+    }
+    .npu-note.is-fusion {
+      background: rgba(183, 156, 255, 0.14);
+      border-color: rgba(183, 156, 255, 0.50);
+      color: #e6dcff;
     }
     .warn-note {
       background: rgba(255, 209, 102, 0.12);
@@ -1260,9 +1297,13 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         </div>
         <div class="form-full" id="lm-path-wrap">
           <label class="field-label">GGUF Path</label>
-          <input type="text" id="lm-path" style="width:100%;font-family:var(--mono);font-size:12px;" />
+          <input type="text" id="lm-path" style="width:100%;font-family:var(--mono);font-size:12px;" onchange="updateModalEstimate()" />
         </div>
         <div class="form-full" id="lm-sidecar-info" style="display:none;background:var(--inset);border:1px solid var(--border);padding:8px 10px;border-radius:8px;font-size:12px;font-family:var(--mono);color:var(--muted);"></div>
+        <div class="form-full" id="lm-device-wrap">
+          <label class="field-label" for="lm-device">Compute Device</label>
+          <select id="lm-device" style="width:100%;" onchange="onModalDeviceChange()"></select>
+        </div>
         <div id="lm-ctx-wrap">
           <label class="field-label">Context Length (-c)</label>
           <select id="lm-ctx" style="width:100%;" onchange="onModalCtxChange()">
@@ -1290,13 +1331,6 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <option value="k8v4" selected>k8v4 K8V4 (Recommended)</option>
             <option value="k4v8">k4v8 (K4V8)</option>
             <option value="fp16">fp16</option>
-          </select>
-        </div>
-        <div id="lm-device-wrap">
-          <label class="field-label">Compute Device</label>
-          <select id="lm-device" style="width:100%;" onchange="onModalDeviceChange()" title="Dual-capable models default to NPU; switch between NPU and GPU here.">
-            <option value="npu">NPU (XDNA2)</option>
-            <option value="gpu" selected>GPU (HIP)</option>
           </select>
         </div>
         <div id="lm-npu-quant-wrap" style="display:none;">
@@ -1363,7 +1397,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
             <input type="checkbox" id="lm-default" /> Set as Primary Default Model
           </label>
           <label class="checkbox-row" id="lm-evict-wrap">
-            <input type="checkbox" id="lm-evict" checked /> Allow LRU Auto-Eviction if RAM Full
+            <input type="checkbox" id="lm-evict" checked onchange="updateModalEstimate()" /> Allow LRU Auto-Eviction if RAM Full
           </label>
           <label class="checkbox-row" id="lm-yarn-wrap" style="display:none;">
             <input type="checkbox" id="lm-yarn" onchange="onModalYarnChange()" /> Enable YaRN Scaling (&gt;256K)
@@ -1407,10 +1441,12 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         </div>
         <div style="color:var(--muted);font-size:12px;margin-top:4px;">Reloading the model resets these to the server default. Switching off is refused on always-think families (e.g. inkling).</div>
       </div>
-      <div id="lm-estimate" style="background:var(--inset);border:1px solid var(--border);padding:10px 12px;border-radius:8px;font-size:12px;font-family:var(--mono);"></div>
+      <div class="lm-foot">
+      <div id="lm-estimate" class="lm-mem" aria-live="polite"></div>
       <div style="display:flex;justify-content:flex-end;gap:10px;">
         <button onclick="closeLoadModal()">Cancel</button>
         <button class="btn-primary" id="lm-submit" onclick="submitLoadModal()">Load Model Now</button>
+      </div>
       </div>
     </div>
   </div>
@@ -1817,7 +1853,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
     function catalogDefaultDeviceFor(m, isLoaded) {
       if (isLoaded || (m && (m.loaded || m.running))) {
-        return (m.backend || '').toLowerCase() === 'npu' ? 'npu' : 'gpu';
+        const b = (m.backend || '').toLowerCase();
+        if (b === 'npu') return 'npu';
+        if (b === 'fusion') return 'fusion';
+        return 'gpu';
       }
       return defaultDeviceFor(m);
     }
@@ -2114,17 +2153,49 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       }).join('');
     }
 
-    const GPU_COLOR = 'var(--gpu)';
-    const NPU_COLOR = 'var(--npu)';
 
     function backendOf(m) {
       const b = (m && m.backend ? String(m.backend) : 'gpu').toLowerCase();
-      return b === 'npu' ? 'NPU' : 'GPU';
+      return b === 'npu' ? 'NPU' : (b === 'fusion' ? 'FUSION' : 'GPU');
+    }
+
+    // Fusion runs the GPU engine with NPU help, so it takes every GPU setting.
+    function usesGpu(dev) {
+      return dev === 'gpu' || dev === 'fusion';
+    }
+
+    function devClassOf(be) {
+      return 'is-' + String(be).toLowerCase();
+    }
+
+    const DEVICE_LABELS = { gpu: 'GPU', npu: 'NPU', fusion: 'GPU + NPU (Fusion)' };
+
+    function populateDeviceOptions(m, current) {
+      const sel = document.getElementById('lm-device');
+      const devs = allowedDevicesOf(m).slice();
+      if (current && !devs.includes(current)) devs.push(current);
+      const only = devs.length === 1;
+      sel.innerHTML = '';
+      devs.forEach(d => {
+        const opt = document.createElement('option');
+        opt.value = d;
+        opt.textContent = (DEVICE_LABELS[d] || d) + (only ? ' (the only device this model supports)' : '');
+        sel.appendChild(opt);
+      });
+      sel.value = devs.includes(current) ? current : devs[0];
+      sel.disabled = only;
+      window._modalDevice = sel.value;
+    }
+
+    function residentMibOf(m) {
+      return m.measured_resident_mib || (m.sidecar ? m.device_resident_mib : 0) ||
+             m.estimated_resident_mib || m.device_resident_mib || m.file_size_mib || 2048;
     }
 
     function renderBackendBadge(m) {
       const be = backendOf(m);
       if (be === 'NPU') return `<span class="badge badge-npu" title="Runs on the XDNA2 NPU (own engine process, or flm for D3)">NPU</span>`;
+      if (be === 'FUSION') return `<span class="badge badge-fusion" title="GPU and NPU run this model together">FUSION</span>`;
       return `<span class="badge badge-gpu" title="Runs on GPU (HIP in-process)">GPU</span>`;
     }
 
@@ -2136,15 +2207,17 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const devContainer = document.getElementById('dev-pills');
       if (!devContainer) return;
       const models = stateCatalog.models || [];
-      const counts = { ALL: models.length, GPU: 0, NPU: 0 };
+      const counts = { ALL: models.length, GPU: 0, NPU: 0, FUSION: 0 };
       models.forEach(m => {
         if (supportsDevice(m, 'GPU')) counts.GPU += 1;
         if (supportsDevice(m, 'NPU')) counts.NPU += 1;
+        if (supportsDevice(m, 'FUSION')) counts.FUSION += 1;
       });
       const defs = [
         { key: 'ALL', label: 'All Devices' },
         { key: 'GPU', label: 'GPU' },
-        { key: 'NPU', label: 'NPU' }
+        { key: 'NPU', label: 'NPU' },
+        { key: 'FUSION', label: 'Fusion' }
       ];
       devContainer.innerHTML = '';
       defs.forEach(dd => {
@@ -2229,6 +2302,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         }
         if (!res.ok) throw new Error('HTTP ' + res.status);
         stateModels = await res.json();
+        if (document.getElementById('load-modal').classList.contains('open')) updateModalEstimate(true);
         if (stateModels.build_sha) {
           if (uiBootSha === null) {
             uiBootSha = stateModels.build_sha;
@@ -2372,21 +2446,17 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
       document.getElementById('mem-rss-badge').textContent = 'mbufo RSS: ' + fmtGiB(rssMib);
       document.getElementById('mem-numbers').textContent =
-        'Available: ' + fmtGiB(availMib) + ' / Total Unified RAM: ' +
-        (totalMib > 0 ? fmtGiB(totalMib) : 'unknown (detection failed)') +
-        ' (Safety Reserve: ' + fmtGiB(mem.safety_margin_mib || 2048) + ')';
+        'Available: ' + (availMib > 0 ? fmtGiB(availMib) : 'unknown') + ' / Total Unified RAM: ' +
+        (totalMib > 0 ? fmtGiB(totalMib) : 'unknown (detection failed)');
 
       const bar = document.getElementById('mem-bar');
       const legend = document.getElementById('mem-legend');
       bar.innerHTML = '';
       legend.innerHTML = '';
 
-      // Segment on true residency (engine-reported device bytes, or
-      // the sidecar pid's RSS); fall back to the file-size estimate
-      // only where no truth exists (NPU in-process encoders).
-      const segMibOf = m => m.device_resident_mib ||
-                            m.estimated_resident_mib ||
-                            m.file_size_mib || 2048;
+      // Segment on measured use; the server's estimate where it cannot
+      // measure one model by itself.
+      const segMibOf = residentMibOf;
       let modelsSumMib = 0;
       const models = stateModels.models || [];
       models.forEach(m => { modelsSumMib += segMibOf(m); });
@@ -2398,10 +2468,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const est = segMibOf(m);
         const pct = Math.max(1.5, Math.min(100, (est / scaleDenom) * 100));
         const be = backendOf(m);
-        const color = be === 'NPU' ? NPU_COLOR : GPU_COLOR;
+        const color = `var(--${be.toLowerCase()})`;
 
         const seg = document.createElement('div');
-        seg.className = 'mem-seg ' + (be === 'NPU' ? 'is-npu' : 'is-gpu');
+        seg.className = 'mem-seg ' + devClassOf(be);
         seg.style.width = pct + '%';
         seg.style.background = color;
         seg.title = be + ' · ' + m.id + ': ~' + fmtGiB(est);
@@ -2442,13 +2512,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       }
 
       const gateBanner = document.getElementById('gate-banner');
-      const safeAvail = Math.max(0, availMib - (mem.safety_margin_mib || 2048));
+      // The same number the load gate checks.
+      const safeAvail = typeof mem.device_free_mib === 'number' ? mem.device_free_mib : availMib;
       if (previewModel) {
         const needMib = previewModel.estMib;
         const pct = Math.min((availMib / scaleDenom) * 100, (needMib / scaleDenom) * 100);
         if (pct > 0.5) {
           const seg = document.createElement('div');
-          seg.className = 'mem-seg mem-seg-preview ' + (previewModel.dev === 'npu' ? 'is-npu' : 'is-gpu');
+          seg.className = 'mem-seg mem-seg-preview ' + devClassOf(previewModel.dev);
           seg.style.width = pct + '%';
           seg.textContent = '+' + fmtGiB(needMib);
           bar.appendChild(seg);
@@ -2461,19 +2532,19 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           gateBanner.style.color = 'var(--green-text)';
           gateBanner.innerHTML = `<span>✓ <strong>${previewModel.name}</strong> (~${fmtGiB(needMib)}) fits alongside currently loaded models without eviction!</span><span>Free after load: ~${fmtGiB(safeAvail - needMib)}</span>`;
         } else {
-          const msg = `⚠ ${previewModel.name} needs ~${fmtGiB(needMib)} (Safe free: ${fmtGiB(safeAvail)}). Loading will trigger LRU eviction of idle models if allow_evict=true.`;
+          const msg = `⚠ ${previewModel.name} needs ~${fmtGiB(needMib)} (Free: ${fmtGiB(safeAvail)}). Loading will trigger LRU eviction of idle models if allow_evict=true.`;
           gateBanner.title = msg;
           gateBanner.style.borderColor = 'rgba(255,209,102,0.45)';
           gateBanner.style.background = 'rgba(255,209,102,0.12)';
           gateBanner.style.color = 'var(--warn-text)';
-          gateBanner.innerHTML = `<span>⚠ <strong>${previewModel.name}</strong> needs ~${fmtGiB(needMib)} (Safe free: ${fmtGiB(safeAvail)}). Loading will trigger LRU eviction of idle models if allow_evict=true.</span><span>Shortfall: ~${fmtGiB(needMib - safeAvail)}</span>`;
+          gateBanner.innerHTML = `<span>⚠ <strong>${previewModel.name}</strong> needs ~${fmtGiB(needMib)} (Free: ${fmtGiB(safeAvail)}). Loading will trigger LRU eviction of idle models if allow_evict=true.</span><span>Shortfall: ~${fmtGiB(needMib - safeAvail)}</span>`;
         }
       } else {
         gateBanner.title = '';
         gateBanner.style.borderColor = 'var(--border)';
         gateBanner.style.background = 'var(--inset)';
         gateBanner.style.color = 'var(--muted)';
-        gateBanner.innerHTML = `<span>Hover over any model in the Catalog to preview memory fit & LRU eviction impact</span><span>Safe Free Pool: ${fmtGiB(safeAvail)}</span>`;
+        gateBanner.innerHTML = `<span>Hover over any model in the Catalog to preview memory fit & LRU eviction impact</span><span>Free for models: ${fmtGiB(safeAvail)}</span>`;
       }
 
       const freeItem = document.createElement('div');
@@ -2499,7 +2570,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         id: loaded.id,
         aliases: Array.isArray(loaded.aliases) ? loaded.aliases : [],
         path: loaded.model_path || loaded.path || '',
-        device: (loaded.backend || '').toLowerCase() === 'npu' ? 'npu' : 'gpu',
+        device: backendOf(loaded).toLowerCase(),
         max_context: loaded.context_length || 0,
         session_count: loaded.total_sessions || 1,
         kv_cache_quant: loaded.kv_cache_quant || 'q8',
@@ -2555,8 +2626,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const models = allModels;
       const nGpu = allModels.filter(m => backendOf(m) === 'GPU').length;
       const nNpu = allModels.filter(m => backendOf(m) === 'NPU').length;
+      const nFusion = allModels.filter(m => backendOf(m) === 'FUSION').length;
       document.getElementById('loaded-count').innerHTML =
-        `<span>${allModels.length} loaded</span><span class="badge badge-gpu">${nGpu} GPU</span><span class="badge badge-npu">${nNpu} NPU</span>`;
+        `<span>${allModels.length} loaded</span><span class="badge badge-gpu">${nGpu} GPU</span><span class="badge badge-npu">${nNpu} NPU</span>${nFusion ? `<span class="badge badge-fusion">${nFusion} Fusion</span>` : ''}`;
 
       if (models.length === 0) {
         container.innerHTML = `<div style="padding:24px;text-align:center;color:var(--muted);">No models currently loaded. Choose one from the Catalog to load.</div>`;
@@ -2568,7 +2640,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const card = document.createElement('div');
         const be = backendOf(m);
         const isPinned = !!findStartupEntry(m);
-        card.className = 'model-card ' + (be === 'NPU' ? 'is-npu' : 'is-gpu') + (m.is_default ? ' is-default' : '');
+        card.className = 'model-card ' + devClassOf(be) + (m.is_default ? ' is-default' : '');
 
         const stateTags = [renderBackendBadge(m)];
         if (m.ready) stateTags.push(`<span class="badge badge-green">READY</span>`);
@@ -2580,7 +2652,9 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
         const specTags = [renderCapabilityBadges(m.capabilities || [])];
         if (!m.sidecar) specTags.push(`<span class="badge">CTX: ${(m.context_length / 1024).toFixed(0)}K</span>`);
-        specTags.push(`<span class="badge">~${fmtGiB(m.estimated_resident_mib || m.file_size_mib)}</span>`);
+        specTags.push(m.measured_resident_mib
+          ? `<span class="badge" title="Measured now">${fmtGiB(m.measured_resident_mib)}</span>`
+          : `<span class="badge" title="Estimated">~${fmtGiB(m.estimated_resident_mib || m.file_size_mib)}</span>`);
 
         const slotsHtml = (m.sessions || []).map(s => {
           const cls = s.busy ? 'slot-pill busy' : 'slot-pill';
@@ -2704,8 +2778,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         if (m.sidecar) {
           badges.push(renderBackendBadge(m));
         } else if (dual && !isLoaded) {
-          badges.push(`<span class="badge badge-npu" title="GGUF dual-path: supports NPU">NPU</span>`);
-          badges.push(`<span class="badge badge-gpu" title="GGUF dual-path: supports GPU HIP">GPU</span>`);
+          allowedDevicesOf(m).forEach(d => badges.push(renderBackendBadge({ backend: d })));
         } else {
           badges.push(renderBackendBadge(m));
         }
@@ -2777,12 +2850,14 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       return String(v);
     }
 
-    function defaultCtxFor(m) {
+    function defaultCtxFor(m, dev) {
       const nat = nativeCtxOf(m);
       const isEnc = m && (m.task === 'embedding' || m.task === 'reranker');
       // Default to the model's native max (ladder caps it): small models
       // ship their full trained context; only encoder models stay 8K.
       let want = isEnc ? 8192 : (nat > 0 ? nat : 32768);
+      // Fusion keeps GPU and NPU buffers side by side, which leaves room for 64K.
+      if (dev === 'fusion') want = Math.min(want, 65536);
       if (nat > 0) want = Math.min(want, nat);
       return want;
     }
@@ -2916,7 +2991,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       const isImage = (m.task === 'image_generation');
       const isEnc = (m.task === 'embedding' || m.task === 'reranker');
       const isChatTask = (!m.task || m.task === 'chat');
-      const isGpuChat = (!isSidecar && dev === 'gpu' && isChatTask);
+      const isGpuChat = (!isSidecar && usesGpu(dev) && isChatTask);
 
       const imgWrap = document.getElementById('lm-image-wrap');
       // Sidecar (ROCm HIP diffusers) params only: in-process NPU models
@@ -2938,7 +3013,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         scInfo.style.display = 'none';
       }
 
-      document.getElementById('lm-ctx-wrap').style.display = (dev === 'gpu' && !isSidecar) ? 'block' : 'none';
+      document.getElementById('lm-ctx-wrap').style.display = (usesGpu(dev) && !isSidecar) ? 'block' : 'none';
 
       const canParallel = isGpuChat && (m.supports_parallel_sessions !== false);
       document.getElementById('lm-sessions-wrap').style.display = canParallel ? 'block' : 'none';
@@ -2946,21 +3021,22 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
 
       const kvOpts = kvOptionsFor(m);
       document.getElementById('lm-kv-wrap').style.display = (isGpuChat && kvOpts.length) ? 'block' : 'none';
-      if (!isGpuChat) document.getElementById('lm-kv').value = 'fp16';
-      else if (resetSelections) populateKvOptions(m, document.getElementById('lm-kv').value);
+      if (isGpuChat && resetSelections) populateKvOptions(m, document.getElementById('lm-kv').value);
 
       const devs = allowedDevicesOf(m);
-      const devWrap = document.getElementById('lm-device-wrap');
-      if (devWrap) devWrap.style.display = (devs.length > 1) ? 'block' : 'none';
 
       const nqs = allowedNpuQuantsOf(m);
       document.getElementById('lm-npu-quant-wrap').style.display =
         (dev === 'npu' && !isSidecar && nqs.length > 1) ? 'block' : 'none';
       const npuNote = document.getElementById('lm-npu-note');
+      npuNote.classList.toggle('is-fusion', dev === 'fusion');
       if (dev === 'npu') {
         const fixedTxt = nqs.length === 1 ? ` · Fixed Quant: ${nqs[0].toUpperCase()}` : '';
         const lockTxt = devs.length === 1 ? ' · Device locked by artifact type' : '';
         npuNote.textContent = `⚡ NPU (XDNA2) executes requests serially via NpuDeviceLock + AdmissionQueue${fixedTxt}${lockTxt}.`;
+        npuNote.style.display = 'block';
+      } else if (dev === 'fusion') {
+        npuNote.textContent = 'GPU and NPU read the prompt together. This is faster on long prompts and takes more memory than GPU alone.';
         npuNote.style.display = 'block';
       } else {
         npuNote.style.display = 'none';
@@ -3049,7 +3125,15 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
     }
 
     function onModalDeviceChange() {
-      syncModalVisibility(true);
+      const m0 = window._modalModel || {};
+      const to = document.getElementById('lm-device').value;
+      // A context still at the old device's default follows the new device.
+      const ctx = document.getElementById('lm-ctx');
+      if (ctx.value === String(defaultCtxFor(m0, window._modalDevice)))
+        ensureSelectValue('lm-ctx', defaultCtxFor(m0, to), v => Number(v).toLocaleString());
+      window._modalDevice = to;
+      // Keep the context, KV, draft and vision choices already made.
+      syncModalVisibility(false);
     }
 
     function ensureSelectValue(selId, val, labelTransform) {
@@ -3077,18 +3161,13 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       document.getElementById('lm-id').value = m.id_suggestion;
       document.getElementById('lm-aliases').value = '';
       document.getElementById('lm-path').value = m.path || '';
-      populateCtxOptions(m, defaultCtxFor(m));
+      const dev = catalogDefaultDeviceFor(m, isCatalogModelLoaded(m));
+      populateCtxOptions(m, defaultCtxFor(m, dev));
       document.getElementById('lm-sessions').value = '1';
       const kvOpts = kvOptionsFor(m);
       populateKvOptions(m, (m.task === 'embedding' || m.task === 'reranker') ? 'f16' : (kvOpts.includes('k8v4') ? 'k8v4' : (kvOpts[0] || 'f16')));
 
-      const devSel = document.getElementById('lm-device');
-      const devs = allowedDevicesOf(m);
-      devSel.value = catalogDefaultDeviceFor(m, isCatalogModelLoaded(m));
-      devSel.disabled = devs.length <= 1;
-      devSel.title = devs.length > 1
-        ? 'Dual-capable GGUF encoder: switch between NPU and GPU here.'
-        : `Locked to ${devSel.value.toUpperCase()} by artifact kind (${m.execution_kind || 'fixed'})`;
+      populateDeviceOptions(m, dev);
 
       document.getElementById('lm-img-dtype').value = m.image_dtype || 'bf16';
       document.getElementById('lm-img-steps').value = m.image_steps || (m.id_suggestion && m.id_suggestion.includes('z-image') ? 9 : 4);
@@ -3204,6 +3283,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         compatible_mmprojs: (cat && Array.isArray(cat.compatible_mmprojs) && cat.compatible_mmprojs.length)
           ? cat.compatible_mmprojs
           : (loaded.vision_model_path ? [loaded.vision_model_path] : []),
+        allowed_devices: (cat && cat.allowed_devices) || loaded.allowed_devices,
         npu_capable: (cat && cat.npu_capable) || (loaded.backend === 'npu')
       });
       if (!merged._mapping) merged._mapping = findMappingForCatalog(merged);
@@ -3218,10 +3298,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       document.getElementById('lm-aliases').value = Array.isArray(loaded.aliases) ? loaded.aliases.join(', ') : '';
       document.getElementById('lm-path').value = merged.path;
 
-      const devSel = document.getElementById('lm-device');
-      const curDev = (loaded.backend || '').toLowerCase() === 'npu' ? 'npu' : 'gpu';
-      devSel.value = curDev;
-      devSel.disabled = allowedDevicesOf(merged).length <= 1;
+      populateDeviceOptions(merged, backendOf(loaded).toLowerCase());
 
       populateCtxOptions(merged, loaded.context_length || defaultCtxFor(merged));
 
@@ -3315,10 +3392,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       document.getElementById('lm-aliases').value = Array.isArray(item.aliases) ? item.aliases.join(', ') : '';
       document.getElementById('lm-path').value = merged.path;
 
-      const devSel = document.getElementById('lm-device');
-      const curDev = (item.device || '').toLowerCase() === 'npu' ? 'npu' : 'gpu';
-      devSel.value = curDev;
-      devSel.disabled = allowedDevicesOf(merged).length <= 1;
+      populateDeviceOptions(merged, backendOf({ backend: item.device }).toLowerCase());
 
       populateCtxOptions(merged, item.max_context || defaultCtxFor(merged));
 
@@ -3356,50 +3430,114 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       document.getElementById('load-modal').classList.remove('open');
     }
 
-    function updateModalEstimate() {
-      const m = window._modalModel || { size_mib: 4096 };
-      const dev = document.getElementById('lm-device').value;
-      const isSidecar = !!m.sidecar;
-      const isEnc = (m.task === 'embedding' || m.task === 'reranker');
-      const avail = (stateModels.memory && stateModels.memory.host_available_mib) || 0;
-      const el = document.getElementById('lm-estimate');
-      if (isSidecar) {
-        if (m.task === 'image_generation') {
-          const offload = document.getElementById('lm-img-offload') ? document.getElementById('lm-img-offload').value : 'none';
-          const dtype = document.getElementById('lm-img-dtype') ? document.getElementById('lm-img-dtype').value : 'bf16';
-          el.innerHTML =
-            `ROCm Image Sidecar (diffusers): <strong>~${fmtGiB(m.size_mib)}</strong> on disk · dtype: ${dtype} · offload: ${offload} · port :${m.default_port || '?'} · Available: ${fmtGiB(avail)}`;
-        } else {
-          el.innerHTML =
-            `Sidecar Process: <strong>~${fmtGiB(m.size_mib)}</strong> (managed on port :${m.default_port || '?'} · Serialized execution · Current Available: ${fmtGiB(avail)})`;
-        }
+    let estimateTimer = null;
+    let estimateSeq = 0;
+    // Models the dialog has said it will eject; null while that is unknown.
+    let announcedEvictions = null;
+
+    function modalSubmitLabel() {
+      const mode = window._modalMode || 'load';
+      return mode === 'reload' ? 'Confirm & Reload Model'
+           : mode === 'startup_edit' ? '💾 Save Startup Config' : 'Load Model Now';
+    }
+
+    function updateModalEstimate(isPoll) {
+      const m = window._modalModel;
+      if (!m) return;
+      const seq = ++estimateSeq;
+      clearTimeout(estimateTimer);
+      const btn = document.getElementById('lm-submit');
+      if (m.sidecar) {
+        btn.textContent = modalSubmitLabel();
+        btn.disabled = false;
+        const avail = (stateModels.memory && stateModels.memory.host_available_mib) || 0;
+        document.getElementById('lm-estimate').innerHTML =
+          `Separate process on port :${m.default_port || '?'} · about <strong>${fmtGiB(m.size_mib)}</strong> · Memory available: ${avail > 0 ? fmtGiB(avail) : 'unknown'}`;
         return;
       }
-      if (dev === 'npu') {
-        el.innerHTML =
-          `NPU (XDNA2) Weights: <strong>~${fmtGiB(m.size_mib)}</strong> · Serialized 1-at-a-time queue (Current Available: ${fmtGiB(avail)})`;
-        return;
+      // A changed setting must be checked before it can be submitted.
+      if (isPoll !== true) btn.disabled = true;
+      estimateTimer = setTimeout(() => fetchModalEstimate(seq), 120);
+    }
+
+    async function fetchModalEstimate(seq) {
+      const box = document.getElementById('lm-estimate');
+      const p = modalPayload();
+      if (window._modalMode !== 'load') p.target_id = window._reloadTargetId;
+      try {
+        const res = await fetch('/admin/estimate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(p)
+        });
+        const e = await res.json();
+        if (seq !== estimateSeq) return;
+        if (!res.ok || e.error) throw new Error(e.error ? e.error.message : res.statusText);
+        renderModalEstimate(e, p);
+      } catch (err) {
+        if (seq !== estimateSeq) return;
+        announcedEvictions = null;
+        const btn = document.getElementById('lm-submit');
+        btn.disabled = false;
+        btn.textContent = modalSubmitLabel();
+        box.classList.remove('is-bad');
+        box.innerHTML = `<div class="lm-mem-msg warn">Memory estimate unavailable: ${escHtml(err.message)}</div>`;
       }
-      if (isEnc) {
-        el.innerHTML =
-          `GPU Encoder Weights: <strong>${fmtGiB(m.size_mib)}</strong> + Buffers: <strong>~0.2 GiB</strong> → Total: <strong>~${fmtGiB(m.size_mib + 256)}</strong> (Current Available: ${fmtGiB(avail)})`;
-        return;
+    }
+
+    function renderModalEstimate(e, p) {
+      const box = document.getElementById('lm-estimate');
+      const btn = document.getElementById('lm-submit');
+      const wasOpen = !!box.querySelector('details[open]');
+      const isStartup = window._modalMode === 'startup_edit';
+      const known = e.free_mib !== null && e.free_mib !== undefined;
+      const source = e.source === 'measured' ? 'measured last time'
+                   : e.source === 'calculated' ? 'estimated' : 'rough estimate';
+      const evict = isStartup ? [] : (e.evict || []);
+      const others = known ? (e.other_models_mib || 0) - (evict.length ? e.evicted_mib : 0) : 0;
+      const room = known ? e.free_mib + (evict.length ? e.evicted_mib : 0) : 0;
+      const after = room - e.total_mib;
+      const blocked = known && !isStartup && !e.fits_after_evict;
+      const needsConsent = evict.length > 0 && !blocked;
+      const evictOff = needsConsent && !p.allow_evict;
+
+      let bar = '';
+      if (known) {
+        const scale = Math.max(1, others + Math.max(room, e.total_mib));
+        const seg = (cls, mib, color, text) => {
+          const pct = (mib / scale) * 100;
+          return mib > 0 ? `<span class="mem-seg ${cls}" style="width:${pct}%;background:${color}" title="${escHtml(text)}">${pct > 14 ? escHtml(text) : ''}</span>` : '';
+        };
+        bar = '<div class="mem-bar-outer">' +
+          seg('', others, 'var(--sys)', 'Other models ' + fmtGiB(others)) +
+          seg(devClassOf(p.device), e.total_mib, blocked ? 'var(--red)' : `var(--${p.device})`, 'This model ' + fmtGiB(e.total_mib)) +
+          seg('', Math.max(0, after), 'transparent', 'Free ' + fmtGiB(after)) + '</div>';
       }
-      const ctx = parseInt(document.getElementById('lm-ctx').value, 10) || 32768;
-      const sess = parseInt(document.getElementById('lm-sessions').value, 10) || 1;
-      const kvMib = Math.round((ctx / 32768) * sess * 768);
-      const totalEst = m.size_mib + kvMib + 512;
-      const extras = [];
-      const specVal = document.getElementById('lm-spec').value;
-      if (document.getElementById('lm-spec-wrap').style.display !== 'none' && specVal !== 'off' && document.getElementById('lm-draft').value) {
-        extras.push(`+${specVal}`);
+      const names = evict.map(escHtml).join(', ');
+      const msgs = [];
+      if (blocked) {
+        msgs.push(`<div class="lm-mem-msg bad">Does not fit: ${fmtGiB(e.shortfall_mib)} short${evict.length ? ' even after ejecting ' + names : ''}. ${(e.protected || []).length ? 'The default model ' + e.protected.map(escHtml).join(', ') + ' is never ejected automatically: eject it yourself, lower the context, or change the device.' : 'Lower the context or change the device.'}</div>`);
+      } else if (needsConsent) {
+        msgs.push(`<div class="lm-mem-msg bad">Not enough free memory. Loading ejects: ${names}${evictOff ? '. Turn on auto-eviction below to allow it' : ''}.</div>`);
+      } else if (known && after < 0 && !isStartup) {
+        msgs.push('<div class="lm-mem-msg warn">Very tight: the load may fail.</div>');
       }
-      if (document.getElementById('lm-mmproj-wrap').style.display !== 'none' && document.getElementById('lm-mmproj').value) {
-        extras.push('+mmproj');
+      if (e.host_low && !blocked && !isStartup) {
+        msgs.push(`<div class="lm-mem-msg warn">Only ${fmtGiB(e.host_available_mib)} of system RAM is free. Windows or Linux may start swapping and slow down; close other programs first.</div>`);
       }
-      const extraTxt = extras.length ? ` [${extras.join(', ')}]` : '';
-      el.innerHTML =
-        `Weights: <strong>${fmtGiB(m.size_mib)}</strong> + Est. KV/Buffers (${sess}×${(ctx/1024).toFixed(0)}K): <strong>~${fmtGiB(kvMib + 512)}</strong>${extraTxt} → Total: <strong>~${fmtGiB(totalEst)}</strong> (Current Available: ${fmtGiB(avail)})`;
+      box.classList.toggle('is-bad', blocked || needsConsent);
+      box.innerHTML =
+        `<div class="lm-mem-row"><span>This model: <strong>${fmtGiB(e.total_mib)}</strong> (${source})</span>` +
+        `<span>${known ? 'Free after load: <strong>' + fmtGiB(Math.max(0, after)) + '</strong>' : 'Free memory: unknown'}</span></div>` +
+        bar + msgs.join('') +
+        `<details${wasOpen ? ' open' : ''}><summary>What uses it${e.source === 'measured' ? ' (estimated split)' : ''}</summary>` +
+        (e.parts || []).map(x => `<div class="lm-mem-row"><span>${escHtml(x.label)}</span><span>${fmtGiB(x.mib)}</span></div>`).join('') +
+        '</details>';
+      announcedEvictions = known ? evict : null;
+      btn.disabled = blocked || evictOff;
+      btn.textContent = needsConsent && !evictOff
+        ? `Eject ${evict.length === 1 ? evict[0] : evict.length + ' models'} & ${window._modalMode === 'reload' ? 'Reload' : 'Load'}`
+        : modalSubmitLabel();
     }
 
     function buildQuickLoadPayload(m) {
@@ -3415,13 +3553,13 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         return scPayload;
       }
       const isEnc = (m.task === 'embedding' || m.task === 'reranker');
-      const isGpuChat = (dev === 'gpu' && !isEnc && (!m.task || m.task === 'chat'));
+      const isGpuChat = (usesGpu(dev) && !isEnc && (!m.task || m.task === 'chat'));
       const useSpec = (isGpuChat && m.supports_speculative && m.suggested_speculative && m.suggested_draft);
       const kvOpts = kvOptionsFor(m);
       return {
         id: m.id_suggestion,
         path: m.path,
-        context_length: (dev === 'npu' || isEnc) ? 0 : defaultCtxFor(m),
+        context_length: (dev === 'npu' || isEnc) ? 0 : defaultCtxFor(m, dev),
         sessions: 1,
         kv_quant: isGpuChat ? (kvOpts.includes('k8v4') ? 'k8v4' : (kvOpts[0] || 'f16')) : 'f16',
         device: dev,
@@ -3466,6 +3604,55 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
           if (document.getElementById('settings-modal').classList.contains('open')) renderStartupModelCards();
         }
       }
+    }
+
+    // The request the dialog describes now; the estimate and the load share it.
+    function modalPayload() {
+      const m = window._modalModel || {};
+      const dev = document.getElementById('lm-device').value;
+      const isEnc = (m.task === 'embedding' || m.task === 'reranker');
+      const isGpuChat = (usesGpu(dev) && !isEnc && (!m.task || m.task === 'chat'));
+      const aliasesRaw = document.getElementById('lm-aliases').value.trim();
+      const aliases = aliasesRaw ? aliasesRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+      const specVisible = document.getElementById('lm-spec-wrap').style.display !== 'none';
+      const specVal = !isGpuChat ? 'off' : (specVisible ? document.getElementById('lm-spec').value : '');
+      const draftVal = (specVal && specVal !== 'off' && document.getElementById('lm-draft-wrap').style.display !== 'none')
+        ? document.getElementById('lm-draft').value
+        : '';
+      const mmVisible = document.getElementById('lm-mmproj-wrap').style.display !== 'none';
+      const mmVal = (isGpuChat && mmVisible) ? document.getElementById('lm-mmproj').value : '';
+      const yarnVisible = document.getElementById('lm-yarn-wrap').style.display !== 'none';
+      const isDefChecked = (isGpuChat && document.getElementById('lm-default-wrap').style.display !== 'none')
+        ? document.getElementById('lm-default').checked
+        : false;
+      const ctxVal = usesGpu(dev) ? parseInt(document.getElementById('lm-ctx').value, 10) : 0;
+      return {
+        id: document.getElementById('lm-id').value.trim(),
+        aliases: aliases,
+        path: document.getElementById('lm-path').value.trim(),
+        context_length: ctxVal,
+        sessions: (isGpuChat && document.getElementById('lm-sessions-wrap').style.display !== 'none')
+          ? parseInt(document.getElementById('lm-sessions').value, 10)
+          : 1,
+        kv_quant: (isGpuChat && document.getElementById('lm-kv-wrap').style.display !== 'none')
+          ? document.getElementById('lm-kv').value
+          : 'fp16',
+        device: dev,
+        npu_quant: (dev === 'npu' && !m.sidecar)
+          ? (document.getElementById('lm-npu-quant-wrap').style.display !== 'none'
+              ? document.getElementById('lm-npu-quant').value
+              : (allowedNpuQuantsOf(m)[0] || 'q8'))
+          : '',
+        speculative: specVal,
+        draft_model_path: draftVal,
+        mmproj_path: mmVal,
+        vision_model_path: mmVal,
+        enable_yarn: (isGpuChat && yarnVisible && document.getElementById('lm-yarn').checked &&
+          nativeCtxOf(m) > 0 && ctxVal > nativeCtxOf(m)),
+        enable_disk_cache: isGpuChat ? document.getElementById('lm-disk-cache').checked : false,
+        allow_evict: document.getElementById('lm-evict').checked,
+        set_default: isDefChecked
+      };
     }
 
     async function submitLoadModal() {
@@ -3520,49 +3707,11 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         return;
       }
 
-      const isEnc = (m.task === 'embedding' || m.task === 'reranker');
-      const isGpuChat = (dev === 'gpu' && !isEnc && (!m.task || m.task === 'chat'));
-      const aliasesRaw = document.getElementById('lm-aliases').value.trim();
-      const aliases = aliasesRaw ? aliasesRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
-      const specVisible = document.getElementById('lm-spec-wrap').style.display !== 'none';
-      const specVal = !isGpuChat ? 'off' : (specVisible ? document.getElementById('lm-spec').value : '');
-      const draftVal = (specVal && specVal !== 'off' && document.getElementById('lm-draft-wrap').style.display !== 'none')
-        ? document.getElementById('lm-draft').value
-        : '';
-      const mmVisible = document.getElementById('lm-mmproj-wrap').style.display !== 'none';
-      const mmVal = (isGpuChat && mmVisible) ? document.getElementById('lm-mmproj').value : '';
-      const yarnVisible = document.getElementById('lm-yarn-wrap').style.display !== 'none';
-      const isDefChecked = (isGpuChat && document.getElementById('lm-default-wrap').style.display !== 'none')
-        ? document.getElementById('lm-default').checked
-        : false;
-      const ctxVal = (dev === 'gpu') ? parseInt(document.getElementById('lm-ctx').value, 10) : 0;
-      const payload = {
-        id: document.getElementById('lm-id').value.trim(),
-        aliases: aliases,
-        path: document.getElementById('lm-path').value.trim(),
-        context_length: ctxVal,
-        sessions: (isGpuChat && document.getElementById('lm-sessions-wrap').style.display !== 'none')
-          ? parseInt(document.getElementById('lm-sessions').value, 10)
-          : 1,
-        kv_quant: (isGpuChat && document.getElementById('lm-kv-wrap').style.display !== 'none')
-          ? document.getElementById('lm-kv').value
-          : 'fp16',
-        device: dev,
-        npu_quant: (dev === 'npu' && !m.sidecar)
-          ? (document.getElementById('lm-npu-quant-wrap').style.display !== 'none'
-              ? document.getElementById('lm-npu-quant').value
-              : (allowedNpuQuantsOf(m)[0] || 'q8'))
-          : '',
-        speculative: specVal,
-        draft_model_path: draftVal,
-        mmproj_path: mmVal,
-        vision_model_path: mmVal,
-        enable_yarn: (isGpuChat && yarnVisible && document.getElementById('lm-yarn').checked &&
-          nativeCtxOf(m) > 0 && ctxVal > nativeCtxOf(m)),
-        enable_disk_cache: isGpuChat ? document.getElementById('lm-disk-cache').checked : false,
-        allow_evict: document.getElementById('lm-evict').checked,
-        set_default: isDefChecked
-      };
+      const payload = modalPayload();
+      // Never eject a model the dialog did not name.
+      if (announcedEvictions !== null && !announcedEvictions.length) payload.allow_evict = false;
+      const isGpuChat = usesGpu(dev) && (!m.task || m.task === 'chat');
+      const isDefChecked = payload.set_default;
       const startupRec = {
         configured: true,
         primary: isStartupEdit ? (isGpuChat ? isDefChecked : !!m._startup_primary) : isDefChecked,
@@ -4734,10 +4883,10 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
       }
       const loadedList = (stateModels && stateModels.models) || [];
       box.innerHTML = items.map(m => {
-        const dev = (m.device || 'gpu').toLowerCase() === 'npu' ? 'NPU' : 'GPU';
+        const dev = backendOf({ backend: m.device });
         const isLoaded = loadedList.some(lm => lm.id === m.id || (!m.sidecar && m.path && (lm.model_path === m.path || lm.path === m.path)));
         const badges = [];
-        badges.push(dev === 'NPU' ? '<span class="badge badge-npu">NPU</span>' : '<span class="badge badge-gpu">GPU</span>');
+        badges.push(renderBackendBadge({ backend: m.device }));
         if (m.primary) badges.push('<span class="badge badge-primary">★ PRIMARY</span>');
         if (isLoaded) badges.push('<span class="badge badge-green">LOADED</span>');
         if (m.sidecar) {
@@ -4764,7 +4913,7 @@ const std::string_view kModelAdminUiHtml = R"MBUFO_UI(<!DOCTYPE html>
         const canPrimary = !m.sidecar && !m.primary && (!m.task || m.task === 'chat');
         const subText = m.path || (m.sidecar ? `${m.task || 'sidecar'} managed process` : '');
         return `
-          <div class="model-card ${dev === 'NPU' ? 'is-npu' : 'is-gpu'}${m.primary ? ' is-default' : ''}">
+          <div class="model-card ${devClassOf(dev)}${m.primary ? ' is-default' : ''}">
             <div class="model-top">
               <div>
                 <div class="model-id"><span class="dev-dot"></span><span>${escHtml(m.id)}</span></div>

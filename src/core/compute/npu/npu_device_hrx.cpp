@@ -314,6 +314,44 @@ std::unique_ptr<hrx::ext::bo> HrxSession::AllocBo(std::size_t bytes,
   }
 }
 
+std::unique_ptr<hrx::bo> HrxSession::ImportBo(void* host_ptr, std::size_t bytes,
+                                              std::string* error) {
+  if (host_ptr == nullptr || bytes == 0) {
+    if (error != nullptr)
+      *error = "ImportBo: null pointer or zero bytes";
+    return nullptr;
+  }
+  hrx_allocator_t alloc = hrx_device_allocator(hrx::rt().dev);
+  if (alloc == nullptr) {
+    if (error != nullptr)
+      *error = "ImportBo: no device allocator";
+    return nullptr;
+  }
+  hrx_buffer_params_t params{};
+  params.type = HRX_MEMORY_TYPE_HOST_VISIBLE | HRX_MEMORY_TYPE_HOST_CACHED |
+                HRX_MEMORY_TYPE_DEVICE_VISIBLE;
+  params.access = HRX_MEMORY_ACCESS_READ | HRX_MEMORY_ACCESS_WRITE;
+  params.usage = HRX_BUFFER_USAGE_DEFAULT;
+  params.queue_affinity = ~std::uint64_t{0};
+  hrx_buffer_t hbuf = nullptr;
+  const hrx_status_t st =
+      hrx_allocator_import_buffer(alloc, params, host_ptr, bytes, &hbuf);
+  if (!hrx_status_is_ok(st) || hbuf == nullptr) {
+    if (error != nullptr) {
+      *error = "ImportBo: hrx_allocator_import_buffer failed, status=" +
+               std::to_string(static_cast<int>(hrx_status_code(st)));
+    }
+    return nullptr;
+  }
+  auto bo = std::make_unique<hrx::bo>();
+  bo->hbuf_ = hbuf;
+  bo->mapped_ = host_ptr;
+  bo->size_ = bytes;
+  bo->owns_ = true;
+  bo->bind_offset_ = 0;
+  return bo;
+}
+
 bool HrxSession::BoCapWouldExceed(
     const std::vector<hrx_buffer_ref_t>& binds) const {
   if (bo_cap_ == static_cast<std::size_t>(-1))

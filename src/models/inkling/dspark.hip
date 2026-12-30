@@ -225,8 +225,8 @@ __global__ void StoreCtxKvF16Kernel(
     const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ k_norm, const float* __restrict__ v_norm,
     __half* __restrict__ k_cache, __half* __restrict__ v_cache,
-    std::uint32_t start_pos, std::uint32_t kv_heads, std::uint32_t head_dim,
-    float eps, float rope_theta) {
+    std::uint32_t start_pos, std::uint32_t ctx_rows, std::uint32_t kv_heads,
+    std::uint32_t head_dim, float eps, float rope_theta) {
   const std::uint32_t tok = blockIdx.x;
   const std::uint32_t h = blockIdx.y;
   const std::uint32_t tid = threadIdx.x;  // 0..63
@@ -237,7 +237,7 @@ __global__ void StoreCtxKvF16Kernel(
   const float* vsrc =
       v + (static_cast<std::size_t>(tok) * kv_heads + h) * head_dim;
   const std::size_t kv_off =
-      (static_cast<std::size_t>(pos) * kv_heads + h) * head_dim;
+      (static_cast<std::size_t>(pos % ctx_rows) * kv_heads + h) * head_dim;
 
   // K norm + NeoX RoPE
   const std::uint32_t i0 = tid;
@@ -474,8 +474,10 @@ __global__ void DsparkBlockAttnKernel(
     const __half* __restrict__ v_ctx, const __half* __restrict__ k_self,
     const __half* __restrict__ v_self, float* __restrict__ out,
     std::uint32_t anchor_pos, std::uint32_t n_block, std::uint32_t window,
-    std::uint32_t q_heads, std::uint32_t kv_heads, float scale) {
+    std::uint32_t ctx_rows, std::uint32_t q_heads, std::uint32_t kv_heads,
+    float scale) {
   // Non-causal attention over [ctx(lo..anchor_pos-1), self(0..n_block-1)].
+  // Context position p is stored in row p % ctx_rows.
   // grid = (n_block, q_heads), block = 32 (4 elems per lane, head_dim=128)
   const std::uint32_t tok = blockIdx.x;
   const std::uint32_t qh = blockIdx.y;
@@ -520,8 +522,12 @@ __global__ void DsparkBlockAttnKernel(
     m = m_new;
   };
 
-  for (std::uint32_t p = ctx_lo; p < ctx_end; ++p)
-    attend(k_ctx, v_ctx, p);
+  std::uint32_t row = ctx_lo % ctx_rows;
+  for (std::uint32_t p = ctx_lo; p < ctx_end; ++p) {
+    attend(k_ctx, v_ctx, row);
+    if (++row == ctx_rows)
+      row = 0U;
+  }
   for (std::uint32_t p = 0; p < n_block; ++p)
     attend(k_self, v_self, p);
 
@@ -1107,6 +1113,17 @@ std::unique_ptr<DsparkModel> DsparkModel::Load(const std::string& dspark_path,
   return m;
 }
 
+namespace {
+// Eagle3's middle layer looks this far back, the outer ones `window` rows.
+constexpr std::uint32_t kEagleGlobalWindow = 8192U;
+// Rows past the window: a rejected block must not overwrite rows still in use.
+constexpr std::uint32_t kEagleRingSlack = 64U;
+
+std::uint32_t EagleWindow(const DsparkModel::Impl& mi, std::uint32_t layer) {
+  return mi.layers[layer].sliding ? mi.window : kEagleGlobalWindow;
+}
+}  // namespace
+
 struct DsparkSession::Impl {
   const DsparkModel* model{nullptr};
   hipStream_t stream{nullptr};
@@ -1117,6 +1134,9 @@ struct DsparkSession::Impl {
   // Sized for the 5-layer DFlash2; DSpark uses the first 3.
   std::array<__half*, 5> k_ctx_cache{};
   std::array<__half*, 5> v_ctx_cache{};
+  // Position p lives in row p % ctx_rows. Eagle3 keeps one window per layer;
+  // the other drafters keep every position.
+  std::array<std::uint32_t, 5> ctx_rows{};
   std::uint32_t ctx_valid{0};  // DFlash2: highest injected position + 1
   std::uint32_t ctx_first{0};  // DFlash2: first valid position (gaps reset)
   // DFlash2 block scratch: [8, dim] rows x/h/q/k/v/y/g/u + conv coefficients.
@@ -1182,6 +1202,14 @@ struct DsparkSession::Impl {
   float* eagle_mk_slab{nullptr};
   std::uint32_t eagle_mk_base{0};
   std::uint32_t eagle_mk_count{0};
+  // Copy of the wrapped context at the prompt frontier.
+  std::array<__half*, DsparkModel::kNumLayers> fr_k_ctx{};
+  std::array<__half*, DsparkModel::kNumLayers> fr_v_ctx{};
+  float* fr_mk_slab{nullptr};
+  std::uint32_t fr_mk_base{0};
+  std::uint32_t fr_mk_count{0};
+  std::uint32_t fr_ctx_valid{0};
+  std::uint32_t fr_ctx_first{0};
   std::array<__half*, DsparkModel::kNumLayers> eagle_k_self{};
   std::array<__half*, DsparkModel::kNumLayers> eagle_v_self{};
 
@@ -1225,12 +1253,15 @@ std::unique_ptr<DsparkSession> DsparkSession::Create(const DsparkModel& model,
 
   const std::uint32_t n_draft_layers = model.NumLayers();
   for (std::uint32_t i = 0; i < n_draft_layers; ++i) {
-    if (!alloc(&im.k_ctx_cache[i],
-               static_cast<std::size_t>(max_context) * kv_dim * sizeof(__half),
+    im.ctx_rows[i] =
+        model.kind() == DsparkModel::Kind::kEagle3
+            ? std::min(max_context, EagleWindow(mi, i) + kEagleRingSlack)
+            : max_context;
+    const std::size_t ctx_bytes =
+        static_cast<std::size_t>(im.ctx_rows[i]) * kv_dim * sizeof(__half);
+    if (!alloc(&im.k_ctx_cache[i], ctx_bytes,
                "k_ctx") ||
-        !alloc(&im.v_ctx_cache[i],
-               static_cast<std::size_t>(max_context) * kv_dim * sizeof(__half),
-               "v_ctx")) {
+        !alloc(&im.v_ctx_cache[i], ctx_bytes, "v_ctx")) {
       return nullptr;
     }
   }
@@ -1538,7 +1569,7 @@ bool DsparkSession::CaptureContext(
                            im.d_k_ctx_tmp, im.d_v_ctx_tmp,
                            l.attn_k_ctx_norm, l.attn_v_ctx_norm,
                            im.k_ctx_cache[b], im.v_ctx_cache[b],
-                           start_pos + off, mi.kv_heads, mi.head_dim,
+                           start_pos + off, im.ctx_rows[b], mi.kv_heads, mi.head_dim,
                            mi.rms_eps, mi.rope_theta);
       }
     }
@@ -1627,7 +1658,7 @@ bool DsparkSession::CaptureContext(
         hipLaunchKernelGGL(
             StoreCtxKvF16Kernel, dim3(cnt, mi.kv_heads), dim3(mi.head_dim >> 1),
             0, im.stream, im.d2_pre, im.d2_vpre, ly.attn_k_norm, nullptr,
-            im.k_ctx_cache[l], im.v_ctx_cache[l], start_pos + off, mi.kv_heads,
+            im.k_ctx_cache[l], im.v_ctx_cache[l], start_pos + off, im.ctx_rows[l], mi.kv_heads,
             mi.head_dim, mi.rms_eps, mi.rope_theta);
       }
     }
@@ -1663,7 +1694,7 @@ bool DsparkSession::CaptureContext(
       hipLaunchKernelGGL(StoreCtxKvF16Kernel, dim3(cnt, mi.kv_heads),
                          dim3(mi.head_dim >> 1), 0, im.stream, im.d_k_ctx_tmp,
                          im.d_v_ctx_tmp, l.attn_k_ctx_norm, l.attn_v_ctx_norm,
-                         im.k_ctx_cache[b], im.v_ctx_cache[b], start_pos + off,
+                         im.k_ctx_cache[b], im.v_ctx_cache[b], start_pos + off, im.ctx_rows[b],
                          mi.kv_heads, mi.head_dim, mi.rms_eps, mi.rope_theta);
     }
   }
@@ -1804,7 +1835,7 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
                            im0.k_ctx_cache[b], im0.v_ctx_cache[b],
                            im0.eagle_k_self[b], im0.eagle_v_self[b], im0.d_attn,
                            anchor_pos, step + 1U,
-                           l.sliding ? mi.window : 8192U, mi.q_heads,
+                           l.sliding ? mi.window : kEagleGlobalWindow, im0.ctx_rows[b], mi.q_heads,
                            mi.kv_heads, attn_scale);
         DsparkGemm(l.attn_output, im0.d_attn, im0.d_x16, im0.d_wdq, wdq_bytes,
                    im0.d_preq, 256ULL * 1024ULL, im0.d_proj, 1U, H, q_dim,
@@ -1997,7 +2028,7 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
       hipLaunchKernelGGL(DsparkBlockAttnKernel, dim3(n_blk, mi.q_heads),
                          dim3(32), 0, im0.stream, im0.d2_q, im0.k_ctx_cache[l],
                          im0.v_ctx_cache[l], im0.k_self, im0.v_self, im0.d2_o,
-                         anchor_pos, n_blk, mi.window, mi.q_heads, mi.kv_heads,
+                         anchor_pos, n_blk, mi.window, im0.ctx_rows[l], mi.q_heads, mi.kv_heads,
                          attn_scale);
       (void)0;
       DsparkGemm(ly.attn_output, im0.d2_o, im0.d_x16, im0.d_wdq, wdq_bytes,
@@ -2175,7 +2206,7 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
     hipLaunchKernelGGL(DsparkBlockAttnKernel, dim3(n_blk, mi.q_heads), dim3(32),
                        0, im.stream, im.d_q, im.k_ctx_cache[b],
                        im.v_ctx_cache[b], im.k_self, im.v_self, im.d_attn,
-                       anchor_pos, n_blk, l.sliding ? mi.window : 0U,
+                       anchor_pos, n_blk, l.sliding ? mi.window : 0U, im.ctx_rows[b],
                        mi.q_heads, mi.kv_heads, attn_scale);
     DsparkGemm(l.attn_output, im.d_attn, im.d_x16, im.d_wdq, wdq_bytes,
                im.d_preq, 256ULL * 1024ULL, im.d_proj, n_blk, mi.hidden, q_dim,
@@ -2279,6 +2310,32 @@ bool DsparkSession::DraftBlock(std::int32_t anchor_token,
   return true;
 }
 
+namespace {
+// Splits positions [first, end) into contiguous runs of a ring of `rows`:
+// fn(device row, offset from first, count).
+template<typename Fn>
+bool ForEachCtxSpan(std::size_t first, std::size_t end, std::size_t rows,
+                    Fn&& fn) {
+  for (std::size_t p = first; p < end;) {
+    const std::size_t row = p % rows;
+    const std::size_t n = std::min(end - p, rows - row);
+    if (!fn(row, p - first, n))
+      return false;
+    p += n;
+  }
+  return true;
+}
+}  // namespace
+
+std::uint32_t DsparkSession::FirstContextRow(std::uint32_t layer,
+                                             std::uint32_t pos) const noexcept {
+  // Drafting at `pos` or later reads one window back.
+  if (impl_->model->kind() != DsparkModel::Kind::kEagle3)
+    return 0U;
+  const std::uint32_t window = EagleWindow(impl_->model->impl(), layer);
+  return pos > window ? pos - window : 0U;
+}
+
 std::size_t DsparkSession::SnapshotBytes(std::uint32_t pos) const noexcept {
   if (!impl_ || !impl_->model || pos == 0)
     return 0;
@@ -2286,12 +2343,73 @@ std::size_t DsparkSession::SnapshotBytes(std::uint32_t pos) const noexcept {
   const std::uint32_t clamped = std::min(pos, impl_->max_context);
   const std::size_t kv_dim =
       static_cast<std::size_t>(mi.kv_heads) * mi.head_dim;
-  std::size_t total = static_cast<std::size_t>(DsparkModel::kNumLayers) * 2ULL *
-                      clamped * kv_dim * sizeof(std::uint16_t);
+  std::size_t total = 0;
+  for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i)
+    total += 2ULL * (clamped - FirstContextRow(i, clamped)) * kv_dim *
+             sizeof(std::uint16_t);
   if (impl_->d_markov_ctx != nullptr) {
     total += static_cast<std::size_t>(clamped) * mi.hidden * sizeof(float);
   }
   return total;
+}
+
+bool DsparkSession::CopyFrontier(bool save, std::string* error_msg) {
+  auto& im = *impl_;
+  if (im.model->kind() != DsparkModel::Kind::kEagle3)
+    return true;  // every position is kept
+  const auto& mi = im.model->impl();
+  const std::size_t row_bytes =
+      static_cast<std::size_t>(mi.kv_heads) * mi.head_dim * sizeof(__half);
+  const std::size_t slab_bytes = 8ULL * mi.hidden * sizeof(float);
+  const auto alloc = [&](auto*& ptr, std::size_t bytes) {
+    if (ptr != nullptr)
+      return true;
+    void* dev = nullptr;
+    if (!CheckHip(hipMalloc(&dev, bytes), error_msg, "draft frontier"))
+      return false;
+    im.allocs.push_back(dev);
+    ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(dev);
+    return true;
+  };
+  const auto copy = [&](void* live, void* kept, std::size_t bytes) {
+    return CheckHip(hipMemcpyAsync(save ? kept : live, save ? live : kept,
+                                   bytes, hipMemcpyDeviceToDevice, im.stream),
+                    error_msg, "draft frontier copy");
+  };
+  for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
+    if (im.ctx_rows[i] == im.max_context)
+      continue;  // never wraps
+    const std::size_t bytes = im.ctx_rows[i] * row_bytes;
+    if (save && (!alloc(im.fr_k_ctx[i], bytes) || !alloc(im.fr_v_ctx[i], bytes)))
+      return false;
+    if (!copy(im.k_ctx_cache[i], im.fr_k_ctx[i], bytes) ||
+        !copy(im.v_ctx_cache[i], im.fr_v_ctx[i], bytes))
+      return false;
+  }
+  if (save && !alloc(im.fr_mk_slab, slab_bytes))
+    return false;
+  if (!copy(im.eagle_mk_slab, im.fr_mk_slab, slab_bytes))
+    return false;
+  if (save) {
+    im.fr_mk_base = im.eagle_mk_base;
+    im.fr_mk_count = im.eagle_mk_count;
+    im.fr_ctx_valid = im.ctx_valid;
+    im.fr_ctx_first = im.ctx_first;
+  } else {
+    im.eagle_mk_base = im.fr_mk_base;
+    im.eagle_mk_count = im.fr_mk_count;
+    im.ctx_valid = im.fr_ctx_valid;
+    im.ctx_first = im.fr_ctx_first;
+  }
+  return true;
+}
+
+bool DsparkSession::MarkFrontier(std::string* error_msg) {
+  return CopyFrontier(true, error_msg);
+}
+
+bool DsparkSession::RewindToFrontier(std::string* error_msg) {
+  return CopyFrontier(false, error_msg);
 }
 
 bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
@@ -2330,12 +2448,23 @@ bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
                     error_msg, what);
   };
   for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
-    out->k_ctx[i].resize(kv_elems);
-    out->v_ctx[i].resize(kv_elems);
-    if (!copy_d2h(out->k_ctx[i].data(), im.k_ctx_cache[i], kv_bytes,
-                  "dspark snap k_ctx") ||
-        !copy_d2h(out->v_ctx[i].data(), im.v_ctx_cache[i], kv_bytes,
-                  "dspark snap v_ctx")) {
+    const std::size_t skip =
+        static_cast<std::size_t>(FirstContextRow(i, pos)) * out->kv_dim;
+    out->k_ctx[i].resize(kv_elems - skip);
+    out->v_ctx[i].resize(kv_elems - skip);
+    if (!ForEachCtxSpan(
+            FirstContextRow(i, pos), pos, im.ctx_rows[i],
+            [&](std::size_t row, std::size_t at, std::size_t rows) {
+              const std::size_t dev = row * out->kv_dim;
+              const std::size_t host = at * out->kv_dim;
+              const std::size_t span = rows * out->kv_dim * sizeof(__half);
+              return copy_d2h(out->k_ctx[i].data() + host,
+                              im.k_ctx_cache[i] + dev, span,
+                              "dspark snap k_ctx") &&
+                     copy_d2h(out->v_ctx[i].data() + host,
+                              im.v_ctx_cache[i] + dev, span,
+                              "dspark snap v_ctx");
+            })) {
       return false;
     }
   }
@@ -2368,22 +2497,32 @@ bool DsparkSession::RestoreSnapshot(const Snapshot& snap,
   }
   const std::size_t kv_elems = static_cast<std::size_t>(snap.pos) * snap.kv_dim;
   for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
-    if (snap.k_ctx[i].size() != kv_elems || snap.v_ctx[i].size() != kv_elems) {
+    const std::size_t skip =
+        static_cast<std::size_t>(FirstContextRow(i, snap.pos)) * snap.kv_dim;
+    const std::size_t elems = kv_elems - skip;
+    if (snap.k_ctx[i].size() != elems || snap.v_ctx[i].size() != elems) {
       if (error_msg)
         *error_msg = "dspark: snapshot buffer size mismatch";
       return false;
     }
-    if (kv_elems > 0) {
-      if (!CheckHip(hipMemcpyAsync(im.k_ctx_cache[i], snap.k_ctx[i].data(),
-                                   kv_elems * sizeof(__half),
-                                   hipMemcpyHostToDevice, im.stream),
-                    error_msg, "dspark restore k_ctx") ||
-          !CheckHip(hipMemcpyAsync(im.v_ctx_cache[i], snap.v_ctx[i].data(),
-                                   kv_elems * sizeof(__half),
-                                   hipMemcpyHostToDevice, im.stream),
-                    error_msg, "dspark restore v_ctx")) {
-        return false;
-      }
+    if (!ForEachCtxSpan(
+            FirstContextRow(i, snap.pos), snap.pos, im.ctx_rows[i],
+            [&](std::size_t row, std::size_t at, std::size_t rows) {
+              const std::size_t dev = row * snap.kv_dim;
+              const std::size_t host = at * snap.kv_dim;
+              const std::size_t span = rows * snap.kv_dim * sizeof(__half);
+              return CheckHip(
+                         hipMemcpyAsync(im.k_ctx_cache[i] + dev,
+                                        snap.k_ctx[i].data() + host, span,
+                                        hipMemcpyHostToDevice, im.stream),
+                         error_msg, "dspark restore k_ctx") &&
+                     CheckHip(
+                         hipMemcpyAsync(im.v_ctx_cache[i] + dev,
+                                        snap.v_ctx[i].data() + host, span,
+                                        hipMemcpyHostToDevice, im.stream),
+                         error_msg, "dspark restore v_ctx");
+            })) {
+      return false;
     }
   }
   if (im.d_markov_ctx != nullptr) {
@@ -2622,7 +2761,7 @@ bool DsparkBatch::CaptureContext(
             im.k + static_cast<std::size_t>(row_off[i]) * kv_dim,
             im.v + static_cast<std::size_t>(row_off[i]) * kv_dim,
             l.attn_k_ctx_norm, l.attn_v_ctx_norm, s.k_ctx_cache[b],
-            s.v_ctx_cache[b], lane.pos, mi.kv_heads, mi.head_dim,
+            s.v_ctx_cache[b], lane.pos, s.ctx_rows[b], mi.kv_heads, mi.head_dim,
             mi.rms_eps, mi.rope_theta);
       }
     }
@@ -2695,7 +2834,7 @@ bool DsparkBatch::CaptureContext(
       hipLaunchKernelGGL(StoreCtxKvF16Kernel, dim3(lane.n, mi.kv_heads),
                          dim3(mi.head_dim >> 1), 0, stream, im.k + row * kv_dim,
                          im.v + row * kv_dim, ly.attn_k_norm, nullptr,
-                         s.k_ctx_cache[l], s.v_ctx_cache[l], lane.pos,
+                         s.k_ctx_cache[l], s.v_ctx_cache[l], lane.pos, s.ctx_rows[l],
                          mi.kv_heads, mi.head_dim, mi.rms_eps, mi.rope_theta);
       row += lane.n;
     }
@@ -2841,7 +2980,7 @@ bool DsparkBatch::DraftBlocks(std::span<Draft> lanes,
               im.q + static_cast<std::size_t>(i) * q_dim, s.k_ctx_cache[b],
               s.v_ctx_cache[b], s.eagle_k_self[b], s.eagle_v_self[b],
               im.o + static_cast<std::size_t>(i) * q_dim, lanes[i].anchor_pos,
-              step + 1U, l.sliding ? mi.window : 8192U, mi.q_heads,
+              step + 1U, l.sliding ? mi.window : kEagleGlobalWindow, s.ctx_rows[b], mi.q_heads,
               mi.kv_heads, attn_scale);
         }
         project(l.attn_output, im.o, im.feats, H, q_dim);
@@ -2989,7 +3128,7 @@ bool DsparkBatch::DraftBlocks(std::span<Draft> lanes,
                          s.k_ctx_cache[l], s.v_ctx_cache[l],
                          im.k_self + row * kv_dim, im.v_self + row * kv_dim,
                          im.o + row * q_dim, lanes[i].anchor_pos, kBlock,
-                         mi.window, mi.q_heads, mi.kv_heads, attn_scale);
+                         mi.window, s.ctx_rows[l], mi.q_heads, mi.kv_heads, attn_scale);
     }
     project(ly.attn_output, im.o, im.y, hidden, q_dim);
     hipLaunchKernelGGL(DflashConvAddNormKernel, dim3(rows), dim3(768), 0,

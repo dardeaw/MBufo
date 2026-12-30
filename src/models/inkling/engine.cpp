@@ -23,20 +23,34 @@
 #endif
 #include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "src/core/compute/gemm/gemm.hpp"
+#if defined(MBUFO_ENABLE_NPU)
+#if defined(MBUFO_NPU_MIKE_XRT)
+#include "src/core/compute/npu/fusion_expert_offload.hpp"
+#include "src/core/compute/npu/fusion_xrt_backend.hpp"
+#endif
+#include <mutex>
+#include <span>
+#include <unordered_map>
+#endif
+#include "src/core/compute/attention/blocked_kv.hpp"
 #include "src/core/engine/attention_contract.hpp"
 #include "src/core/hip/pinned_copy.hpp"
+#include "src/core/platform/prefault.hpp"
 #include "src/core/quant/ggml_dequant.hpp"
 #include "src/core/quant/parallel.hpp"
 #include "src/models/inkling/kernels/kernels.hpp"
 #include "src/models/inkling/stream_wait.hpp"
-#include "src/core/compute/attention/blocked_kv.hpp"
 
 namespace blocked_kv = ::mbufo::core::compute::blocked_kv;
 
 namespace mbufo::models::inkling {
+
+struct LayerWeights;
+bool UsesF16Stream(const LayerWeights& lw, bool is_global, std::uint32_t n);
 namespace {
 // Anonymous RW host copy backing (mmap on POSIX, VirtualAlloc on Windows).
 // Returns nullptr on failure; AnonFree releases either allocation kind.
@@ -59,6 +73,13 @@ inline void AnonFree(void* pointer, std::size_t bytes) noexcept {
 #endif
 
 constexpr std::uint32_t kChunk = 2048;              // mirrors Session::kChunk
+
+// Splits what is left of a prompt into equal chunks. A short tail would fall
+// below the batch sizes the NPU matmuls need.
+inline std::uint32_t PrefillChunkSize(std::uint32_t remaining) {
+  const std::uint32_t count = (remaining + kChunk - 1U) / kChunk;
+  return count <= 1U ? remaining : (remaining + count - 1U) / count;
+}
 constexpr float kAttnScale = 0.08838834764831845F;  // 1/sqrt(128)
 constexpr float kResAttnScale = 0.02083333333333333F;  // 1/sqrt(2304), documented choice
 constexpr float kQkClip = 22.627416610717773F;
@@ -395,14 +416,9 @@ std::uint16_t Bf16ToF16Bits(std::uint16_t b) noexcept {
 }
 
 void DropMappedPages(const void* data, std::size_t bytes) noexcept {
-  if (data == nullptr || bytes < 4096) return;
-  const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(data);
-  const std::uintptr_t start = addr & ~std::uintptr_t(4095);
-  const std::size_t len =
-      (addr + bytes - start + 4095) & ~std::uintptr_t(4095);
-#if !defined(_WIN32)
-  (void)madvise(reinterpret_cast<void*>(start), len, MADV_DONTNEED);
-#endif
+  if (bytes < 4096)
+    return;
+  ::mbufo::platform::ReleaseMappedPages(data, bytes);
 }
 
 bool CopyMappedRegion(const core::GgufMappedRegion& source, void* copy,
@@ -659,7 +675,7 @@ bool ConvertLoadTimeFormats(ModelWeights& w,
   };
   std::vector<Task> tasks;
   tasks.reserve(2 + w.layers.size() * 23);
-  tasks.push_back({&w.token_embd, nullptr, Task::Mode::kF16});
+  tasks.push_back({&w.token_embd, nullptr, Task::Mode::kKeepQ8OrF16});
   // Output stays in its GGUF precision (Q8_0): the lm_head GEMV then
   // rides the narrow Q8_0 decode path instead of a scalar F16 GEMV
   // (measured ~55ms/token for the F16 path on integrated GPUs).
@@ -1142,6 +1158,157 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
         m->weights_->config.vocab_size, error_msg);
     if (!m->dspark_) return nullptr;
   }
+  if (options.device_target == "fusion") {
+#if defined(MBUFO_ENABLE_NPU) && defined(MBUFO_NPU_MIKE_XRT)
+    const auto& cfg = m->weights_->config;
+    const std::uint32_t h = cfg.hidden_size;
+    const std::uint32_t q_dim = cfg.num_q_heads * cfg.head_dim;
+    const std::uint32_t kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    const std::uint32_t qkvg_n = q_dim + kv_dim + kv_dim + q_dim;
+    const auto& l0 = m->weights_->layers[0];
+    core::npu::FusionGroupDesc g_qkvg;
+    g_qkvg.shape = {
+        .name = "qkv_gate",
+        .tokens = 2048,
+        .k = h,
+        .n_tile = 1024,
+        .total_n = qkvg_n,
+        .member_count = 4,
+        .layers = cfg.num_layers,
+        .packed_3bo = true,
+    };
+    g_qkvg.input_is_f16 = true;
+    g_qkvg.members = {
+        {kv_dim, l0.wk.type},
+        {kv_dim, l0.wv.type},
+        {q_dim, l0.wq.type},  // q and gate adjacent, as in the q_gate group
+        {q_dim, l0.attn_gate.type},
+    };
+    core::npu::FusionGroupDesc g_o;
+    g_o.shape = {
+        .name = "attn_o",
+        .tokens = 2048,
+        .k = q_dim,
+        .n_tile = 1024,
+        .total_n = h,
+        .member_count = 1,
+        .layers = cfg.num_layers,
+        .packed_3bo = true,
+    };
+    g_o.input_is_f16 = true;
+    g_o.members = {{h, l0.wo.type}};
+    core::npu::FusionGroupDesc g_qg;
+    g_qg.shape = {
+        .name = "q_gate",
+        .tokens = 2048,
+        .k = h,
+        .n_tile = 1024,
+        .total_n = q_dim + q_dim,
+        .member_count = 2,
+        .layers = cfg.num_layers,
+        .packed_3bo = true,
+    };
+    g_qg.input_is_f16 = true;
+    g_qg.members = {
+        {q_dim, l0.wq.type},
+        {q_dim, l0.attn_gate.type},
+    };
+    const core::npu::FusionGroupDesc descs[3] = {g_qkvg, g_o, g_qg};
+    m->fusion_ = core::npu::CreateXrt3BoFusionBackend("inkling_proj_group_xrt",
+                                                      descs, error_msg);
+    if (!m->fusion_)
+      return nullptr;
+    for (std::uint32_t li = 0; li < cfg.num_layers; ++li) {
+      const auto& lw = m->weights_->layers[li];
+      // Global layers and the later loop passes feed K and V separately, so
+      // only q and gate run there; the other passes run all four.
+      const bool all_four = !lw.is_swa;
+      if (all_four) {
+        const void* qkvg_ptrs[4] = {lw.wk.data, lw.wv.data, lw.wq.data,
+                                    lw.attn_gate.data};
+        if (!m->fusion_->PackGroup(0, li, qkvg_ptrs, error_msg))
+          return nullptr;
+      }
+      const void* o_ptrs[1] = {lw.wo.data};
+      if (!m->fusion_->PackGroup(1, li, o_ptrs, error_msg))
+        return nullptr;
+      if (all_four) {
+        if (li >= cfg.loop_core_start && li < cfg.loop_core_end &&
+            !m->fusion_->ShareGroup(2, li, 0, 2, error_msg))
+          return nullptr;
+      } else {
+        const void* qg_ptrs[2] = {lw.wq.data, lw.attn_gate.data};
+        if (!m->fusion_->PackGroup(2, li, qg_ptrs, error_msg))
+          return nullptr;
+      }
+    }
+    if (std::ranges::all_of(m->weights_->layers,
+                            [](const auto& l) { return l.has_trellis; })) {
+      core::npu::ExpertOffloadDesc experts;
+      experts.hidden = h;
+      experts.ff = cfg.expert_ffn_size;
+      experts.experts = cfg.expert_count;
+      experts.top_k = 8U;
+      experts.max_tokens = kChunk;
+      experts.lanes = Model::kGroupChunks;
+      for (std::uint32_t li = 0; li < cfg.num_layers; ++li) {
+        const auto& lw = m->weights_->layers[li];
+        const auto view = [&](const TrellisExpertWeights& w, std::uint32_t rows,
+                              std::uint32_t cols) {
+          return core::quant::trellis::TrellisExpertView{
+              static_cast<const std::uint32_t*>(w.data.device),
+              static_cast<const std::int32_t*>(w.index.device),
+              static_cast<const float*>(w.scale.device),
+              static_cast<const std::int32_t*>(
+                  m->weights_->trellis_codebook.device),
+              rows,
+              cols};
+        };
+        const auto index = [&](const TrellisExpertWeights& w) {
+          const auto* p = static_cast<const std::int32_t*>(w.index.data);
+          return std::vector<std::int32_t>(p, p + 2U * cfg.expert_count);
+        };
+        experts.layers.push_back({view(lw.trellis_gu, 2U * experts.ff, h),
+                                  view(lw.trellis_dn, h, experts.ff),
+                                  index(lw.trellis_gu), index(lw.trellis_dn)});
+      }
+      if (!core::npu::EnableExpertOffload(m->fusion_.get(), std::move(experts),
+                                          error_msg)) {
+        return nullptr;
+      }
+    }
+    // Groups hand F16 rows to one expert batch that the NPU shares.
+    // Only the Eagle drafter can follow a group (see GroupsChunks).
+    if (m->fusion_->ExpertOffload() != nullptr &&
+        (m->dspark_ == nullptr ||
+         m->dspark_->kind() == DsparkModel::Kind::kEagle3) &&
+        std::ranges::all_of(m->weights_->layers, [](const auto& l) {
+          return UsesF16Stream(l, l.is_swa, kChunk);
+        })) {
+      for (std::uint32_t i = 1; i < Model::kGroupChunks; ++i) {
+        m->prefill_lanes_.push_back(std::unique_ptr<Session>(new Session(
+            // The model owns the lane, so the lane must not keep it alive.
+            std::shared_ptr<Model>(std::shared_ptr<Model>(), m.get()))));
+        if (!m->prefill_lanes_.back()->InitScratch(Session::ScratchRole::kLane,
+                                                   error_msg))
+          return nullptr;
+      }
+    }
+    std::fprintf(
+        stderr,
+        "[fusion] inkling fusion ready (min_tokens=%u, expert_offload=%d, "
+        "resident=%.1f MiB)\n",
+        m->fusion_min_tokens_, m->fusion_->ExpertOffload() != nullptr ? 1 : 0,
+        static_cast<double>(m->fusion_->ResidentBytes()) / (1024.0 * 1024.0));
+#else
+    if (error_msg != nullptr) {
+      *error_msg =
+          "inkling: device='fusion' requires MBUFO_ENABLE_NPU and "
+          "MBUFO_NPU_MIKE_XRT";
+    }
+    return nullptr;
+#endif
+  }
   return m;
 }
 
@@ -1246,7 +1413,15 @@ std::size_t Model::ResidentBytes() const noexcept {
   acc(weights_->trellis_codebook);
   if (vision_ != nullptr) total += vision_->ResidentBytes();
   if (dspark_ != nullptr) total += dspark_->ResidentBytes();
+  if (fusion_ != nullptr)
+    total += fusion_->ResidentBytes();
+  for (const auto& lane : prefill_lanes_)
+    total += lane->ScratchBytes();
   return total;
+}
+
+std::uint32_t Model::MaxPrefillStep() const noexcept {
+  return prefill_lanes_.empty() ? kChunk : kGroupChunks * kChunk;
 }
 
 Session::Session(std::shared_ptr<Model> model) : model_(std::move(model)) {}
@@ -1301,13 +1476,12 @@ Session::~Session() {
   if (stream_ != nullptr) (void)hipStreamDestroy(stream_);
 }
 
-bool Session::Init(std::string* error_msg) {
+bool Session::InitScratch(ScratchRole role, std::string* error_msg) {
   if (!Check(hipStreamCreateWithFlags(&stream_, hipStreamNonBlocking),
              error_msg, "stream create")) {
     return false;
   }
   const auto& cfg = model_->weights_->config;
-  const std::size_t ctx = model_->MaxContext();
   const std::size_t h = cfg.hidden_size;
   const std::size_t q_dim =
       static_cast<std::size_t>(cfg.num_q_heads) * cfg.head_dim;
@@ -1317,9 +1491,25 @@ bool Session::Init(std::string* error_msg) {
       static_cast<std::size_t>(cfg.num_q_heads) * cfg.rel_dim;
   const std::size_t fused = static_cast<std::size_t>(cfg.expert_ffn_size) * 2;
   const std::size_t ff = cfg.expert_ffn_size;
-  const std::size_t slots = static_cast<std::size_t>(kChunk) * kTopK;
+  const std::size_t moe_rows = kChunk;
+  const std::size_t slots = moe_rows * kTopK;
   const std::size_t x16_cols =
       std::max(std::max(h, q_dim), static_cast<std::size_t>(2) * h);
+  // Block boundaries push their input to the bank; mixing needs a free slot.
+  if (cfg.attn_res_block != 0) {
+    max_snaps_ = std::max(
+        5U,
+        (cfg.num_layers + cfg.attn_res_block - 1U) / cfg.attn_res_block + 1U);
+  }
+  // Trellis experts activate straight into the quantized rows.
+  const bool trellis = std::ranges::all_of(
+      model_->weights_->layers, [](const auto& l) { return l.has_trellis; });
+  const std::size_t dense_slots = trellis ? 2U : slots;
+  // Batches the NPU shares keep their outputs in its staging.
+  const std::size_t gu_slots =
+      model_->fusion_ != nullptr && model_->fusion_->ExpertOffload() != nullptr
+          ? kExpertOffloadMinTokens * kTopK
+          : slots;
   moe_tile_cap_ = (slots + cfg.expert_count * 15) / 16 + cfg.expert_count + 1;
   // Blocked KV modes (shared blocked_kv layout, see blocked_kv_codec.hpp):
   //   kF16   all-half planes (baseline)
@@ -1428,11 +1618,39 @@ bool Session::Init(std::string* error_msg) {
     return true;
   };
 
-  // Per-slot expert rows are F16 on wide batches; the F32 paths fill at most n
-  // rows (or 8 * kTopK slots), so half the slots cover both.
+  // What a chunk carries from layer to layer.
   if (!alloc(&d_tokens_, kChunk, "d_tokens") || !alloc(&d_pos_, 1, "d_pos") ||
       !alloc(&d_store_pos_, 1, "d_store_pos") ||
-      !alloc(&d_linear_k_,
+      !alloc(&d_hidden_, kChunk * h, "d_hidden") ||
+      !alloc(&d_prevbank_, kChunk * static_cast<std::size_t>(2) * h,
+             "d_prevbank") ||
+      !alloc(&d_snaps_, kChunk * static_cast<std::size_t>(max_snaps_ - 1U) * h,
+             "d_snaps")) {
+    return false;
+  }
+  wdq_elems_ = std::max(q_dim * h, static_cast<std::size_t>(fused) * h);
+  preq_bytes_ = 256ULL * 1024ULL;
+  // Rank-64 F16 gates are applied without materializing their logits.
+  const auto half = [](const TensorRef& t) {
+    return t.device == nullptr || t.type == core::GgmlType::kF16;
+  };
+  const bool fused_gates =
+      cfg.loop_gate_rank == 64U &&
+      std::ranges::all_of(model_->weights_->layers, [&](const auto& l) {
+        return std::ranges::all_of(
+            std::array{&l.loop_attn, &l.loop_k, &l.loop_v, &l.loop_mlp},
+            [&](const LoopTensors* t) {
+              return half(t->forget) && half(t->gain);
+            });
+      });
+  const std::size_t gate_rows = fused_gates ? 1U : kChunk;
+  // Wide batches mix and fuse in F16 rows; F32 rows are left to batches that
+  // fit in half the elements.
+  bool half_mixes = true;
+  for (std::uint32_t l = 0; l < cfg.num_layers; ++l)
+    half_mixes = half_mixes && HalfMixes(l, kChunk / 2U + 1U);
+  const std::size_t mix_elems = kChunk * h / (half_mixes ? 2U : 1U);
+  if (!alloc(&d_linear_k_,
              (static_cast<std::size_t>(cfg.sliding_window) + kChunk) *
                  kv_row_stride_k_,
              "d_linear_k") ||
@@ -1440,11 +1658,10 @@ bool Session::Init(std::string* error_msg) {
              (static_cast<std::size_t>(cfg.sliding_window) + kChunk) *
                  kv_row_stride_v_,
              "d_linear_v") ||
-      !alloc(&d_hidden_, kChunk * h, "d_hidden") ||
       !alloc(&d_normed_, kChunk * h, "d_normed") ||
-      !alloc(&d_fuse_a_, kChunk * h, "d_fuse_a") ||
-      !alloc(&d_fuse_b_, kChunk * h, "d_fuse_b") ||
-      !alloc(&d_fuse_c_, kChunk * h, "d_fuse_c") ||
+      !alloc(&d_fuse_a_, mix_elems, "d_fuse_a") ||
+      !alloc(&d_fuse_b_, mix_elems, "d_fuse_b") ||
+      !alloc(&d_fuse_c_, mix_elems, "d_fuse_c") ||
       !alloc(&d_q_, kChunk * q_dim, "d_q") ||
       !alloc(&d_k_, kChunk * kv_dim, "d_k") ||
       !alloc(&d_v_, kChunk * kv_dim, "d_v") ||
@@ -1457,19 +1674,45 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_proj_out_, kChunk * h, "d_proj_out") ||
       !alloc(&d_conv_delta_, kChunk * 32, "d_conv_delta") ||
       !alloc(&d_tau_, kChunk, "d_tau") ||
-      !alloc(&d_router_logits_, kChunk * cfg.expert_count, "d_router") ||
+      !alloc(&d_x16_, kChunk * x16_cols, "d_x16") ||
+      !alloc(&d_moe_out_, moe_rows * h, "d_moe_out") ||
+      !alloc(&d_pair_, mix_elems + kChunk * h, "d_pair") ||
+      !alloc(&d_g64_, kChunk * cfg.loop_gate_rank, "d_g64") ||
+      !alloc(&d_fg_, gate_rows * h, "d_fg") ||
+      !alloc(&d_mg_, gate_rows * h, "d_mg") ||
+      !alloc(&d_msg_, mix_elems, "d_msg") ||
+      !alloc(&d_kvmsg_, mix_elems, "d_kvmsg") ||
+      !alloc(&d_msgv_, mix_elems, "d_msgv") ||
+      !alloc(&d_msgm_, mix_elems, "d_msgm")) {
+    return false;
+  }
+  void* wdq = nullptr;
+  void* preq = nullptr;
+  if (!Check(hipMalloc(&wdq, wdq_elems_ * sizeof(__half)), error_msg,
+             "d_wdq")) {
+    return false;
+  }
+  d_wdq_ = static_cast<__half*>(wdq);
+  arena_.push_back(wdq);
+  if (!Check(hipMalloc(&preq, preq_bytes_), error_msg, "d_preq"))
+    return false;
+  d_preq_ = preq;
+  arena_.push_back(preq);
+  // Per-slot expert rows are F16 on wide batches; the F32 paths fill at most n
+  // rows (or 8 * kTopK slots), so half the slots cover both.
+  if (!alloc(&d_router_logits_, moe_rows * cfg.expert_count, "d_router") ||
       !alloc(&d_exp_ids_, slots, "d_exp_ids") ||
       !alloc(&d_exp_weights_, slots, "d_exp_weights") ||
-      !alloc(&d_x16_, kChunk * x16_cols, "d_x16") ||
-      !alloc(&d_expert_in16_, kChunk * h, "d_expert_in16") ||
-      !alloc(&d_expert_gu_, slots * fused / 2, "d_expert_gu") ||
-      !alloc(&d_expert_act_, slots * ff / 2, "d_expert_act") ||
-      !alloc(&d_expert_act16_, slots * ff, "d_expert_act16") ||
-      !alloc(&d_expert_down_, slots * h / 2, "d_expert_down") ||
-      !alloc(&d_trellis_q_, slots * h, "d_trellis_q") ||
+      !alloc(&d_expert_in16_, moe_rows * h, "d_expert_in16") ||
+      !alloc(&d_expert_gu_, gu_slots * fused / 2, "d_expert_gu") ||
+      !alloc(&d_expert_act_, dense_slots * ff / 2, "d_expert_act") ||
+      !alloc(&d_expert_act16_, dense_slots * ff, "d_expert_act16") ||
+      !alloc(&d_expert_down_, trellis && h <= fused ? 0U : slots * h / 2,
+             "d_expert_down") ||
+      !alloc(&d_trellis_q_, slots * ff, "d_trellis_q") ||
       !alloc(&d_trellis_scale_, slots * 4, "d_trellis_scale") ||
-      !alloc(&d_trellis_part_, 64ULL * 4ULL * h * sizeof(float), "d_trellis_part") ||
-      !alloc(&d_moe_out_, kChunk * h, "d_moe_out") ||
+      !alloc(&d_trellis_part_, 64ULL * 4ULL * h * sizeof(float),
+             "d_trellis_part") ||
       !alloc(&d_moe_counts_, cfg.expert_count, "d_moe_counts") ||
       !alloc(&d_moe_pad_bounds_, cfg.expert_count + 1, "d_moe_pad_bounds") ||
       !alloc(&d_moe_cursors_, cfg.expert_count, "d_moe_cursors") ||
@@ -1482,22 +1725,16 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_moe_tiles_,
              (slots + cfg.expert_count * 15) / 16 + cfg.expert_count + 1,
              "d_moe_tiles") ||
-      !alloc(&d_moe_n_tiles_, 1, "d_moe_n_tiles") ||
-      !alloc(&d_pair_, kChunk * h * 2, "d_pair") ||
-      !alloc(&d_g64_, kChunk * cfg.loop_gate_rank, "d_g64") ||
-      !alloc(&d_fg_, kChunk * h, "d_fg") ||
-      !alloc(&d_mg_, kChunk * h, "d_mg") ||
-      !alloc(&d_msg_, kChunk * h, "d_msg") ||
-      !alloc(&d_kvmsg_, kChunk * h, "d_kvmsg") ||
-      !alloc(&d_msgv_, kChunk * h, "d_msgv") ||
-      !alloc(&d_msgm_, kChunk * h, "d_msgm") ||
-      !alloc(&d_prevbank_, kChunk * static_cast<std::size_t>(2) * h,
-             "d_prevbank") ||
-      !alloc(&d_snaps_, kChunk * static_cast<std::size_t>(kMaxSnaps) * h,
-             "d_snaps") ||
-      !alloc(&d_h5_, kChunk * h, "d_h5") ||
-      !alloc(&d_hsave_, kChunk * h, "d_hsave") ||
-      !alloc(&d_logits_, vocab_rows_, "d_logits") ||
+      !alloc(&d_moe_n_tiles_, 1, "d_moe_n_tiles")) {
+    return false;
+  }
+  // The trellis paths turn the gate/up rows into quantized rows before the
+  // down matmul writes, so both outputs use one buffer.
+  if (trellis && h <= fused)
+    d_expert_down_ = d_expert_gu_;
+  if (role != ScratchRole::kSession)
+    return model_->dspark_ == nullptr || AllocDraftTaps(error_msg);
+  if (!alloc(&d_logits_, vocab_rows_, "d_logits") ||
       !alloc(&d_all_logits_,
              static_cast<std::size_t>(kMaxSegments) * vocab_rows_,
              "d_all_logits") ||
@@ -1515,25 +1752,49 @@ bool Session::Init(std::string* error_msg) {
     arena_.push_back(dev);
   }
 
-  wdq_elems_ = std::max(q_dim * h, static_cast<std::size_t>(fused) * h);
-  {
-    void* dev = nullptr;
-    if (!Check(hipMalloc(&dev, wdq_elems_ * sizeof(__half)), error_msg,
-               "d_wdq")) {
-      return false;
-    }
-    d_wdq_ = static_cast<__half*>(dev);
-    arena_.push_back(dev);
+  return model_->dspark_ == nullptr || AllocDraftTaps(error_msg);
+}
+
+std::size_t Session::ScratchBytes() const noexcept {
+  std::size_t total = 0;
+  for (void* p : arena_) {
+    std::size_t bytes = 0;
+    if (hipMemPtrGetInfo(p, &bytes) == hipSuccess)
+      total += bytes;
   }
-  preq_bytes_ = 256ULL * 1024ULL;
-  {
+  return total;
+}
+
+bool Session::AllocDraftTaps(std::string* error_msg) {
+  const std::size_t bytes =
+      kChunk * model_->weights_->config.hidden_size * sizeof(float);
+  const auto alloc = [&](float** ptr, const char* what) {
     void* dev = nullptr;
-    if (!Check(hipMalloc(&dev, preq_bytes_), error_msg, "d_preq")) {
+    if (!Check(hipMalloc(&dev, bytes), error_msg, what))
       return false;
-    }
-    d_preq_ = dev;
+    *ptr = static_cast<float*>(dev);
     arena_.push_back(dev);
-  }
+    return true;
+  };
+  // A drafter reads one set of taps, so only that set is captured. Its last
+  // tap is d_hidden_ itself.
+  eagle_taps_ = model_->dspark_->kind() == DsparkModel::Kind::kEagle3;
+  if (eagle_taps_)
+    return alloc(&d_eagle1_, "d_eagle1") && alloc(&d_eagle2_, "d_eagle2") &&
+           alloc(&d_eagle3_, "d_eagle3");
+  return alloc(&d_dspark_h5_, "d_dspark_h5") &&
+         alloc(&d_dspark_h23_, "d_dspark_h23") &&
+         alloc(&d_dspark_h41_, "d_dspark_h41");
+}
+
+bool Session::Init(std::string* error_msg) {
+  if (!InitScratch(ScratchRole::kSession, error_msg))
+    return false;
+  const auto& cfg = model_->weights_->config;
+  const std::size_t ctx = model_->MaxContext();
+  const std::size_t h = cfg.hidden_size;
+  const std::size_t kv_dim =
+      static_cast<std::size_t>(cfg.num_kv_heads) * cfg.head_dim;
 
   const std::uint32_t num_loop_layers =
       (cfg.loop_core_end > cfg.loop_core_start)
@@ -1640,24 +1901,15 @@ bool Session::Init(std::string* error_msg) {
       arena_.push_back(dev);
       return true;
     };
-    const std::size_t h_bytes = kChunk * h * sizeof(float);
-    if (!alloc_arena(d_dspark_h5_, h_bytes, "d_dspark_h5") ||
-        !alloc_arena(d_dspark_h23_, h_bytes, "d_dspark_h23") ||
-        !alloc_arena(d_dspark_h41_, h_bytes, "d_dspark_h41") ||
-        !alloc_arena(d_dspark_h48_, h_bytes, "d_dspark_h48") ||
-        !alloc_arena(d_all_argmax_,
+    if (!alloc_arena(d_all_argmax_,
                      DsparkModel::kBlockSize * sizeof(std::int32_t),
-                     "d_all_argmax")) {
+                     "d_all_argmax") ||
+        !alloc_arena(
+            d_ring_rows_,
+            k_cache_.size() * DsparkModel::kBlockSize *
+                (static_cast<std::size_t>(kv_row_stride_k_) + kv_row_stride_v_),
+            "d_ring_rows")) {
       return false;
-    }
-    if (model_->dspark_->kind() == DsparkModel::Kind::kEagle3) {
-      eagle_taps_ = true;
-      if (!alloc_arena(d_eagle1_, h_bytes, "d_eagle1") ||
-          !alloc_arena(d_eagle2_, h_bytes, "d_eagle2") ||
-          !alloc_arena(d_eagle3_, h_bytes, "d_eagle3") ||
-          !alloc_arena(d_eagle4_, h_bytes, "d_eagle4")) {
-        return false;
-      }
     }
     sconv_bk_k_.assign(cfg.num_layers, nullptr);
     sconv_bk_v_.assign(cfg.num_layers, nullptr);
@@ -1713,7 +1965,7 @@ bool LoopTensorsEmpty(const LoopTensors& lt) {
 
 bool Session::FuseHidden(const float* h, const float* msg,
                          const LoopTensors& lt, float* out, std::uint32_t n,
-                         std::string* error_msg) {
+                         bool half, std::string* error_msg) {
   auto prof_fh = std::chrono::steady_clock::now();
   (void)ProfTick(stream_, &prof_fh);
   const auto& cfg = model_->weights_->config;
@@ -1735,9 +1987,17 @@ bool Session::FuseHidden(const float* h, const float* msg,
   }
   const bool wide = n > core::compute::gemm::kQuantGemvMultiMaxTokens &&
                     lt.down.type == core::GgmlType::kF16;
-  kernels::PairNormConcat(h, msg, d_pair_, wide ? d_x16_ : nullptr, n,
-                          static_cast<std::uint32_t>(hs), cfg.rms_norm_eps,
-                          stream_);
+  const auto as_half = [](const float* p) {
+    return reinterpret_cast<const __half*>(p);
+  };
+  if (half)
+    kernels::PairNormConcat(as_half(h), as_half(msg), d_x16_, n,
+                            static_cast<std::uint32_t>(hs), cfg.rms_norm_eps,
+                            stream_);
+  else
+    kernels::PairNormConcat(h, msg, d_pair_, wide ? d_x16_ : nullptr, n,
+                            static_cast<std::uint32_t>(hs), cfg.rms_norm_eps,
+                            stream_);
   if (wide) {
     if (core::compute::gemm::QuantGemmPrefill(
             lt.down.device, static_cast<int>(lt.down.type), d_x16_, d_g64_, n,
@@ -1752,9 +2012,15 @@ bool Session::FuseHidden(const float* h, const float* msg,
                 preq_bytes_, d_g64_, n, rank,
                 static_cast<std::uint32_t>(hs) * 2, stream_);
   }
-  if (lt.forget.type == core::GgmlType::kF16 &&
-      lt.gain.type == core::GgmlType::kF16 &&
-      ((n <= 8U && rank <= 64U) || (n > 8U && rank == 64U))) {
+  if (half) {
+    kernels::FuseGateProjApply(as_half(h), as_half(msg), d_g64_,
+                               static_cast<const __half*>(lt.forget.device),
+                               static_cast<const __half*>(lt.gain.device),
+                               reinterpret_cast<__half*>(out), n,
+                               static_cast<std::uint32_t>(hs), stream_);
+  } else if (lt.forget.type == core::GgmlType::kF16 &&
+             lt.gain.type == core::GgmlType::kF16 &&
+             ((n <= 8U && rank <= 64U) || (n > 8U && rank == 64U))) {
     kernels::FuseGateProjApply(
         h, msg, d_g64_, static_cast<const __half*>(lt.forget.device),
         static_cast<const __half*>(lt.gain.device), out, n,
@@ -1800,9 +2066,28 @@ bool UsesF16Stream(const LayerWeights& lw, bool is_global, std::uint32_t n) {
           (dense(lw.attn_k_conv_proj) && dense(lw.attn_v_conv_proj)));
 }
 
+bool Session::HalfMixes(std::uint32_t layer, std::uint32_t n) const {
+  const auto& cfg = model_->weights_->config;
+  const auto& lw = model_->weights_->layers[layer];
+  if (!UsesF16Stream(lw, lw.is_swa, n) || lw.attn_res_query.empty() ||
+      lw.ffn_res_query.empty() || (lw.is_swa && lw.attn_res_query.rows != 3U) ||
+      !kernels::HalfRowsSupported(cfg.hidden_size))
+    return false;
+  if (layer < cfg.loop_core_start || layer >= cfg.loop_core_end)
+    return true;
+  const auto fused = [](const LoopTensors& t) {
+    return !LoopTensorsEmpty(t) && t.down.type == core::GgmlType::kF16 &&
+           t.forget.type == core::GgmlType::kF16 &&
+           t.gain.type == core::GgmlType::kF16;
+  };
+  return cfg.loop_gate_rank == 64U && fused(lw.loop_attn) && fused(lw.loop_k) &&
+         fused(lw.loop_v) && fused(lw.loop_mlp);
+}
+
 bool Session::ForwardMoeTrellis(const LayerWeights& lw, const float* ffn_in,
                                 const __half* ffn_in16, float* moe_out,
-                                std::uint32_t n, std::string* error_msg) {
+                                std::uint32_t n, std::uint32_t layer,
+                                std::string* error_msg) {
   auto prof_t = std::chrono::steady_clock::now();
   namespace gemm = core::compute::gemm;
   const auto& cfg = model_->weights_->config;
@@ -1890,7 +2175,78 @@ bool Session::ForwardMoeTrellis(const LayerWeights& lw, const float* ffn_in,
                       d_moe_cursors_, d_moe_rows_token_, d_moe_rows_slot_,
                       n, kTopK, static_cast<std::uint32_t>(experts), stream_);
   const std::uint32_t tile_rows =
-      (n <= 8U) ? 4U : ((n >= 512U) ? 64U : ((n >= 128U) ? 32U : 16U));
+      n <= 8U ? 4U : (n >= 512U ? 64U : (n >= 128U ? 32U : 16U));
+  auto* const offload =
+      n >= kExpertOffloadMinTokens && model_->fusion_ != nullptr
+          ? model_->fusion_->ExpertOffload()
+          : nullptr;
+  if (offload != nullptr) {
+    // Hot experts run on the NPU, the long tail on the routed GPU kernels.
+    core::quant::trellis::TrellisHotRows hot;
+    // GPU milliseconds per visit that the other chunk's attention adds beside
+    // this one; most of it reads the whole context.
+    constexpr double kBesideMs = 8.0;
+    constexpr double kBesideMsPerKey = 0.0008;
+    const std::uint32_t lane = order_ != nullptr ? order_->index : 0U;
+    const double gpu_ms =
+        order_ != nullptr ? kBesideMs + kBesideMsPerKey * segs_[0].pos : 0.0;
+    if (!offload->Plan(lane, gpu_ms, layer, d_moe_counts_, d_moe_pad_bounds_, n,
+                       stream_, &hot, error_msg)) {
+      return false;
+    }
+    const auto submit = [&](core::engine::FusionExpertPhase phase,
+                            core::engine::FusionTicket* ticket) {
+      return offload->SubmitAsync(lane, phase, stream_, ticket, error_msg);
+    };
+    const auto max_tiles = static_cast<std::uint32_t>(
+        std::min<std::size_t>(moe_tile_cap_, (slots + 63U) / 64U + experts));
+    auto* cold_out = reinterpret_cast<__half*>(hot.cold_out);
+    core::engine::FusionTicket ticket{};
+    gemm::LaunchTrellisGatherHotRows(d_trellis_q_, d_trellis_scale_,
+                                     d_moe_rows_token_, d_moe_rows_slot_, hot,
+                                     static_cast<std::uint32_t>(h), stream_);
+    if (!submit(core::engine::FusionExpertPhase::kGateUp, &ticket))
+      return false;
+    kernels::BuildRoutedTiles(hot.gpu_counts,
+                              static_cast<std::uint32_t>(experts), 64U,
+                              d_moe_tiles_, d_moe_n_tiles_, stream_);
+    if (hot.cold_rows != 0 &&
+        !gemm::LaunchTrellisRoutedMatmul(
+            gu_view, d_trellis_q_, d_trellis_scale_, d_moe_tiles_, max_tiles,
+            64U, d_moe_pad_bounds_, d_moe_rows_token_, hot.cold_row, cold_out,
+            nullptr, stream_, d_moe_n_tiles_)) {
+      return fail("inkling: trellis routed gate/up");
+    }
+    if (!model_->fusion_->DrainGroup(ticket, error_msg))
+      return false;
+    if (!gemm::LaunchTrellisSituRotateHotRows(
+            hot, gu_view.scale, dn_sign, dn_q, dn_nq,
+            static_cast<std::uint32_t>(ff), stream_)) {
+      return fail("inkling: trellis hot situ+rotate");
+    }
+    if (!submit(core::engine::FusionExpertPhase::kDown, &ticket))
+      return false;
+    if (!gemm::LaunchTrellisSituRotateColdRows(
+            hot, d_moe_rows_slot_, dn_sign, dn_q, dn_nq, d_trellis_q_,
+            d_trellis_scale_, static_cast<std::uint32_t>(ff), stream_)) {
+      return fail("inkling: trellis cold situ+rotate");
+    }
+    if (hot.cold_rows != 0 &&
+        !gemm::LaunchTrellisRoutedMatmul(
+            dn_view, d_trellis_q_, d_trellis_scale_, d_moe_tiles_, max_tiles,
+            64U, d_moe_pad_bounds_, d_moe_rows_slot_, hot.cold_row, cold_out,
+            nullptr, stream_, d_moe_n_tiles_)) {
+      return fail("inkling: trellis routed down");
+    }
+    if (!model_->fusion_->DrainGroup(ticket, error_msg))
+      return false;
+    gemm::LaunchTrellisMixedEpilogue(hot, dn_view.scale, d_exp_weights_,
+                                     moe_out, n, kTopK,
+                                     static_cast<std::uint32_t>(h), stream_);
+    g_prof.moe_exps_ms += ProfTick(stream_, &prof_t);
+    return true;
+  }
+  auto* dn_half = reinterpret_cast<__half*>(d_expert_down_);
   kernels::BuildRoutedTiles(d_moe_counts_, static_cast<std::uint32_t>(experts),
                             tile_rows, d_moe_tiles_, d_moe_n_tiles_, stream_);
   const std::uint32_t max_tiles = static_cast<std::uint32_t>(
@@ -1901,7 +2257,6 @@ bool Session::ForwardMoeTrellis(const LayerWeights& lw, const float* ffn_in,
     return fail("inkling: trellis routed tile cap exceeded");
   }
   auto* gu_half = reinterpret_cast<__half*>(d_expert_gu_);
-  auto* dn_half = reinterpret_cast<__half*>(d_expert_down_);
   if (!gemm::LaunchTrellisRoutedMatmul(
           gu_view, d_trellis_q_, d_trellis_scale_, d_moe_tiles_, max_tiles,
           tile_rows, d_moe_pad_bounds_, d_moe_rows_token_, d_moe_rows_slot_,
@@ -1965,7 +2320,8 @@ bool Session::ForwardMoe(const LayerWeights& lw, const float* ffn_in,
   // Trellis-packed experts (Neutrino-2): format selected by tensor
   // presence at load, dispatched here by weight descriptor, not by flag.
   if (lw.has_trellis) {
-    return ForwardMoeTrellis(lw, ffn_in, ffn_in16, moe_out, n, error_msg);
+    return ForwardMoeTrellis(lw, ffn_in, ffn_in16, moe_out, n, layer,
+                             error_msg);
   }
 
   auto map_moe_wt = [](core::GgmlType tp, gemm::WeightType* out) -> bool {
@@ -2323,7 +2679,11 @@ bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
   float* const out = d_attn_out_ + row * q_dim;
   // Wide windowed chunks attend over linear rows (last window + chunk) and
   // commit the newest window back to the ring afterwards.
-  const bool linear = window != 0U && n > kernels::kMaxRingBatch;
+  // So do short batches on a full ring: their later rows replace the oldest
+  // rows, which the earlier ones still read.
+  const bool linear =
+      window != 0U && (n > kernels::kMaxRingBatch ||
+                       (n > 1U && !capture_by_pos_ && start_pos + n > window));
   const std::uint32_t held = linear ? std::min(start_pos, window) : 0U;
   const std::uint32_t kv_start = linear ? held : start_pos;
   const std::uint32_t kv_ring = linear ? 0U : window;
@@ -2567,7 +2927,8 @@ bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
             q, kview, vview, sink, rel,
             static_cast<const float*>(lw.attn_rel_bias.device), out, n,
             kv_start, window, lw.q_heads, cfg.num_kv_heads, cfg.head_dim,
-            cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
+            cfg.rel_extent, kAttnScale, stream_,
+            linear ? nullptr : d_attn_splitk_);
       }
     };
     switch (kv_mode_) {
@@ -2609,7 +2970,8 @@ bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
           q, static_cast<const __half*>(kv_k), static_cast<const __half*>(kv_v),
           sink, rel, static_cast<const float*>(lw.attn_rel_bias.device), out, n,
           kv_start, kv_start + n, window, lw.q_heads, cfg.num_kv_heads,
-          cfg.head_dim, cfg.rel_extent, kAttnScale, stream_, d_attn_splitk_);
+          cfg.head_dim, cfg.rel_extent, kAttnScale, stream_,
+          linear ? nullptr : d_attn_splitk_);
     }
   }
 
@@ -2618,12 +2980,19 @@ bool Session::AttendSegment(const Segment& seg, const LayerWeights& lw,
   return true;
 }
 
-bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
-                           std::uint32_t start_pos, const float* msg_q,
-                           const float* msg_k, const float* msg_v,
-                           const float* msg_m, float* snap_bank,
-                           std::uint32_t snap_stride,
-                           std::uint32_t* snap_count, std::string* error_msg) {
+// LayerSplitCtx is defined in engine.hpp (Session member type).
+
+bool Session::ForwardLayerFront(std::uint32_t layer, float* hidden,
+                                std::uint32_t n, std::uint32_t start_pos,
+                                const float* msg_q, const float* msg_k,
+                                const float* msg_v, const float* msg_m,
+                                float* snap_bank, std::uint32_t snap_stride,
+                                std::uint32_t* snap_count,
+                                Session::LayerSplitCtx& ctx,
+                                std::string* error_msg) {
+  const bool bank_mode = core::compute::gemm::NpuSlicesDeferred();
+  if (bank_mode)
+    core::compute::gemm::NpuSliceSetBankCtx(&ctx.bank);
   const auto& cfg = model_->weights_->config;
   const auto& lw = model_->weights_->layers[layer];
   const std::size_t h = cfg.hidden_size;
@@ -2652,17 +3021,30 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       (cfg.attn_res_block != 0 && (layer % cfg.attn_res_block) == 0);
   const std::uint32_t n_bank = (snap_count != nullptr) ? *snap_count : 0;
   bool split_qkv_mix = false;
+  // Mixes, messages and fused streams in F16 rows (see HalfMixes).
+  const bool half = HalfMixes(layer, n);
   // attn_base: bank-mixed stream feeding attention (== raw hidden when no
   // mix ran). `hidden` itself keeps the raw layer input for the residual.
   const float* attn_base = hidden;
   if (snap_bank != nullptr && snap_count != nullptr &&
-      (!lw.attn_res_query.empty() || is_boundary) && n_bank < kMaxSnaps) {
+      (!lw.attn_res_query.empty() || is_boundary) && n_bank < max_snaps_) {
     if (!lw.attn_res_query.empty()) {
       const std::uint32_t nq =
           static_cast<std::uint32_t>(lw.attn_res_query.rows);
       const float* qptr =
           static_cast<const float*>(lw.attn_res_query.device);
-      if (!is_global || nq <= 1) {
+      if (half) {
+        split_qkv_mix = is_global;
+        const auto out = [&](float* p) {
+          return is_global ? reinterpret_cast<__half*>(p) : nullptr;
+        };
+        kernels::MultiQueryResAttnDirect(
+            snap_bank, n_bank, snap_stride, hidden, is_boundary, qptr,
+            reinterpret_cast<__half*>(d_attn_out_), out(d_proj_out_),
+            out(d_moe_out_), n, static_cast<std::uint32_t>(h), kResAttnScale,
+            stream_);
+        attn_base = d_attn_out_;
+      } else if (!is_global || nq <= 1) {
         kernels::MultiQueryResAttnDirect(
             snap_bank, n_bank, snap_stride, hidden, is_boundary, qptr, nq,
             d_attn_out_, nullptr, nullptr, n, static_cast<std::uint32_t>(h),
@@ -2714,7 +3096,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   float* hn = d_normed_;
   const auto norm = [&](const float* x, const TensorRef& gamma, float* out) {
     const auto* g = static_cast<const float*>(gamma.device);
-    if (wide)
+    if (half)
+      kernels::RmsNormGamma(
+          reinterpret_cast<const __half*>(x), g, reinterpret_cast<__half*>(out),
+          n, static_cast<std::uint32_t>(h), cfg.rms_norm_eps, stream_);
+    else if (wide)
       kernels::RmsNormGamma(x, g, reinterpret_cast<__half*>(out), n,
                             static_cast<std::uint32_t>(h), cfg.rms_norm_eps,
                             stream_);
@@ -2808,20 +3194,22 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       const float* k_in = attn_base;
       const float* v_in = attn_base;
       if (!LoopTensorsEmpty(lw.loop_attn)) {
-        if (!FuseHidden(attn_base, msg_q, lw.loop_attn, d_fuse_a_, n,
+        if (!FuseHidden(attn_base, msg_q, lw.loop_attn, d_fuse_a_, n, half,
                         error_msg)) {
           return false;
         }
         attn_in = d_fuse_a_;
       }
       if (!LoopTensorsEmpty(lw.loop_k)) {
-        if (!FuseHidden(attn_base, msg_k, lw.loop_k, d_fuse_b_, n, error_msg)) {
+        if (!FuseHidden(attn_base, msg_k, lw.loop_k, d_fuse_b_, n, half,
+                        error_msg)) {
           return false;
         }
         k_in = d_fuse_b_;
       }
       if (!LoopTensorsEmpty(lw.loop_v)) {
-        if (!FuseHidden(attn_base, msg_v, lw.loop_v, d_fuse_c_, n, error_msg)) {
+        if (!FuseHidden(attn_base, msg_v, lw.loop_v, d_fuse_c_, n, half,
+                        error_msg)) {
           return false;
         }
         v_in = d_fuse_c_;
@@ -2836,10 +3224,14 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       v = hn;
     }
   } else {
-    norm(attn_base, lw.attn_q_inp_norm, d_fuse_a_);
-    norm(split_qkv_mix ? d_proj_out_ : attn_base, lw.attn_k_inp_norm,
-         d_fuse_b_);
-    norm(split_qkv_mix ? d_moe_out_ : attn_base, lw.attn_v_inp_norm, d_fuse_c_);
+    // With F16 mixes every loop message is present and replaces these rows.
+    if (!(half && msg_q != nullptr && is_loop)) {
+      norm(attn_base, lw.attn_q_inp_norm, d_fuse_a_);
+      norm(split_qkv_mix ? d_proj_out_ : attn_base, lw.attn_k_inp_norm,
+           d_fuse_b_);
+      norm(split_qkv_mix ? d_moe_out_ : attn_base, lw.attn_v_inp_norm,
+           d_fuse_c_);
+    }
     q_in = d_fuse_a_;
     k = d_fuse_b_;
     v = d_fuse_c_;
@@ -2849,19 +3241,19 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       // d_proj_out_ / d_moe_out_, still intact here) into the norm buffers,
       // then norm (same pattern as the sliding path above).
       if (!LoopTensorsEmpty(lw.loop_attn)) {
-        if (!FuseHidden(d_attn_out_, msg_q, lw.loop_attn, d_fuse_a_, n,
+        if (!FuseHidden(d_attn_out_, msg_q, lw.loop_attn, d_fuse_a_, n, half,
                         error_msg)) {
           return false;
         }
       }
       if (!LoopTensorsEmpty(lw.loop_k)) {
-        if (!FuseHidden(d_proj_out_, msg_k, lw.loop_k, d_fuse_b_, n,
+        if (!FuseHidden(d_proj_out_, msg_k, lw.loop_k, d_fuse_b_, n, half,
                         error_msg)) {
           return false;
         }
       }
       if (!LoopTensorsEmpty(lw.loop_v)) {
-        if (!FuseHidden(d_moe_out_, msg_v, lw.loop_v, d_fuse_c_, n,
+        if (!FuseHidden(d_moe_out_, msg_v, lw.loop_v, d_fuse_c_, n, half,
                         error_msg)) {
           return false;
         }
@@ -2939,13 +3331,51 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     }
   };
   bool multi_gate_rel_done = false;
+  bool fusion_qkvg_done = false;
+  bool fusion_rel_sink_done = false;
+  core::engine::FusionTicket qg_ticket{};
+  const bool use_fusion_wide = wide && model_->fusion_ != nullptr &&
+                               n >= model_->fusion_min_tokens_ && n <= 2048u;
   // Wide batches project K and V into the idle GEMM input scratch, so the
   // short convolutions run out of place.
   float* const k_raw = wide ? reinterpret_cast<float*>(d_x16_) : d_k_;
   float* const v_raw =
       wide ? k_raw + static_cast<std::size_t>(n) * kv_dim : d_v_;
   if (!is_global) {
-    if (n >= 1 && n <= 8 && q_in == k && q_in == v &&
+    if (use_fusion_wide && q_in == k && q_in == v) {
+      core::engine::FusionTicket ticket{};
+      float* const outs[4] = {k_raw, v_raw, d_q_, d_gate_};
+      if (!model_->fusion_->SubmitGroupAsync(0, layer, q_in, outs, n, stream_,
+                                             &ticket, error_msg)) {
+        return false;
+      }
+      // Overlap independent GPU projections (rel + sink) with NPU qkv_gate.
+      inkling_gemm_qin(lw.attn_rel, d_rel_, cfg.num_q_heads * cfg.rel_dim);
+      inkling_gemm_qin(lw.attn_sink_proj, d_sink_, lw.q_heads);
+      fusion_rel_sink_done = true;
+      if (!model_->fusion_->DrainGroup(ticket, error_msg)) {
+        return false;
+      }
+      fusion_qkvg_done = true;
+    } else if (use_fusion_wide) {
+      // Looped sliding layer: q_in != k != v, so run 2-in-1 q_gate on NPU
+      // overlapped with GPU wk, wv, rel, sink, and static_conv!
+      float* const outs[2] = {d_q_, d_gate_};
+      if (!model_->fusion_->SubmitGroupAsync(2, layer, q_in, outs, n, stream_,
+                                             &qg_ticket, error_msg)) {
+        return false;
+      }
+      project(lw.wk, k, k_raw, kv_dim);
+      project(lw.wv, v, v_raw, kv_dim);
+      inkling_gemm_qin(lw.attn_rel, d_rel_, cfg.num_q_heads * cfg.rel_dim);
+      inkling_gemm_qin(lw.attn_sink_proj, d_sink_, lw.q_heads);
+      qin_f16_ready = false;
+      qin_prequantized = false;
+      fusion_rel_sink_done = true;
+      fusion_qkvg_done = true;
+    }
+    if (!fusion_qkvg_done && !multi_gate_rel_done && n >= 1 && n <= 8 &&
+        q_in == k && q_in == v &&
         preq_bytes_ >= core::compute::gemm::NarrowQ80PrequantBytes(n, h) &&
         lw.wq.type == core::GgmlType::kQ8_0 &&
         lw.wk.type == core::GgmlType::kQ8_0 &&
@@ -2969,7 +3399,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         multi_gate_rel_done = true;
       }
     }
-    if (!multi_gate_rel_done && n >= 1 && n <= 8 && q_in == k && q_in == v &&
+    if (!fusion_qkvg_done && !multi_gate_rel_done && n >= 1 && n <= 8 &&
+        q_in == k && q_in == v &&
         preq_bytes_ >= core::compute::gemm::NarrowQ80PrequantBytes(n, h) &&
         lw.wq.type == core::GgmlType::kQ8_0 &&
         lw.wk.type == core::GgmlType::kQ8_0 &&
@@ -2981,7 +3412,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
             d_v_, h, q_dim, kv_dim, n,
             core::compute::gemm::NarrowQ80PrequantStrideBlocks(h), stream_)) {
       qin_prequantized = true;
-    } else if (!multi_gate_rel_done) {
+    } else if (!fusion_qkvg_done && !multi_gate_rel_done) {
       inkling_gemm_qin(lw.wq, d_q_, q_dim);
       if (q_in == k && q_in == v) {
         inkling_gemm_qin(lw.wk, k_raw, kv_dim);
@@ -2993,6 +3424,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
         qin_prequantized = false;
       }
     }
+    if (!AwaitEarlier(ChunkGroup::kKvStored, 1U))
+      return false;
     static_conv(k_raw, lw.attn_k_conv, &Session::sconv_k_, d_k_, kv_dim,
                 &Session::sconv_bk_k_);
     static_conv(v_raw, lw.attn_v_conv, &Session::sconv_v_, d_v_, kv_dim,
@@ -3001,7 +3434,19 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     // SWA/global layers only (blk.5/11/17/23): dynamic taps use the
     // precomputed d_conv_delta_ (k) above; v taps are projected here from
     // the post-norm V stream (reference KeyValueProjection input).
-    inkling_gemm_qin(lw.wq, d_q_, q_dim);
+    if (use_fusion_wide) {
+      float* const outs[2] = {d_q_, d_gate_};
+      if (!model_->fusion_->SubmitGroupAsync(2, layer, q_in, outs, n, stream_,
+                                             &qg_ticket, error_msg)) {
+        return false;
+      }
+      inkling_gemm_qin(lw.attn_rel, d_rel_, cfg.num_q_heads * cfg.rel_dim);
+      inkling_gemm_qin(lw.attn_sink_proj, d_sink_, lw.q_heads);
+      fusion_rel_sink_done = true;
+      fusion_qkvg_done = true;
+    } else {
+      inkling_gemm_qin(lw.wq, d_q_, q_dim);
+    }
     project(lw.wk, k, k_raw, kv_dim);
     project(lw.wv, v, v_raw, kv_dim);
     qin_f16_ready = false;
@@ -3012,6 +3457,8 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     DbgDumpFull(layer, "vlin", d_v_, n, kv_dim, stream_);
     DbgDumpFullM(layer, "m-klin", d_k_, n, kv_dim, stream_);
     DbgDumpFullM(layer, "m-vlin", d_v_, n, kv_dim, stream_);
+    if (!AwaitEarlier(ChunkGroup::kKvStored, 1U))
+      return false;
     dynamic_conv(k_raw, lw.attn_k_conv, &Session::sconv_k_, d_k_,
                  &Session::sconv_bk_k_);
     project(lw.attn_v_conv_proj, v, d_conv_delta_, 32);
@@ -3032,6 +3479,14 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   DbgDumpFull(layer, "vpre", d_v_, n, kv_dim, stream_);
   DbgDumpFullM(layer, "m-kpre", d_k_, n, kv_dim, stream_);
   DbgDumpFullM(layer, "m-vpre", d_v_, n, kv_dim, stream_);
+  if (qg_ticket.valid() && !model_->fusion_->DrainGroup(qg_ticket, error_msg)) {
+    return false;
+  }
+  if (bank_mode && !core::compute::gemm::NpuSliceDrainBankCtx(&ctx.bank)) {
+    if (error_msg != nullptr)
+      *error_msg = "inkling: npu slice drain (front) failed";
+    return false;
+  }
   kernels::QScaleClip(d_q_, static_cast<const float*>(lw.attn_q_clip.device), n,
                       lw.q_heads, cfg.head_dim, kQkClip, stream_);
   kernels::L2Clip(d_k_, n, cfg.num_kv_heads, cfg.head_dim, kQkClip, stream_);
@@ -3042,10 +3497,171 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     ParityDump("dbg-L0-k", d_k_, n, kv_dim, stream_);
     ParityDump("dbg-L0-v", d_v_, n, kv_dim, stream_);
   }
+  if (bank_mode && wide && !fusion_qkvg_done) {
+    // Bank mode: submit the gate projection's slices now (deferred);
+    // ForwardLayerBack drains before SigmoidGateMul consumes d_gate_.
+    inkling_gemm_qin(lw.attn_gate, d_gate_, q_dim);
+    ctx.gate_projected = true;
+  }
   DbgDump(layer, "q", d_q_, n, q_dim, stream_);
   DbgDump(layer, "k", d_k_, n, kv_dim, stream_);
   DbgDump(layer, "v", d_v_, n, kv_dim, stream_);
 
+  if (bank_mode)
+    core::compute::gemm::NpuSliceSetBankCtx(nullptr);
+  ctx.split_qkv_mix = split_qkv_mix;
+  ctx.wide = wide;
+  ctx.projected = projected;
+  ctx.qin_prequantized = qin_prequantized;
+  ctx.qin_f16_ready = qin_f16_ready;
+  ctx.multi_gate_rel_done = multi_gate_rel_done;
+  ctx.fusion_qkvg_done = fusion_qkvg_done;
+  ctx.fusion_rel_sink_done = fusion_rel_sink_done;
+  ctx.q_in = q_in;
+  ctx.prof_lt = prof_lt;
+  return true;
+}
+
+bool Session::ForwardLayerBack(std::uint32_t layer, float* hidden,
+                               std::uint32_t n, std::uint32_t start_pos,
+                               const float* msg_q, const float* msg_k,
+                               const float* msg_v, const float* msg_m,
+                               float* snap_bank, std::uint32_t snap_stride,
+                               std::uint32_t* snap_count, LayerSplitCtx& ctx,
+                               std::string* error_msg) {
+  (void)msg_q;
+  (void)msg_k;
+  (void)msg_v;
+  (void)start_pos;
+  const auto& cfg = model_->weights_->config;
+  const auto& lw = model_->weights_->layers[layer];
+  const std::size_t h = cfg.hidden_size;
+  const std::uint32_t q_dim = lw.q_heads * cfg.head_dim;
+  const std::uint32_t kv_dim = cfg.num_kv_heads * cfg.head_dim;
+  auto prof_lt = ctx.prof_lt;
+  const bool is_global = lw.is_swa;
+  const bool is_loop =
+      (layer >= cfg.loop_core_start && layer < cfg.loop_core_end);
+  const std::uint32_t window = is_global ? 0 : cfg.sliding_window;
+  const bool wide = ctx.wide;
+  const bool half = HalfMixes(layer, n);
+  const bool is_boundary =
+      (cfg.attn_res_block != 0 && (layer % cfg.attn_res_block) == 0);
+  const bool split_qkv_mix = ctx.split_qkv_mix;
+  (void)split_qkv_mix;
+  bool projected = ctx.projected;
+  bool& qin_prequantized = ctx.qin_prequantized;
+  bool& qin_f16_ready = ctx.qin_f16_ready;
+  const float* q_in = ctx.q_in;
+  const bool multi_gate_rel_done = ctx.multi_gate_rel_done;
+  const float* attn_base = nullptr;
+  (void)attn_base;
+  const auto conv_state = [&](const std::vector<void*>& states,
+                              std::size_t dim) {
+    return static_cast<float*>(states[layer]) + sconv_slot_ * dim * 3;
+  };
+  const bool is_loop_l = is_loop;
+  const std::size_t pfx_slots = is_loop_l ? 3 : 1;
+  const std::size_t pfx_stride_kv = pfx_slots * kv_dim * 3;
+  const std::size_t pfx_stride_h = pfx_slots * h * 3;
+  const auto conv_backup = [&](const Segment& seg,
+                               std::vector<void*> Session::* states,
+                               std::size_t dim) -> float* {
+    if (!save_sconv_prefixes_ || seg.n > DsparkModel::kBlockSize)
+      return nullptr;
+    return static_cast<float*>((seg.session->*states)[layer]) +
+           sconv_slot_ * dim * 3;
+  };
+  const auto norm = [&](const float* x, const TensorRef& gamma, float* out) {
+    const auto* g = static_cast<const float*>(gamma.device);
+    if (half)
+      kernels::RmsNormGamma(
+          reinterpret_cast<const __half*>(x), g, reinterpret_cast<__half*>(out),
+          n, static_cast<std::uint32_t>(h), cfg.rms_norm_eps, stream_);
+    else if (wide)
+      kernels::RmsNormGamma(x, g, reinterpret_cast<__half*>(out), n,
+                            static_cast<std::uint32_t>(h), cfg.rms_norm_eps,
+                            stream_);
+    else
+      kernels::RmsNormGamma(x, g, out, n, static_cast<std::uint32_t>(h),
+                            cfg.rms_norm_eps, stream_);
+  };
+  const auto static_conv = [&](const float* x, const TensorRef& taps,
+                               std::vector<void*> Session::* states, float* y,
+                               std::uint32_t dim,
+                               std::vector<void*> Session::* backup) {
+    for (const Segment& seg : segs_) {
+      const std::size_t at = static_cast<std::size_t>(seg.row) * dim;
+      kernels::StaticSconvForward(
+          x + at, conv_state(seg.session->*states, dim),
+          static_cast<const float*>(taps.device), y + at, seg.n, dim, kInvSqrt5,
+          stream_, reinterpret_cast<float*>(d_x16_),
+          conv_backup(seg, backup, dim), pfx_slots * dim * 3);
+    }
+  };
+  const auto residual_conv = [&](float* x, const TensorRef& taps,
+                                 std::vector<void*> Session::* states,
+                                 std::vector<void*> Session::* backup,
+                                 bool accumulate) {
+    for (const Segment& seg : segs_) {
+      const std::size_t at = static_cast<std::size_t>(seg.row) * h;
+      const std::size_t count = static_cast<std::size_t>(seg.n) * h;
+      const bool split = accumulate && seg.n <= 8U;
+      kernels::StaticSconvForward(
+          x + at, conv_state(seg.session->*states, h),
+          static_cast<const float*>(taps.device), split ? x + at : hidden + at,
+          seg.n, static_cast<std::uint32_t>(h), kInvSqrt5, stream_, nullptr,
+          conv_backup(seg, backup, h), pfx_stride_h, accumulate && !split);
+      if (split)
+        kernels::AddResidual(hidden + at, x + at, count, stream_);
+    }
+  };
+  auto dev_ptr = [](const TensorRef& t) -> const void* {
+    return t.device != nullptr ? t.device : t.data;
+  };
+  auto inkling_gemm_qin = [&](const TensorRef& w, float* y, std::uint32_t m) {
+    if (wide) {
+      projected &=
+          core::compute::gemm::QuantGemmPrefill(
+              w.device, static_cast<int>(w.type),
+              reinterpret_cast<const __half*>(q_in), y, n, m, h, d_wdq_,
+              wdq_elems_ * 2, stream_) == ::mbufo::core::quant::Status::kOk;
+      return;
+    }
+    if (n >= 1 && n <= 8 &&
+        preq_bytes_ >= core::compute::gemm::NarrowQ80PrequantBytes(n, h)) {
+      if (!qin_prequantized && w.type == core::GgmlType::kQ8_0 &&
+          core::compute::gemm::PrequantizeQ8_1(q_in, d_preq_, n, h, stream_) ==
+              0) {
+        qin_prequantized = true;
+      }
+      if (qin_prequantized && w.type == core::GgmlType::kQ8_0 &&
+          core::compute::gemm::LaunchNarrowQ80Decode(
+              dev_ptr(w), d_preq_, y, h, m, n,
+              core::compute::gemm::NarrowQ80PrequantStrideBlocks(h), stream_)) {
+        return;
+      }
+      InklingGemm(w, q_in, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
+                  y, n, m, static_cast<std::uint32_t>(h), stream_);
+      return;
+    }
+    if (n <= core::compute::gemm::kQuantGemvMultiMaxTokens &&
+        core::compute::gemm::QuantGemvMulti(
+            dev_ptr(w), static_cast<int>(w.type), q_in, y, n, m, h, stream_)) {
+      return;
+    }
+    if (!qin_f16_ready) {
+      core::compute::gemm::ConvertF32ToF16(
+          q_in, d_x16_, static_cast<std::size_t>(n) * h, stream_);
+      qin_f16_ready = true;
+    }
+    if (core::compute::gemm::QuantGemmPrefill(
+            dev_ptr(w), static_cast<int>(w.type), d_x16_, y, n, m, h, d_wdq_,
+            wdq_elems_ * 2, stream_) != ::mbufo::core::quant::Status::kOk) {
+      InklingGemm(w, q_in, d_x16_, d_wdq_, wdq_elems_ * 2, d_preq_, preq_bytes_,
+                  y, n, m, static_cast<std::uint32_t>(h), stream_);
+    }
+  };
   // StaticSconvForward/DynamicSconvForward above used d_x16_ as scratch
   // (d_preq_ stays intact across conv kernels).
   qin_f16_ready = false;
@@ -3088,7 +3704,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
       gate_done = true;
     }
   }
-  if (!gate_done) {
+  if (!gate_done && !ctx.fusion_rel_sink_done) {
     inkling_gemm_qin(lw.attn_rel, d_rel_, cfg.num_q_heads * cfg.rel_dim);
   }
   const std::uint32_t kv_plane =
@@ -3120,7 +3736,7 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     kernels::ScaleRows(d_q_, d_tau_, n, q_dim, stream_);
   }
 
-  if (!sink_done)
+  if (!sink_done && !ctx.fusion_rel_sink_done)
     inkling_gemm_qin(lw.attn_sink_proj, d_sink_, lw.q_heads);
   if (layer == 0)
     ParityDump("dbg-L0-sink", d_sink_, n, lw.q_heads, stream_);
@@ -3130,18 +3746,34 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
     if (!AttendSegment(seg, lw, kv_plane, window, prof_lt, error_msg))
       return false;
   }
+  MarkStage(ChunkGroup::kKvStored);
 
   if (layer == 0) ParityDump("dbg-L0-attn", d_attn_out_, n, q_dim, stream_);
   DbgDump(layer, "attn", d_attn_out_, n, q_dim, stream_);
   g_prof.attn_ms += ProfTick(stream_, &prof_lt);
-  if (!gate_done) inkling_gemm_qin(lw.attn_gate, d_gate_, q_dim);
+  if (!gate_done && !ctx.gate_projected && !ctx.fusion_qkvg_done)
+    inkling_gemm_qin(lw.attn_gate, d_gate_, q_dim);
   { char nm[64]; snprintf(nm, sizeof(nm), "L%u-attn-out-raw", layer);
     CheckFinite(nm, d_attn_out_, static_cast<std::size_t>(n) * q_dim, stream_); }
   if (layer == 0) ParityDump("dbg-L0-gate", d_gate_, n, q_dim, stream_);
   DbgDump(layer, "gate", d_gate_, n, q_dim, stream_);
+  if (!core::compute::gemm::NpuSliceDrainBankCtx(&ctx.bank)) {
+    if (error_msg != nullptr)
+      *error_msg = "inkling: npu slice drain failed";
+    return false;
+  }
   kernels::SigmoidGateMul(d_attn_out_, d_gate_, wide ? d_x16_ : nullptr, n,
                           lw.q_heads, cfg.head_dim, stream_);
-  if (wide)
+  if (wide && model_->fusion_ != nullptr && n >= model_->fusion_min_tokens_ &&
+      n <= 2048u) {
+    core::engine::FusionTicket o_ticket{};
+    float* const o_outs[1] = {d_proj_out_};
+    if (!model_->fusion_->SubmitGroupAsync(1, layer, d_x16_, o_outs, n, stream_,
+                                           &o_ticket, error_msg) ||
+        !model_->fusion_->DrainGroup(o_ticket, error_msg)) {
+      return false;
+    }
+  } else if (wide)
     projected &= core::compute::gemm::QuantGemmPrefill(
                      lw.wo.device, static_cast<int>(lw.wo.type), d_x16_,
                      d_proj_out_, n, h, q_dim, d_wdq_, wdq_elems_ * 2,
@@ -3160,8 +3792,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   if (wide) {
     // The post-conv writes the residual stream directly; a block boundary
     // replaces the layer input (already in the snapshot bank).
+    if (!AwaitEarlier(ChunkGroup::kAttnAdded, 1U))
+      return false;
     residual_conv(d_proj_out_, lw.attn_post_conv, &Session::sconv_pa_,
                   &Session::sconv_bk_pa_, !is_boundary);
+    MarkStage(ChunkGroup::kAttnAdded);
   } else if (n == 1U && !is_boundary && segs_.size() == 1U &&
              conv_backup(segs_[0], &Session::sconv_bk_pa_,
                          static_cast<std::uint32_t>(h)) == nullptr) {
@@ -3204,8 +3839,15 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   // consumed the attention output) so the residual base in `hidden` survives
   // for the final add below (reference adds residual R, never the mixed T).
   float* mix_out = hidden;
-  if (snap_bank != nullptr && snap_count != nullptr &&
-      !lw.ffn_res_query.empty() && *snap_count < kMaxSnaps) {
+  if (half) {
+    kernels::MultiQueryResAttnDirect(
+        snap_bank, *snap_count, snap_stride, hidden, false,
+        static_cast<const float*>(lw.ffn_res_query.device),
+        reinterpret_cast<__half*>(d_attn_out_), nullptr, nullptr, n,
+        static_cast<std::uint32_t>(h), kResAttnScale, stream_);
+    mix_out = d_attn_out_;
+  } else if (snap_bank != nullptr && snap_count != nullptr &&
+             !lw.ffn_res_query.empty() && *snap_count < max_snaps_) {
     kernels::MultiQueryResAttnDirect(
         snap_bank, *snap_count, snap_stride, hidden, false,
         static_cast<const float*>(lw.ffn_res_query.device), 1, d_attn_out_,
@@ -3221,21 +3863,21 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   // mlp message (reference: mlp_message_gate before post_attention_layernorm).
   float* ffn_in = mix_out;
   if (msg_m != nullptr && is_loop && !LoopTensorsEmpty(lw.loop_mlp)) {
-    if (!FuseHidden(mix_out, msg_m, lw.loop_mlp, d_fuse_b_, n, error_msg)) {
+    if (!FuseHidden(mix_out, msg_m, lw.loop_mlp, d_fuse_b_, n, half,
+                    error_msg)) {
       return false;
     }
     ffn_in = d_fuse_b_;
   }
 
-  norm(ffn_in, lw.ffn_norm, d_normed_);
+  __half* moe_in = wide ? reinterpret_cast<__half*>(d_normed_) : nullptr;
+  norm(ffn_in, lw.ffn_norm,
+       wide ? reinterpret_cast<float*>(moe_in) : d_normed_);
   if (layer == 0) ParityDump("dbg-L0-moeln", d_normed_, n, h, stream_);
   DbgDump(layer, "moeln", d_normed_, n, h, stream_);
   g_prof.post_attn_ms += ProfTick(stream_, &prof_lt);
-  if (!ForwardMoe(lw, d_normed_,
-                  wide ? reinterpret_cast<const __half*>(d_normed_) : nullptr,
-                  d_moe_out_, n, layer, error_msg)) {
+  if (!ForwardMoe(lw, d_normed_, moe_in, d_moe_out_, n, layer, error_msg))
     return false;
-  }
   (void)ProfTick(stream_, &prof_lt);
   { char nm[64]; snprintf(nm, sizeof(nm), "L%u-moe-out", layer);
     CheckFinite(nm, d_moe_out_, static_cast<std::size_t>(n) * h, stream_); }
@@ -3243,8 +3885,11 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   DbgDump(layer, "moe-raw", d_moe_out_, n, h, stream_);
   DbgDumpFullM(layer, "m-moeraw", d_moe_out_, n, h, stream_);
   if (wide) {
+    if (!AwaitEarlier(ChunkGroup::kMoeAdded, 1U))
+      return false;
     residual_conv(d_moe_out_, lw.ffn_post_conv, &Session::sconv_pm_,
                   &Session::sconv_bk_pm_, true);
+    MarkStage(ChunkGroup::kMoeAdded);
   } else if (n == 1U && segs_.size() == 1U &&
              conv_backup(segs_[0], &Session::sconv_bk_pm_,
                          static_cast<std::uint32_t>(h)) == nullptr) {
@@ -3268,6 +3913,27 @@ bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
   g_prof.post_moe_ms += ProfTick(stream_, &prof_lt);
   return true;
 }
+
+bool Session::ForwardLayer(std::uint32_t layer, float* hidden, std::uint32_t n,
+                           std::uint32_t start_pos, const float* msg_q,
+                           const float* msg_k, const float* msg_v,
+                           const float* msg_m, float* snap_bank,
+                           std::uint32_t snap_stride, std::uint32_t* snap_count,
+                           std::string* error_msg) {
+  LayerSplitCtx ctx;
+  if (!ForwardLayerFront(layer, hidden, n, start_pos, msg_q, msg_k, msg_v,
+                         msg_m, snap_bank, snap_stride, snap_count, ctx,
+                         error_msg)) {
+    return false;
+  }
+  if (!ForwardLayerBack(layer, hidden, n, start_pos, msg_q, msg_k, msg_v, msg_m,
+                        snap_bank, snap_stride, snap_count, ctx, error_msg)) {
+    return false;
+  }
+  if (order_ != nullptr)
+    ++order_->visit;
+  return true;
+}
 bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                               std::uint32_t start_pos,
                               std::string* error_msg, bool all_logits) {
@@ -3279,7 +3945,8 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   if (n == 0) return true;
   if (!joint_)
-    segs_.assign(1, Segment{this, 0, n, start_pos});
+    segs_.assign(1, Segment{order_ != nullptr ? order_->group->owner : this, 0,
+                            n, start_pos});
   if (InklingDebugEnabled()) {
     fprintf(stderr, "[inkling-dbg] tokens: n=%u vocab=%u h=%zu type=%d rows=%llu cols=%llu",
             n, cfg.vocab_size, h, static_cast<int>(w.token_embd.type),
@@ -3291,7 +3958,7 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
   }
 
   const std::uint32_t snap_stride =
-      static_cast<std::uint32_t>(kMaxSnaps * h);
+      static_cast<std::uint32_t>((max_snaps_ - 1U) * h);
   sconv_slot_ = 0;
 
   if (!Check(hipMemcpyAsync(d_tokens_, tokens.data(),
@@ -3316,10 +3983,10 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                         d_hidden_, n, static_cast<std::uint32_t>(h),
                         cfg.rms_norm_eps, stream_);
   for (const Segment& seg : segs_) {
-    if (seg.session != this)
+    if (seg.session != this && order_ == nullptr)
       continue;
     const std::uint32_t seg_end = seg.pos + seg.n;
-    for (const auto& img : image_injections_) {
+    for (const auto& img : seg.session->image_injections_) {
       const std::uint32_t img_len =
           static_cast<std::uint32_t>(img.embeds.size() / h);
       const std::uint32_t img_end = img.offset + img_len;
@@ -3363,14 +4030,6 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
         return false;
       }
     }
-    if (l == 5) {
-      if (!Check(hipMemcpyAsync(d_h5_, d_hidden_,
-                                static_cast<std::size_t>(n) * h * sizeof(float),
-                                hipMemcpyDeviceToDevice, stream_),
-                 error_msg, "save h5")) {
-        return false;
-      }
-    }
     { char nm[64]; snprintf(nm, sizeof(nm), "chunk-layer%u-exit-hidden", l);
       if (l == 5) CheckFinite(nm, d_hidden_, static_cast<std::size_t>(n) * h, stream_); }
     if (l == 5) ParityDump("parity-layer05", d_hidden_, n, h, stream_);
@@ -3409,12 +4068,6 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
              error_msg, "eagle tap1 capture")) {
     return false;
   }
-  if (!Check(hipMemcpyAsync(d_hsave_, d_hidden_,
-                            static_cast<std::size_t>(n) * h * sizeof(float),
-                            hipMemcpyDeviceToDevice, stream_),
-             error_msg, "save pass1 hidden")) {
-    return false;
-  }
 
   sconv_slot_ = 0;
 
@@ -3423,12 +4076,14 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
   // planes are positional (restored below).
   for (std::uint32_t pass = 2; pass <= 3; ++pass) {
     sconv_slot_ = pass - 1;
-    if (!Check(hipMemcpyAsync(d_hidden_, d_h5_,
-                              static_cast<std::size_t>(n) * h * sizeof(float),
-                              hipMemcpyDeviceToDevice, stream_),
-               error_msg, "reset h5")) {
-      return false;
-    }
+    // Stage the previous-pass hidden into slot 3; messages attend over the
+    // frozen slots {2, 3} (slot 2 = prev-pass layer-12 input). Slot 1 holds the
+    // layer-6 input of every pass, the layer-5 exit.
+    kernels::SnapPush(d_hidden_, d_snaps_, n, static_cast<std::uint32_t>(h),
+                      snap_stride, 3, stream_);
+    kernels::SnapSlice(d_snaps_, snap_stride, 1U, d_hidden_,
+                       static_cast<std::uint32_t>(h), n,
+                       static_cast<std::uint32_t>(h), stream_);
     CheckFinite("pass-in-hidden-reset", d_hidden_, static_cast<std::size_t>(n) * h, stream_);
     { char pnm[64]; snprintf(pnm, sizeof(pnm), "parity-pass%d-in-reset", pass); ParityDump(pnm, d_hidden_, n, h, stream_); }
     // Per-layer loop messages (reference Inkling2LoopMessageAttentionResidual:
@@ -3442,15 +4097,12 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
         static_cast<const float*>(w.loop_res_query.device);
     const float* kv_qbase =
         static_cast<const float*>(w.loop_kv_res_query.device);
-    // Stage the previous-pass hidden into slot 3; messages attend over the
-    // frozen slots {2, 3} (slot 2 = prev-pass layer-12 input).
-    kernels::SnapPush(d_hsave_, d_snaps_, n, static_cast<std::uint32_t>(h),
-                      snap_stride, 3, stream_);
     // Freeze the message bank: the layer loop below rebuilds slots 1..2
     // progressively, so per-layer messages must read from this copy.
     for (std::uint32_t slot = 0; slot < 2U; ++slot)
       kernels::SnapSlice(d_snaps_, snap_stride, 2U + slot,
-                         d_prevbank_ + static_cast<std::size_t>(slot) * h, n,
+                         d_prevbank_ + static_cast<std::size_t>(slot) * h,
+                         static_cast<std::uint32_t>(2 * h), n,
                          static_cast<std::uint32_t>(h), stream_);
     // Rewind the bank to the pre-loop prefix ([embed]); layer 6/12
     // pushes rebuild slots 1..2 progressively, overwriting the prev pass.
@@ -3461,10 +4113,19 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
       const float* qptr_m = qptr_q + h;
       const float* qptr_k = kv_qbase + static_cast<std::size_t>(2) * li * h;
       const float* qptr_v = qptr_k + h;
-      kernels::MultiQueryResAttn4(
-          d_prevbank_, 2, static_cast<std::uint32_t>(2 * h), qptr_q, qptr_k,
-          qptr_v, qptr_m, d_msg_, d_kvmsg_, d_msgv_, d_msgm_, n,
-          static_cast<std::uint32_t>(h), kResAttnScale, stream_);
+      if (HalfMixes(l, n))
+        kernels::MultiQueryResAttn4(
+            d_prevbank_, static_cast<std::uint32_t>(2 * h), qptr_q, qptr_k,
+            qptr_v, qptr_m, reinterpret_cast<__half*>(d_msg_),
+            reinterpret_cast<__half*>(d_kvmsg_),
+            reinterpret_cast<__half*>(d_msgv_),
+            reinterpret_cast<__half*>(d_msgm_), n,
+            static_cast<std::uint32_t>(h), kResAttnScale, stream_);
+      else
+        kernels::MultiQueryResAttn4(
+            d_prevbank_, 2, static_cast<std::uint32_t>(2 * h), qptr_q, qptr_k,
+            qptr_v, qptr_m, d_msg_, d_kvmsg_, d_msgv_, d_msgm_, n,
+            static_cast<std::uint32_t>(h), kResAttnScale, stream_);
       { char qnm[64];
         snprintf(qnm, sizeof(qnm), "parity-pass%d-L%02u-msgq", pass, l);
         ParityDump(qnm, d_msg_, n, h, stream_);
@@ -3509,12 +4170,6 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                  error_msg, "eagle tap2 capture")) {
         return false;
       }
-      if (!Check(hipMemcpyAsync(d_hsave_, d_hidden_,
-                                static_cast<std::size_t>(n) * h * sizeof(float),
-                                hipMemcpyDeviceToDevice, stream_),
-                 error_msg, "save pass2 hidden")) {
-        return false;
-      }
     }
   }
 
@@ -3533,14 +4188,6 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                       snap_stride, &snap_count, error_msg)) {
       return false;
     }
-    if (d_dspark_h48_ != nullptr && l == 23) {
-      if (!Check(hipMemcpyAsync(d_dspark_h48_, d_hidden_,
-                                static_cast<std::size_t>(n) * h * sizeof(float),
-                                hipMemcpyDeviceToDevice, stream_),
-                 error_msg, "save dspark h48")) {
-        return false;
-      }
-    }
     { if (l == 23) { char nm[64]; snprintf(nm, sizeof(nm), "chunk-layer%u-exit-hidden", l);
     if (l == 23) ParityDump("parity-layer23", d_hidden_, n, h, stream_);
       CheckFinite(nm, d_hidden_, static_cast<std::size_t>(n) * h, stream_); }
@@ -3549,10 +4196,13 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
 
   prof_lmt = std::chrono::steady_clock::now();
   if (ProfileEnabled()) (void)hipStreamSynchronize(stream_);
+  const bool needs_logits = order_ == nullptr || order_->Last();
+  if (!needs_logits && !eagle_taps_)
+    return true;
   // Output: res-attention mix over the final bank + last hidden, then
   // norm (reference: final_input mix first, norm after), lm head, softcap.
   if (!w.output_res_query.empty() && snap_count > 0 &&
-      snap_count < kMaxSnaps) {
+      snap_count < max_snaps_) {
     kernels::MultiQueryResAttnDirect(
         d_snaps_, snap_count, snap_stride, d_hidden_, false,
         static_cast<const float*>(w.output_res_query.device), 1, d_hidden_,
@@ -3563,13 +4213,8 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
                         static_cast<const float*>(w.output_norm.device),
                         d_hidden_, n, static_cast<std::uint32_t>(h),
                         cfg.rms_norm_eps, stream_);
-  if (eagle_taps_ &&
-      !Check(hipMemcpyAsync(d_eagle4_, d_hidden_,
-                            static_cast<std::size_t>(n) * h * sizeof(float),
-                            hipMemcpyDeviceToDevice, stream_),
-             error_msg, "eagle tap4 capture")) {
-    return false;
-  }
+  if (!needs_logits)
+    return true;
   if (joint_)
     return JointLogits(error_msg);
   if (all_logits && d_all_logits_ != nullptr &&
@@ -3646,16 +4291,13 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
   if (joint_)
     return FinishJoint(error_msg);
 
-  if (dspark_ != nullptr) {
-    const std::array<const float*, DsparkModel::kNumTargetLayers> th =
-        eagle_taps_
-            ? std::array<const float*, DsparkModel::kNumTargetLayers>{
-                  d_eagle1_, d_eagle2_, d_eagle3_, d_eagle4_}
-            : std::array<const float*, DsparkModel::kNumTargetLayers>{
-                  d_dspark_h5_, d_dspark_h23_, d_dspark_h41_, d_hidden_};
-    if (!dspark_->CaptureContext(th, start_pos, n, error_msg)) {
-      return false;
-    }
+  if (order_ == nullptr && dspark_ != nullptr &&
+      !CaptureDraftContext(*this, start_pos, n, error_msg)) {
+    return false;
+  }
+  if (order_ != nullptr && !order_->Last()) {
+    WaitStream(stream_);
+    return Check(hipStreamSynchronize(stream_), error_msg, "sync chunk");
   }
 
   WaitStream(stream_);
@@ -3683,6 +4325,138 @@ bool Session::ForwardChunk(std::span<const std::int32_t> tokens,
   return true;
 }
 
+bool Session::CaptureDraftContext(const Session& from, std::uint32_t start_pos,
+                                  std::uint32_t n, std::string* error_msg) {
+  const std::array<const float*, DsparkModel::kNumTargetLayers> th =
+      from.eagle_taps_
+          ? std::array<const float*,
+                       DsparkModel::kNumTargetLayers>{from.d_eagle1_,
+                                                      from.d_eagle2_,
+                                                      from.d_eagle3_,
+                                                      from.d_hidden_}
+          : std::array<const float*, DsparkModel::kNumTargetLayers>{
+                from.d_dspark_h5_, from.d_dspark_h23_, from.d_dspark_h41_,
+                from.d_hidden_};
+  return dspark_->CaptureContext(th, start_pos, n, error_msg);
+}
+
+void Session::ChunkGroup::Fail() {
+  const std::lock_guard lock(mu);
+  failed = true;
+  changed.notify_all();
+}
+
+void Session::MarkStage(ChunkGroup::Stage stage) {
+  if (order_ == nullptr)
+    return;
+  ChunkGroup& group = *order_->group;
+  const std::lock_guard lock(group.mu);
+  group.marks[(order_->visit * group.count + order_->index) *
+                  ChunkGroup::kStages +
+              stage] = 1;
+  group.changed.notify_all();
+}
+
+bool Session::AwaitStage(ChunkGroup::Stage stage, std::uint32_t chunk) {
+  ChunkGroup& group = *order_->group;
+  std::unique_lock lock(group.mu);
+  const char& mark =
+      group.marks[(order_->visit * group.count + chunk) * ChunkGroup::kStages +
+                  stage];
+  group.changed.wait(lock, [&] { return group.failed || mark != 0; });
+  return !group.failed;  // the chunk that failed has the message
+}
+
+bool Session::AwaitEarlier(ChunkGroup::Stage stage, std::uint32_t back) {
+  return order_ == nullptr || order_->index < back ||
+         AwaitStage(stage, order_->index - back);
+}
+
+bool Session::GroupsChunks(std::uint32_t tokens) const noexcept {
+  // Without NPU work there is nothing to group; diagnostics read one chunk.
+  // The non-Eagle drafter reads the final hidden rows, which only the last
+  // chunk computes.
+  return !model_->prefill_lanes_.empty() && tokens > kChunk &&
+         tokens <= model_->MaxPrefillStep() &&
+         (dspark_ == nullptr || eagle_taps_) && !InklingDebugEnabled() &&
+         !ParityEnabled() && !ProfileEnabled();
+}
+
+std::uint32_t Session::PrefillStep(std::uint32_t remaining) const {
+  // Equal steps: a short tail would leave the NPU and the experts idle.
+  const std::uint32_t most = model_->MaxPrefillStep();
+  const std::uint32_t steps = (remaining + most - 1U) / most;
+  const std::uint32_t step = (remaining + steps - 1U) / std::max(steps, 1U);
+  return GroupsChunks(step) ? step : PrefillChunkSize(remaining);
+}
+
+bool Session::ForwardGroup(std::span<const std::int32_t> tokens,
+                           std::uint32_t start_pos, std::string* error_msg) {
+  const auto& cfg = model_->weights_->config;
+  const auto total = static_cast<std::uint32_t>(tokens.size());
+  const std::uint32_t count = (total + kChunk - 1U) / kChunk;
+  const std::uint32_t rows = (total + count - 1U) / count;
+  ChunkGroup group(
+      this, count, rows,
+      cfg.num_layers + 2U * (cfg.loop_core_end - cfg.loop_core_start));
+  const auto run = [&](Session& lane, std::uint32_t index, std::string* error) {
+    const std::uint32_t at = index * rows;
+    const auto part = tokens.subspan(at, std::min(rows, total - at));
+    ChunkOrder order{&group, index, 0U};
+    const hipStream_t own = std::exchange(lane.stream_, stream_);
+    lane.order_ = &order;
+    bool ok = lane.ForwardChunk(part, start_pos + at, error);
+    lane.order_ = nullptr;
+    lane.stream_ = own;
+    if (ok && dspark_ != nullptr) {
+      // The drafter takes the chunks in order.
+      {
+        std::unique_lock lock(group.mu);
+        group.changed.wait(
+            lock, [&] { return group.failed || group.captured == index; });
+        ok = !group.failed;
+      }
+      ok =
+          ok &&
+          CaptureDraftContext(lane, start_pos + at,
+                              static_cast<std::uint32_t>(part.size()), error) &&
+          Check(hipStreamSynchronize(stream_), error, "sync draft context");
+    }
+    if (!ok) {
+      group.Fail();
+      return false;
+    }
+    const std::lock_guard lock(group.mu);
+    group.captured = index + 1U;
+    group.changed.notify_all();
+    return true;
+  };
+  int device = 0;
+  (void)hipGetDevice(&device);
+  std::vector<std::string> errors(count - 1U);
+  std::vector<std::thread> lanes;
+  lanes.reserve(errors.size());
+  for (std::uint32_t i = 0; i + 1U < count; ++i) {
+    lanes.emplace_back([&, i] {
+      if (!Check(hipSetDevice(device), &errors[i], "lane device") ||
+          !run(*model_->prefill_lanes_[i], i, &errors[i])) {
+        group.Fail();
+      }
+    });
+  }
+  // The last chunk runs here because the session keeps its logits.
+  const bool ok = run(*this, count - 1U, error_msg);
+  for (auto& lane : lanes)
+    lane.join();
+  if (error_msg != nullptr) {
+    for (const auto& error : errors) {
+      if (error_msg->empty())
+        *error_msg = error;
+    }
+  }
+  return ok && !group.failed;
+}
+
 bool Session::Forward(std::span<const std::int32_t> tokens,
                       std::uint32_t start_pos, std::string* error_msg) {
   if (tokens.empty()) return true;
@@ -3700,15 +4474,16 @@ bool Session::Forward(std::span<const std::int32_t> tokens,
   history_.resize(start_pos);
   std::size_t off = 0;
   while (off < tokens.size()) {
-    const std::uint32_t chunk = static_cast<std::uint32_t>(
-        std::min<std::size_t>(kChunk, tokens.size() - off));
-    if (!ForwardChunk(tokens.subspan(off, chunk),
-                      start_pos + static_cast<std::uint32_t>(off), error_msg)) {
+    const auto left = static_cast<std::uint32_t>(tokens.size() - off);
+    const std::uint32_t step = PrefillStep(left);
+    const auto part = tokens.subspan(off, step);
+    const std::uint32_t pos = start_pos + static_cast<std::uint32_t>(off);
+    if (!(step > kChunk ? ForwardGroup(part, pos, error_msg)
+                        : ForwardChunk(part, pos, error_msg))) {
       return false;
     }
-    history_.insert(history_.end(), tokens.begin() + off,
-                    tokens.begin() + off + chunk);
-    off += chunk;
+    history_.insert(history_.end(), part.begin(), part.end());
+    off += step;
   }
   return true;
 }
@@ -3911,6 +4686,8 @@ bool Session::MarkFrontier(std::string* error_msg) {
     (void)hipMemcpyAsync(fr_sc_pm_[l], sconv_pm_[l], rep * h * 3 * sizeof(float),
                          hipMemcpyDeviceToDevice, stream_);
   }
+  // Without room for the draft context, run without the frontier.
+  if (dspark_ != nullptr && !dspark_->MarkFrontier(nullptr)) return true;
   fr_logits_ = host_logits_;
   frontier_len_ = static_cast<std::uint32_t>(history_.size());
   frontier_active_ = true;
@@ -3947,6 +4724,7 @@ bool Session::RewindToFrontier(std::string* error_msg) {
     (void)hipMemcpyAsync(sconv_pm_[l], fr_sc_pm_[l], rep * h * 3 * sizeof(float),
                          hipMemcpyDeviceToDevice, stream_);
   }
+  if (dspark_ != nullptr && !dspark_->RewindToFrontier(error_msg)) return false;
   history_.resize(frontier_len_);
   rewound_ = true;
   rewound_len_ = frontier_len_;
@@ -4055,9 +4833,11 @@ bool Session::FinishJoint(std::string* error_msg) {
     // lead session during the joint forward), offset to this lane's rows.
     const std::array<const float*, DsparkModel::kNumTargetLayers> th =
         s.eagle_taps_
-            ? std::array<const float*, DsparkModel::kNumTargetLayers>{
-                  d_eagle1_ + at, d_eagle2_ + at, d_eagle3_ + at,
-                  d_eagle4_ + at}
+            ? std::array<const float*,
+                         DsparkModel::kNumTargetLayers>{d_eagle1_ + at,
+                                                        d_eagle2_ + at,
+                                                        d_eagle3_ + at,
+                                                        d_hidden_ + at}
             : std::array<const float*, DsparkModel::kNumTargetLayers>{
                   d_dspark_h5_ + at, d_dspark_h23_ + at, d_dspark_h41_ + at,
                   d_hidden_ + at};
@@ -4185,8 +4965,61 @@ std::int32_t Session::SampleGreedy() {
   return host_out;
 }
 
+bool Session::CopyRingRows(std::uint32_t first, std::uint32_t last,
+                           bool restore, hipStream_t stream,
+                           std::string* error_msg) {
+  const auto& cfg = model_->weights_->config;
+  const std::uint32_t window = cfg.sliding_window;
+  const std::size_t loops = cfg.loop_core_end - cfg.loop_core_start;
+  for (std::size_t plane = 0; plane < k_cache_.size(); ++plane) {
+    const std::size_t layer =
+        plane < cfg.num_layers
+            ? plane
+            : cfg.loop_core_start + (plane - cfg.num_layers) % loops;
+    if (layer < cfg.is_swa_layer.size() && cfg.is_swa_layer[layer])
+      continue;  // global layers keep every row
+    std::uint8_t* kept =
+        d_ring_rows_ +
+        plane * DsparkModel::kBlockSize *
+            (static_cast<std::size_t>(kv_row_stride_k_) + kv_row_stride_v_);
+    const auto copy = [&](void* cache, std::size_t stride) {
+      for (std::uint32_t row = first; row < last;) {
+        const std::uint32_t at = (ring_base_ + row) % window;
+        const std::uint32_t count = std::min(last - row, window - at);
+        auto* live = static_cast<std::uint8_t*>(cache) + at * stride;
+        std::uint8_t* held = kept + row * stride;
+        if (!Check(
+                hipMemcpyAsync(restore ? live : held, restore ? held : live,
+                               count * stride, hipMemcpyDeviceToDevice, stream),
+                error_msg, "verify ring rows"))
+          return false;
+        row += count;
+      }
+      kept += DsparkModel::kBlockSize * stride;
+      return true;
+    };
+    if (!copy(k_cache_[plane], kv_row_stride_k_) ||
+        !copy(v_cache_[plane], kv_row_stride_v_))
+      return false;
+  }
+  return true;
+}
+
+bool Session::KeepRingRows(std::uint32_t pos, std::uint32_t n,
+                           hipStream_t stream, std::string* error_msg) {
+  ring_base_ = pos;
+  // Before the ring is full, the rows ahead hold nothing.
+  ring_rows_ = pos + n > model_->weights_->config.sliding_window ? n : 0U;
+  // The first row of a round is always committed.
+  return ring_rows_ == 0U ||
+         CopyRingRows(1U, ring_rows_, false, stream, error_msg);
+}
+
 bool Session::RestoreSconvPrefix(std::uint32_t prefix_idx,
                                  std::string* error_msg) {
+  if (prefix_idx + 1U < ring_rows_ &&
+      !CopyRingRows(prefix_idx + 1U, ring_rows_, true, stream_, error_msg))
+    return false;
   const auto& cfg = model_->weights_->config;
   const std::size_t h = cfg.hidden_size;
   const std::size_t kv_dim =
@@ -4238,6 +5071,9 @@ bool Session::ForwardWithAllLogits(std::span<const std::int32_t> tokens,
                                    std::uint32_t start_pos,
                                    std::vector<std::int32_t>* out_argmax,
                                    std::string* error_msg) {
+  if (!KeepRingRows(start_pos, static_cast<std::uint32_t>(tokens.size()),
+                    stream_, error_msg))
+    return false;
   save_sconv_prefixes_ = true;
   const bool ok = ForwardChunk(tokens, start_pos, error_msg, /*all_logits=*/true);
   save_sconv_prefixes_ = false;
@@ -4751,6 +5587,11 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
   }
   const auto rows = static_cast<std::uint32_t>(tokens.size());
   const auto verify_t0 = std::chrono::steady_clock::now();
+  for (const Segment& seg : lead.segs_) {
+    if (seg.n > 1U &&
+        !seg.session->KeepRingRows(seg.pos, seg.n, lead.stream_, error_msg))
+      return core::engine::BatchExecStatus::kError;
+  }
   lead.joint_ = true;
   lead.joint_all_logits_ = true;
   lead.save_sconv_prefixes_ = verifying;
@@ -4866,9 +5707,11 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
   // DFlash2-only, so eagle always takes the per-lane branch below.
   const std::array<const float*, DsparkModel::kNumTargetLayers> features =
       lead.eagle_taps_
-          ? std::array<const float*, DsparkModel::kNumTargetLayers>{
-                lead.d_eagle1_, lead.d_eagle2_, lead.d_eagle3_,
-                lead.d_eagle4_}
+          ? std::array<const float*,
+                       DsparkModel::kNumTargetLayers>{lead.d_eagle1_,
+                                                      lead.d_eagle2_,
+                                                      lead.d_eagle3_,
+                                                      lead.d_hidden_}
           : std::array<const float*, DsparkModel::kNumTargetLayers>{
                 lead.d_dspark_h5_, lead.d_dspark_h23_, lead.d_dspark_h41_,
                 lead.d_hidden_};

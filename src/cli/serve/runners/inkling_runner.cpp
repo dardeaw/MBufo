@@ -92,16 +92,16 @@ using InklingModel = models::inkling::Model;
 using InklingSession = models::inkling::Session;
 constexpr std::string_view kInklingStateAbi = "mbufo.inkling.state.v1";
 
-std::string InklingEffortLevelText(const ReasoningOptions& reasoning) {
+std::string InklingEffortLevelText(const ReasoningOptions& reasoning,
+                                   ReasoningEffort default_effort) {
   // Template effort_map: none 0.0, minimal 0.1, low 0.2, medium 0.7,
-  // high 0.9, xhigh 0.99, max 0.99; undefined reasoning_effort means 0.9.
+  // high 0.9, xhigh 0.99, max 0.99; undefined reasoning_effort means the
+  // model default.
   // mbufo has no kNone effort ("none"/"off" only flips enabled, which this
-  // template cannot express), so unset renders the 0.9 default.
+  // template cannot express), so unset renders that default.
   if (reasoning.enabled.has_value() && !*reasoning.enabled)
     return "0";
-  if (!reasoning.effort.has_value())
-    return "0.9";
-  switch (*reasoning.effort) {
+  switch (reasoning.effort.value_or(default_effort)) {
     case ReasoningEffort::kMinimal:
       return "0.1";
     case ReasoningEffort::kLow:
@@ -185,7 +185,8 @@ std::string InklingToolCallJson(
   return call_json.dump();
 }
 
-std::optional<std::string> InklingRenderPrompt(const ChatRequest& request) {
+std::optional<std::string> InklingRenderPrompt(const ChatRequest& request,
+                                               ReasoningEffort default_effort) {
   const auto tools =
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
@@ -203,7 +204,8 @@ std::optional<std::string> InklingRenderPrompt(const ChatRequest& request) {
   const auto& messages = request.messages;
   const std::string effort_block =
       std::string("<|message_system|><|content_text|>Thinking effort level: ") +
-      InklingEffortLevelText(request.reasoning) + "<|end_message|>";
+      InklingEffortLevelText(request.reasoning, default_effort) +
+      "<|end_message|>";
   bool effort_emitted = false;
   for (const auto& message : messages) {
     const bool is_system = message.role == tokenization::ChatRole::kSystem ||
@@ -666,6 +668,7 @@ public:
                     use_dspark() ? kMaxBatchLanes : 0,
                 .prefix_reuse = true,
                 .mixed_prefill_decode = true,
+                .prefill_checkpoint_interval = model_->MaxPrefillStep(),
             },
         .persistence = std::nullopt,
     };
@@ -716,7 +719,11 @@ public:
   }
   [[nodiscard]] mbufo::ReasoningCapability reasoning_capability()
       const override {
-    return mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kInkling);
+    auto cap = mbufo::CapabilityForFamily(mbufo::ReasoningFamily::kInkling);
+    // Neutrino-2 thinks at length; low effort answers in far fewer tokens.
+    if (model_->weights().config.trellis_experts)
+      cap.default_effort = ReasoningEffort::kLow;
+    return cap;
   }
 
   [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
@@ -783,7 +790,8 @@ public:
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> Render(
       const ChatRequest& request, InklingImageContext* context) const {
     using models::inkling::VisionEncoder;
-    const auto prompt = InklingRenderPrompt(request);
+    const auto prompt =
+        InklingRenderPrompt(request, reasoning_capability().default_effort);
     if (!prompt.has_value() || prompt->empty())
       return std::nullopt;
     auto tokens = Tokenize(*prompt);
@@ -925,8 +933,10 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("Inkling prefill has no remaining input");
     }
-    const std::size_t consumed =
-        std::min(max_input_tokens, prompt.size() - offset);
+    std::size_t consumed = std::min(max_input_tokens, prompt.size() - offset);
+    consumed = std::min<std::size_t>(
+        consumed,
+        st.session().PrefillStep(static_cast<std::uint32_t>(consumed)));
     const std::size_t next_position = offset + consumed;
     if (next_position > max_context_) {
       throw std::runtime_error("Inkling prompt exceeds the served context");

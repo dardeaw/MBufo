@@ -7,7 +7,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -15,8 +17,10 @@
 #include <vector>
 
 #include "src/cli/serve/http_server.hpp"
+#include "src/cli/serve/memory_estimate.hpp"
 #include "src/cli/serve/model_registry.hpp"
 #include "src/core/compute/npu/npu_model_registry.hpp"
+#include "src/core/platform/device_memory.hpp"
 
 namespace mbufo::server {
 
@@ -35,8 +39,8 @@ struct AdminLoadRequest {
   std::string draft_model_path;
   std::size_t max_draft_tokens{0};
   bool enable_disk_cache{false};
-  // Compute target: "gpu" (default) or "npu" (XDNA2 IRON lanes where the
-  // model has runtime support; silently ignored elsewhere).
+  // Compute target: "gpu" (default), "npu" (XDNA2 encoders) or "fusion"
+  // (GPU and NPU together). A model that lacks the target refuses the load.
   std::string device{"gpu"};
   std::string npu_quant;
   /// Cooperative load-cancellation token. The admin service creates one per
@@ -62,12 +66,18 @@ using ModelLoader = std::function<std::shared_ptr<TextGenerationBackend>(
 /// to gate a load and drive LRU eviction under memory pressure.
 using MemoryProbe = std::function<std::optional<std::size_t>()>;
 
+/// Reports the device memory budget and use of this process, or nullopt where
+/// the OS cannot tell. Loads are measured with it.
+using DeviceUsageProbe =
+    std::function<std::optional<platform::DeviceMemoryInfo>()>;
+
 /// Serializes load/eject so two concurrent admin calls cannot race the
 /// registry or over-commit GPU memory.
 class ModelAdminService final {
 public:
   ModelAdminService(std::shared_ptr<ModelRegistry> registry, ModelLoader loader,
-                    MemoryProbe probe = {});
+                    MemoryProbe probe = {}, DeviceUsageProbe usage = {},
+                    std::filesystem::path observed_file = {});
   ~ModelAdminService();
 
   /// Dispatches an /admin/* request. `req` is the parsed HTTP request.
@@ -84,6 +94,7 @@ private:
   HttpResponse HandleList(const HttpRequest& req);
   HttpResponse HandleCatalog(const HttpRequest& req);
   HttpResponse HandleLoad(const HttpRequest& req);
+  HttpResponse HandleEstimate(const HttpRequest& req);
   HttpResponse HandleLoadCancel(const HttpRequest& req);
   HttpResponse HandleReload(const HttpRequest& req);
   HttpResponse HandleEject(const HttpRequest& req);
@@ -96,11 +107,44 @@ private:
 
   struct NpuHolderStorage;
 
+  /// Expected device memory of one load.
+  struct LoadMemory {
+    MemoryEstimate estimate;
+    std::string key;
+    std::uint64_t total_bytes{0};
+    /// What the load gate requires free: only a measured or exact number may
+    /// refuse a load, otherwise the plain file-size rule applies.
+    std::uint64_t gate_bytes{0};
+    bool measured{false};
+  };
+  /// Memory facts of a model file, re-read only when the file changes.
+  [[nodiscard]] ModelMemoryFacts CachedFacts(const std::string& path) const;
+  [[nodiscard]] LoadMemory PlanMemory(const AdminLoadRequest& request) const;
+  /// Why the load can never fit, or empty. Checked before anything is ejected.
+  [[nodiscard]] std::string ExceedsDevice(const LoadMemory& memory) const;
+  /// Device memory a loaded model holds; 0 when nothing is known.
+  [[nodiscard]] std::uint64_t ResidentBytesOf(
+      const ModelRegistry::Info& info) const;
+  [[nodiscard]] std::uint64_t DeviceUsageBytes() const;
+  void RecordLoad(const std::string& key, std::uint64_t usage_before,
+                  bool others_loaded);
+
   std::shared_ptr<ModelRegistry> registry_;
   std::shared_ptr<mbufo::core::npu::NpuModelRegistry> npu_registry_;
   std::unique_ptr<NpuHolderStorage> npu_holder_;
   ModelLoader loader_;
   MemoryProbe probe_;
+  DeviceUsageProbe usage_;
+  std::unique_ptr<ObservedMemoryStore> observed_;
+  /// A failed load can leave memory behind, so later before/after differences
+  /// no longer measure one model.
+  std::atomic<bool> failed_load_{false};
+  struct FactsEntry {
+    std::filesystem::file_time_type written;
+    ModelMemoryFacts facts;
+  };
+  mutable std::mutex facts_mutex_;
+  mutable std::map<std::string, FactsEntry> facts_;
   std::mutex load_mutex_;  // one load/eject at a time
 
   mutable std::mutex loading_state_mutex_;

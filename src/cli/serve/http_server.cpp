@@ -3505,12 +3505,13 @@ void HttpServer::handle_connection(int client_fd) {
       }
     }
 
-    // Successful health/metrics polling and video status polling stay quiet at
+    // Successful health/metrics, load-estimate and video status polling stay quiet at
     // the default level. Under --log-level=debug they become visible, because
     // "is anything actually arriving?" is the first question an operator asks
     // when a client reports a hang.
     const bool log_request =
-        req.method == "POST" || req.method == "DELETE" ||
+        (req.method == "POST" && req.path != "/admin/estimate") ||
+        req.method == "DELETE" ||
         req.path == "/v1/models" || req.path.ends_with("/content") ||
         req.path == "/v1/realtime" || req.path == "/v1/audio/speech/stream";
     const LogLevel request_level =

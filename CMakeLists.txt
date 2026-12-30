@@ -502,6 +502,7 @@ add_library(mbufo_core STATIC
   src/core/platform/shutdown_signal.cpp
   src/core/platform/publish.cpp
   src/core/platform/os_info.cpp
+  src/core/platform/device_memory.cpp
   src/core/image.cpp
   src/core/image_resize.cpp
   src/core/crypto/sha256.cpp
@@ -546,7 +547,7 @@ target_link_libraries(mbufo_core PUBLIC mbufo_platform mbufo_cache ICU::uc ICU::
 if (WIN32)
   # Winsock for net.cpp/http_server; MinGW links ws2_32 by default, MSVC
   # requires it explicitly.
-  target_link_libraries(mbufo_core PUBLIC ws2_32)
+  target_link_libraries(mbufo_core PUBLIC ws2_32 dxgi pdh)
 endif()
 
 add_subdirectory(src/models/qwen)
@@ -681,7 +682,8 @@ if (MBUFO_ENABLE_NPU)
     set(MBUFO_ENABLE_NPU OFF)
   endif()
   if (MBUFO_ENABLE_NPU)
-  add_library(mbufo_npu STATIC src/core/compute/npu/npu_device_hrx.cpp)
+  add_library(mbufo_npu STATIC src/core/compute/npu/npu_device_hrx.cpp
+    src/core/compute/npu/npu_slice_prefill.cpp)
   target_include_directories(mbufo_npu PUBLIC
     ${MBUFO_NPU_INCLUDE_DIR} ${MBUFO_NPU_HRX_INCLUDE_DIR}
     ${MBUFO_NPU_HRX_INCLUDE_DIR}/hrx ${CMAKE_SOURCE_DIR})
@@ -703,6 +705,9 @@ if (MBUFO_ENABLE_NPU)
     message(FATAL_ERROR "libhrx not found under ${MBUFO_NPU_LIB_DIR}")
   endif()
   target_link_libraries(mbufo_npu PUBLIC ${MBUFO_HRX_LIB} Threads::Threads)
+  if (OpenMP_CXX_FOUND)
+    target_link_libraries(mbufo_npu PUBLIC OpenMP::OpenMP_CXX)
+  endif()
   if (NOT WIN32)
     target_link_options(mbufo_npu PUBLIC "-Wl,-rpath,${MBUFO_NPU_LIB_DIR}")
   endif()
@@ -740,6 +745,51 @@ int main() {
     message(STATUS "mbufo: hrx_cpp digest build_executable API detected")
   endif()
   target_link_libraries(mbufo_core PUBLIC mbufo_npu)
+  # Optional Mike XRT slice device (zero-copy pinned staging on Windows
+  # via the AMD driver's xrt_coreutil.dll; HRX import is unimplemented
+  # there). Enabled only when the XRT SDK headers+lib are present.
+  set(MBUFO_XRT_DIR "C:/xrt/xrt_sdk/xrt" CACHE PATH
+    "XRT SDK root holding include/xrt and lib/xrt_coreutil.lib")
+  if (WIN32 AND EXISTS "${MBUFO_XRT_DIR}/include/xrt/xrt_bo.h"
+      AND EXISTS "${MBUFO_XRT_DIR}/lib/xrt_coreutil.lib")
+    set(MBUFO_NPU_MIKE_XRT ON)
+  else()
+    set(MBUFO_NPU_MIKE_XRT OFF)
+  endif()
+  if (MBUFO_NPU_MIKE_XRT)
+    target_compile_definitions(mbufo_npu PUBLIC MBUFO_NPU_MIKE_XRT=1)
+    # The XRT backend is its own library: the XRT SDK ships hip/ headers
+    # that must not leak into other targets' HIP compilations (Mike's
+    # module split, kept for the same reason).
+    add_library(mbufo_npu_xrt_backend STATIC
+      src/core/compute/npu/mike/xrt_backend.cpp)
+    target_include_directories(mbufo_npu_xrt_backend PRIVATE
+      "${MBUFO_XRT_DIR}/include" ${CMAKE_SOURCE_DIR})
+    target_link_libraries(mbufo_npu_xrt_backend PUBLIC
+      "${MBUFO_XRT_DIR}/lib/xrt_coreutil.lib" delayimp)
+    target_link_options(mbufo_npu_xrt_backend PUBLIC "-Xlinker" "/DELAYLOAD:xrt_coreutil.dll")
+    target_link_libraries(mbufo_npu PUBLIC mbufo_npu_xrt_backend)
+    target_sources(mbufo_npu PRIVATE
+      src/core/compute/npu/mike/mike_npu_gemm.cpp
+      src/core/compute/npu/fusion_expert_offload.cpp
+      src/core/compute/npu/fusion_xrt_backend.cpp)
+    if (ENGINE_ENABLE_HIP)
+      target_sources(mbufo_npu PRIVATE
+        src/core/compute/npu/mike/mike_kernels.hip
+        src/core/compute/npu/fusion_kernels.hip)
+    endif()
+    message(STATUS "mbufo: Mike XRT slice device enabled (${MBUFO_XRT_DIR})")
+  endif()
+  # quant_dispatch.hip calls TryNpuSlicePrefill (declared in gemm.hpp,
+  # defined in mbufo_npu above); link the edge so the symbol resolves.
+  if (TARGET mbufo_core_gemm)
+    target_link_libraries(mbufo_core_gemm PUBLIC mbufo_npu)
+  endif()
+  # npu_slice_prefill.cpp includes gemm.hpp (HIP headers) -- pull the
+  # HIP include dirs in through hip::host when the HIP backend is on.
+  if (TARGET hip::host)
+    target_link_libraries(mbufo_npu PUBLIC hip::host)
+  endif()
   target_sources(mbufo_core PRIVATE
     src/core/compute/npu/npu_packed_weights.cpp
     src/core/compute/npu/npu_quant_gemm.cpp
@@ -823,6 +873,7 @@ add_library(mbufo_http STATIC
   src/cli/serve/chat_anthropic.cpp
   src/cli/serve/chat_dialect.cpp
   src/cli/serve/admin_ops.cpp
+  src/cli/serve/memory_estimate.cpp
   # The DeepSeek tool-call scanner lives with its model; its renderer stays in
   # the engine library, so no translation unit is linked twice.
   src/models/deepseek_v4_flash/tool_calls.cpp
@@ -1291,6 +1342,15 @@ if (BUILD_TESTING)
     set_tests_properties(npu_flash_attention_test PROPERTIES
       LABELS "npu;hardware;attention"
       RESOURCE_LOCK npu)
+    if (MBUFO_NPU_MIKE_XRT AND ENGINE_ENABLE_HIP)
+      add_executable(fusion_xrt_backend_test tests/core/fusion_xrt_backend_test.cpp)
+      target_link_libraries(fusion_xrt_backend_test PRIVATE mbufo_core mbufo_npu)
+      add_test(NAME fusion_xrt_backend_test COMMAND fusion_xrt_backend_test)
+      set_tests_properties(fusion_xrt_backend_test PROPERTIES
+        LABELS "npu;hip;gpu;hardware"
+        SKIP_RETURN_CODE 77
+        RESOURCE_LOCK npu)
+    endif()
     add_executable(npu_device_gemm_test tests/core/npu_device_gemm_test.cpp)
     target_link_libraries(npu_device_gemm_test PRIVATE mbufo_core mbufo_npu)
     add_test(NAME npu_device_gemm_test COMMAND npu_device_gemm_test)
@@ -1433,6 +1493,12 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   target_link_libraries(kv_defaults_test PRIVATE mbufo_core)
   add_test(NAME kv_defaults_test COMMAND kv_defaults_test)
   set_tests_properties(kv_defaults_test PROPERTIES LABELS "cpu;server;golden")
+  add_executable(memory_estimate_test
+    tests/server/memory_estimate_test.cpp
+    src/cli/serve/memory_estimate.cpp)
+  target_link_libraries(memory_estimate_test PRIVATE mbufo_core)
+  add_test(NAME memory_estimate_test COMMAND memory_estimate_test)
+  set_tests_properties(memory_estimate_test PROPERTIES LABELS "cpu;server;golden")
   add_executable(release_tag_test tests/server/release_tag_test.cpp)
   target_link_libraries(release_tag_test PRIVATE mbufo_core)
   add_test(NAME release_tag_test COMMAND release_tag_test)
@@ -1464,6 +1530,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   # the mbufo executable rather than mbufo_http, so the test compiles them itself.
   add_executable(http_server_test
     tests/cli/http_server_test.cpp
+    src/cli/serve/memory_estimate.cpp
     src/cli/serve/model_admin_api.cpp
   src/cli/serve/model_admin_ui.cpp
     src/cli/serve/model_registry.cpp)
@@ -1473,6 +1540,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
 
   add_executable(image_warmup_test
     tests/cli/image_warmup_test.cpp
+    src/cli/serve/memory_estimate.cpp
     src/cli/serve/model_admin_api.cpp
     src/cli/serve/model_admin_ui.cpp
     src/cli/serve/model_registry.cpp)
@@ -1502,6 +1570,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
 
   add_executable(npu_sidecar_proxy_test
     tests/cli/npu_sidecar_proxy_test.cpp
+    src/cli/serve/memory_estimate.cpp
     src/cli/serve/model_admin_api.cpp
   src/cli/serve/model_admin_ui.cpp
     src/cli/serve/model_registry.cpp)
@@ -1510,6 +1579,7 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   set_tests_properties(npu_sidecar_proxy_test PROPERTIES LABELS "cpu;server;http;npu" TIMEOUT 30)
   add_executable(audio_websocket_test
     tests/cli/audio_websocket_test.cpp
+    src/cli/serve/memory_estimate.cpp
     src/cli/serve/model_admin_api.cpp
     src/cli/serve/model_admin_ui.cpp
     src/cli/serve/model_registry.cpp)

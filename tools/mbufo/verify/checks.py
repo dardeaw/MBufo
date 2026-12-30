@@ -997,7 +997,7 @@ class _Runner:
                 raise _SkipCase(f"speculative_mode={mode!r} (not active)")
             prompts = (
                 "Write a concise technical explanation of how CPU branch prediction works, covering bimodal counters and global history tables.",
-                "Write a concise technical explanation of how TCP congestion control works, covering slow start, congestion avoidance, and fast recovery.",
+                "Write a concise technical explanation of how a B-tree index works, covering node structure, lookup, and node splits.",
             )
             # Reasoning models can spend hundreds of tokens before any content, so
             # use the configured budget like the other checks.

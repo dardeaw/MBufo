@@ -23,17 +23,19 @@
 #define MBUFO_GEMM_Q6_K 14
 #define MBUFO_GEMM_BF16 30
 
-#include <cstddef>
-#include <cstdint>
-#include <limits>
-
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/quant/quant_status.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
 #include "src/core/compute/gemm/gemm_dispatcher.hpp"
+#include "src/core/gguf_reader.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
+#include "src/core/quant/quant_status.hpp"
 #include "src/core/quant/trellis_codec.hpp"
 
 namespace mbufo::core::compute::gemm {
@@ -375,6 +377,62 @@ bool DenseF16Gemm(const void* w, const __half* x, float* out,
                                              std::size_t batch, std::size_t m, std::size_t k,
                                              __half* wdq_scratch, std::size_t wdq_bytes, hipStream_t stream);
 
+/// Settings of the NPU slice assist below. Off while `slices` is 0. Set once,
+/// before the first prefill.
+struct NpuSliceConfig {
+  int slices{0};                   ///< leading 1024-column slices per GEMM
+  std::uint32_t min_tokens{1536};  ///< smaller batches stay on the GPU
+  bool deferred{false};            ///< engines drain the jobs of a layer half
+  std::string xrt_kernel_dir;      ///< set to run the slices through XRT
+};
+void ConfigureNpuSlices(NpuSliceConfig config);
+bool NpuSlicesDeferred();
+
+/// Optional NPU slice assist for QuantGemmPrefill (defined in the NPU backend;
+/// returns false when disabled or not applicable, leaving `y` untouched for
+/// the caller to run the plain GPU path). Leading 1024-col slices run on the
+/// XDNA2, remaining rows on the GPU; disjoint columns, identical math.
+bool TryNpuSlicePrefill(const void* w, int type, const __half* x16, float* y,
+                        std::size_t batch, std::size_t m, std::size_t k,
+                        __half* wdq_scratch, std::size_t wdq_bytes,
+                        hipStream_t stream);
+
+/// Deferred slice jobs for bank-mode engines: when a SliceBankCtx is active
+/// (set by the engine around its front half), TryNpuSlicePrefill submits
+/// the NPU slice work asynchronously and records a job here instead of
+/// waiting + decoding inline. The engine drains the ctx at its join point
+/// (waits the runs, syncs results, launches decode kernels).
+struct SlicePendingJob {
+  void* runs[4]{nullptr};         // MikeGemm AsyncRun handles (opaque)
+  const void* c_dev[4]{nullptr};  // device pointers to C staging buffers
+  int run_count{0};
+  int c_buffer_id[4]{-1};  // engine buffer ids (for C sync)
+  float* y{nullptr};
+  std::uint32_t batch{0};
+  std::uint32_t m{0};
+  std::uint32_t col0{0};
+  std::uint32_t cols{0};
+  hipStream_t stream{nullptr};
+  void* owner{nullptr};  // MikeGemm* (opaque to the engine)
+};
+struct SliceBankCtx {
+  std::vector<SlicePendingJob> jobs;
+};
+void NpuSliceSetBankCtx(SliceBankCtx* ctx);
+bool NpuSliceDrainBankCtx(SliceBankCtx* ctx);
+
+/// GPU-side F16 -> BF16-bits encode into a pinned dst (NPU slice staging).
+void EncodeBf16Pinned(const __half* x, std::uint16_t* dst, std::size_t n,
+                      hipStream_t stream);
+
+/// GPU-side F16 -> BF16 encode into the long-K tiled layout (per 256-row
+/// chunk, per K-span segment) for the staged NPU path. `span_k0`/`span_s`
+/// describe up to 4 K spans ([k0, k0+s*1024) columns each).
+void EncodeBf16Tiled(const __half* x, std::uint16_t* dst, std::size_t M,
+                     std::size_t K, const std::uint32_t* span_k0,
+                     const std::uint32_t* span_s, std::uint32_t nspans,
+                     hipStream_t stream);
+
 /// Bytes of one packed GGML row of `cols` elements (type = MBUFO_GEMM_* code:
 /// F32/F16/BF16/Q4_0/Q8_0/Q4_K/Q5_K/Q6_K); 0 when the type is unsupported or
 /// `cols` is not a whole number of blocks.
@@ -496,6 +554,33 @@ bool LaunchMoeWaveDown(const void* down, WeightType type, std::uint64_t row_byte
 // matvec launchers decode trellis tiles on the fly (no resident unpack).
 // `view` carries tb_data/tb_index/tb_scale/codebook device pointers.
 using TrellisExpertView = ::mbufo::core::quant::trellis::TrellisExpertView;
+using TrellisHotRows = ::mbufo::core::quant::trellis::TrellisHotRows;
+// NPU hot-expert offload: unpack one expert into the NPU matmul's weight
+// order, feed its rows to the NPU inputs, and merge both devices' outputs.
+[[nodiscard]] bool LaunchTrellisUnpackNpu(const TrellisExpertView& view,
+                                          std::uint32_t first,
+                                          std::uint32_t rate,
+                                          std::uint32_t k_stride, void* out,
+                                          hipStream_t stream);
+void LaunchTrellisGatherHotRows(const std::int8_t* q, const float* q_scales,
+                                const std::int32_t* rows_token,
+                                const std::int32_t* rows_slot,
+                                const TrellisHotRows& hot, std::uint32_t cols,
+                                hipStream_t stream);
+[[nodiscard]] bool LaunchTrellisSituRotateHotRows(
+    const TrellisHotRows& hot, const float* gu_expert_scales,
+    const float* rot_sign, const float* rot_q, std::uint32_t n_q,
+    std::uint32_t ff, hipStream_t stream);
+[[nodiscard]] bool LaunchTrellisSituRotateColdRows(
+    const TrellisHotRows& hot, const std::int32_t* rows_slot,
+    const float* rot_sign, const float* rot_q, std::uint32_t n_q,
+    std::int8_t* q_out, float* scales_out, std::uint32_t ff,
+    hipStream_t stream);
+void LaunchTrellisMixedEpilogue(const TrellisHotRows& hot,
+                                const float* dn_expert_scales,
+                                const float* weights, float* out,
+                                std::uint32_t n_tokens, std::uint32_t k,
+                                std::uint32_t dim, hipStream_t stream);
 bool LaunchTrellisRotateQuantize(const float* x, const float* rot_sign,
                                  const float* rot_q, std::uint32_t n_q,
                                  std::uint32_t n_h, std::int8_t* q_out,

@@ -292,6 +292,7 @@ struct InferenceBackend::Impl {
     bool supports_npu;
     bool supports_yarn;
     bool (*load)(ArchLoadContext& ctx);
+    bool supports_fusion = false;
   };
   static bool ResolveArchKv(ArchLoadContext& ctx,
                             const core::engine::KvSupport& support,
@@ -1416,6 +1417,14 @@ bool InferenceBackend::Impl::LoadInkling2Arch(ArchLoadContext& ctx) {
              "(or --mtp-model/--dflash-model)");
     return false;
   }
+  if (ctx.target_dev == "fusion") {
+#if !defined(MBUFO_NPU_MIKE_XRT)
+    SetError(ctx.error,
+             "Fusion mode requires an XRT-enabled NPU build "
+             "(MBUFO_NPU_MIKE_XRT is disabled in this binary)");
+    return false;
+#endif
+  }
   auto model = models::inkling::Model::Load(
       ctx.model_path,
       models::inkling::ModelOptions{
@@ -1423,13 +1432,14 @@ bool InferenceBackend::Impl::LoadInkling2Arch(ArchLoadContext& ctx) {
           .kv_cache_quant = resolved_kv,
           .kv_cache_quant_supplied = ctx.kv_cache_quant_supplied,
           .kv_key_4bit = (effective_kv == core::engine::KvMode::kK4V8 ||
-                            effective_kv == core::engine::KvMode::kQ4),
+                          effective_kv == core::engine::KvMode::kQ4),
           .kv_value_4bit = (effective_kv == core::engine::KvMode::kK8V4 ||
                             effective_kv == core::engine::KvMode::kQ4),
           .vision_model_path = ctx.vision_model_path,
-          .dspark_model_path =
-              want_dspark ? ctx.speculative_config.draft_model_path
-                          : std::string{},
+          .dspark_model_path = want_dspark
+                                   ? ctx.speculative_config.draft_model_path
+                                   : std::string{},
+          .device_target = ctx.target_dev,
       },
       &ctx.load_error);
   if (model == nullptr) {
@@ -1649,7 +1659,7 @@ const InferenceBackend::Impl::ArchSpec* InferenceBackend::Impl::FindArchSpec(
       {"embedding_gemma2", true, false, &LoadEmbeddingGemma2Arch},
       {"gemma4", false, false, &LoadGemma4Arch},
       {"gpt-oss", false, false, &LoadGptOssArch},
-      {"inkling2", false, false, &LoadInkling2Arch},
+      {"inkling2", false, false, &LoadInkling2Arch, true},
       {"flint", false, false, &LoadFlintArch},
       {"laguna", false, false, &LoadLagunaArch},
       {"lfm3", false, false, &LoadLfm3Arch},
@@ -1734,6 +1744,11 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
              "embeddinggemma-2, Qwen3-Embedding and Qwen3-Reranker GGUFs "
              "(got architecture '" +
                  std::string(architecture) + "')");
+    return false;
+  }
+  if (target_dev == "fusion" && !arch_spec->supports_fusion) {
+    SetError(error, "Fusion device is not supported for GGUF architecture '" +
+                        std::string(architecture) + "'");
     return false;
   }
   if (enable_yarn && !arch_spec->supports_yarn) {

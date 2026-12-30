@@ -91,6 +91,13 @@ public:
                                                       std::string* error,
                                                       bool zero = true);
 
+  /// Import an external pinned host pointer as an HRX buffer (zero-copy
+  /// staging: the GPU writes the pinned memory, the NPU reads it in place).
+  /// The returned bo owns the HRX buffer handle; `host_ptr` must outlive it.
+  [[nodiscard]] std::unique_ptr<hrx::bo> ImportBo(void* host_ptr,
+                                                  std::size_t bytes,
+                                                  std::string* error);
+
   /// Dispatch one loaded IRON kernel synchronously with ordered BO bindings.
   bool RunKernelSync(const std::string& name,
                      const std::vector<const hrx::bo*>& bindings,
