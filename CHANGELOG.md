@@ -3,6 +3,13 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.8 (2026-12-31) - Windows presets build and start again
+
+Patch release since v1.9.7. v1.9.7 does not build with the `windows-npu` preset, and the MinGW build aborts at startup under a non-ASCII profile directory (#38).
+
+- **Build**: `npu_slice_prefill.cpp` is compiled only with HIP; the XRT backend is off under MinGW; `main.cpp` declares the Windows version that `SetProcessInformation` needs; the `mbufo-server` symlink is no longer created on Windows.
+- **Startup**: MinGW builds use a UTF-8 process code page, so a profile path such as a Chinese user name no longer fails with `Illegal byte sequence`.
+
 ## v1.9.7 (2026-12-31) - Neutrino-2 GPU+NPU fusion, model gate fixes, and self-update from a plain clone
 
 Patch release since v1.9.6. Adds GPU and NPU fusion prefill for Neutrino-2
