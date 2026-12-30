@@ -819,6 +819,9 @@ int main() {
     src/core/compute/npu/npu_device_gemm.cpp
     src/core/compute/npu/npu_graph_models.cpp)
   endif()  # MBUFO_ENABLE_NPU after SDK-missing fallback
+  if (NOT MBUFO_ENABLE_NPU AND TARGET mbufo_core_gemm)
+    target_sources(mbufo_core_gemm PRIVATE src/core/compute/npu/npu_slice_stub.cpp)
+  endif()
 endif()
 
 add_library(mbufo_llm_cli STATIC
