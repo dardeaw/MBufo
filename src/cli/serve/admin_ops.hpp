@@ -78,6 +78,8 @@ void InitServerRuntime(const std::filesystem::path& config_path,
                        std::size_t cache_disk_bytes, bool cli_api_key_active);
 
 [[nodiscard]] int GetRunningPort();
+/// Path of the server_config.json in use.
+[[nodiscard]] std::filesystem::path ActiveConfigPath();
 [[nodiscard]] std::filesystem::path GetConfiguredCacheDiskDir();
 [[nodiscard]] std::size_t GetConfiguredCacheDiskBytes();
 

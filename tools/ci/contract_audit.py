@@ -204,6 +204,39 @@ ALLOWED_DRAFT_BACKEND_CLASSES = (
     "DsparkModel",
     "NemoChonkMtpDraftBackend",
 )
+# Where each drafter keeps its attention context, as (storage, file, evidence):
+#   shared  - reads the target's KV or keeps none
+#   window  - own rows, bounded by the attention window
+#   context - own rows for every context token
+# The evidence is code that must still be in the file.
+DRAFT_KV_STORAGE: dict[str, tuple[str, str, str]] = {
+    "FlashNextMtpDraftBackend": (
+        "context",
+        "src/models/qwen38_flash_next/kernels/rocm/executor.cpp",
+        "KvKeyBlockBytes(options_)",
+    ),
+    "GemmaMtpDraftBackend": (
+        "shared", "src/models/gemma4/mtp.hip.cpp", "target.sliding_window"),
+    "GlimmerDflashDraftBackend": (
+        "context", "src/models/glimmer/draft_engine.cpp", "kv_row_bytes"),
+    "QwenDFlashGpuDraftBackend": (
+        "window",
+        "src/models/qwen/hip/dflash/executor.cpp",
+        "std::min(max_context_, df_cfg.sliding_window)",
+    ),
+    "QwenMtpGpuDraftBackend": (
+        "context", "src/models/qwen/hip/mtp/executor.cpp", "max_context_"),
+    "DflyDraftBackend": (
+        "shared", "src/models/hy4_flash/dfly_drafter.hpp", "BindSharedKv("),
+    "DsparkModel": (
+        "window",
+        "src/models/inkling/dspark.hip",
+        "std::min(max_context, EagleWindow(mi, i) + kEagleRingSlack)",
+    ),
+    "NemoChonkMtpDraftBackend": (
+        "shared", "src/models/nemochonk/nemochonk_speculative.cpp", "MtpDraft"),
+}
+MAX_FULL_CONTEXT_DRAFT_KV = 3
 
 _CPP_COMMENT_OR_STR_RE = re.compile(
     r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"',
@@ -1029,11 +1062,35 @@ def scan_backdoor_registry(repo: Path) -> dict:
         "private_tool_scanner_files": sorted(set(private_tool_scanners)),
         "registered_draft_backend_files": sorted(set(registered_drafts)),
         "draft_backend_classes": sorted(unregistered_draft_classes),
+        "draft_kv_storage_errors": check_draft_kv_storage(
+            repo, sorted(unregistered_draft_classes)
+        ),
         "b15_sidecar_known_table": sidecar_has_known,
         "b15_warmup_switch_exhaustive": warmup_exhaustive,
         "text_model_runner_hpp_getenv_hits": runner_hdr_getenv_hits,
         "scheduler_behavioral_getenv_hits": sched_beh_getenv_hits,
     }
+
+
+def check_draft_kv_storage(repo: Path, classes: list[str]) -> list[str]:
+    """Every drafter declares its KV storage, and the declaration still holds."""
+    errors = []
+    for cls in classes:
+        if cls not in DRAFT_KV_STORAGE:
+            errors.append(f"drafter without a DRAFT_KV_STORAGE entry: {cls}")
+    for cls, (storage, rel, evidence) in DRAFT_KV_STORAGE.items():
+        if storage not in ("shared", "window", "context"):
+            errors.append(f"unknown draft KV storage {storage!r}: {cls}")
+        path = repo / rel
+        text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else ""
+        if evidence not in _strip_cpp_comments(text):
+            errors.append(f"draft KV storage of {cls} changed: {evidence!r} not in {rel}")
+    full = sorted(c for c, v in DRAFT_KV_STORAGE.items() if v[0] == "context")
+    if len(full) > MAX_FULL_CONTEXT_DRAFT_KV:
+        errors.append(
+            f"drafters keeping the full context grew above {MAX_FULL_CONTEXT_DRAFT_KV}: {full}"
+        )
+    return errors
 
 
 def scan_draft_propose_batch(repo: Path) -> dict:
@@ -1247,6 +1304,7 @@ def check_invariants(report: dict) -> list[str]:
     ]
     if unexpected_drafts:
         errors.append(f"unexpected draft backend class not registered/listed (B8): {unexpected_drafts}")
+    errors.extend(bd.get("draft_kv_storage_errors", []))
     unexpected_sampling = [
         f for f in bd.get("private_sampling_files", [])
         if f not in ALLOWED_PRIVATE_SAMPLING_FILES

@@ -192,6 +192,7 @@ Open **`http://<host>:8741/admin`** in your browser (local: `http://localhost:87
 | `/admin/models` | GET | Co-resident models, session slots, and UMA memory telemetry |
 | `/admin/catalog` | GET | Local model catalog with paired `mmproj` / draft sidecars |
 | `/admin/load` / `/admin/eject` | POST | Hot-load or gracefully drain & unload a model |
+| `/admin/estimate` | POST | Expected memory of a load, itemised, and the models it would eject; takes the `/admin/load` body. `device` is `gpu`, `npu` or `fusion` (GPU and NPU together, where the model supports it) |
 | `/admin/default` | POST | Switch primary default model (`{"id": "<model-id>"}`) |
 | `/admin/settings`, `/admin/mcp/schema` | GET / POST | Persistent `server_config.json` settings & MCP Layer-2 parameter schema |
 

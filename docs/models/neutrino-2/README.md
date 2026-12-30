@@ -76,18 +76,10 @@ Without a draft file the server runs the backbone alone (pure decode path);
 the absence is reported in the audit output rather than silently falling
 back to another draft kind. Unknown `draft_kind` values are refused at load.
 
-## Measured performance (local Windows HIP, Radeon 860M / gfx1152)
+## Measured performance
 
-Preliminary single-stream numbers on the experimental Windows HIP build
-(2026-12-27, greedy, `--kv-quant q8`, packed GGUF). These are **not** the
-gfx1151 Strix Halo benchmark table in the top-level README.
-
-| Scenario | Decode (tok/s) | Draft acceptance |
-| --- | ---: | --- |
-| No draft (128-token replies) | 12.7–12.9 | — |
-| Eagle3 draft, `n_draft=3` | 13.7–16.0 | 53–66% |
-| Eagle3 draft, `n_draft=4` | 13.8–16.3 | 51–65% |
-| Prefill, 4,816-token prompt | 315.5 prompt tok/s | — |
+See [BENCHMARKS.md](BENCHMARKS.md). The numbers there come from a Windows
+laptop APU (Krackan Point), not from Strix Halo.
 
 ## Limitations
 
@@ -96,3 +88,5 @@ gfx1151 Strix Halo benchmark table in the top-level README.
   attention/output is a later phase.
 - Windows HIP on Radeon 860M is experimental; the supported production
   target is Linux gfx1151 (Strix Halo).
+- `--device fusion` (GPU and NPU together) needs XRT and NPU kernel files
+  (`flm_i8_bf16*`) that MBufo does not distribute.

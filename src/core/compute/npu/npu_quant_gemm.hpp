@@ -308,11 +308,29 @@ public:
                           std::span<const Output> outs, double* npu_ms_accum,
                           std::string* error);
 
+  /// Staged-A GEMM: activations already encoded as BF16 in pinned memory in
+  /// the long-K tiled layout (per 256-row chunk, per K-span segment), read
+  /// zero-copy via imported HRX buffers. Supports long-K Q8 shapes only;
+  /// returns false (output untouched) when not applicable.
+  [[nodiscard]] bool GemmStaged(const std::uint16_t* tiled_bf16, std::size_t M,
+                                const QuantWeightMatrix& W, float* C,
+                                const float* bias, double* npu_ms_accum,
+                                std::string* error);
+  [[nodiscard]] bool SupportsStaged(const QuantWeightMatrix& W) const noexcept;
+
 private:
+  struct StagedInfo {
+    const hrx::bo* parent{nullptr};
+    const std::vector<std::unique_ptr<hrx::bo>>* seg_views{
+        nullptr};  ///< [chunk][span]
+  };
   [[nodiscard]] bool RunGemm(const float* A, const FillRow* fill, std::size_t M,
                              const QuantWeightMatrix& W,
                              std::span<const Output> outs, double* npu_ms_accum,
-                             std::string* error);
+                             std::string* error,
+                             const StagedInfo* staged = nullptr);
+  std::map<std::pair<const void*, std::size_t>, std::unique_ptr<hrx::bo>>
+      staged_parents_;  ///< imported pinned activation buffers, by (ptr, bytes)
   bool MaterializeBlocks(QuantWeightMatrix* out, bool make_bo_resident,
                          std::string* error);
   /// Stage 63: K-extended Q8 GEMV (M <= 16). Returns 1 = done, 0 = not applicable (caller uses the regular path),

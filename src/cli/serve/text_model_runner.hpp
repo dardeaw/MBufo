@@ -203,6 +203,9 @@ struct TextRunnerCapabilities {
   /// continuation state of each mark after the step, so cache checkpoints do
   /// not split the pass.
   bool prefill_marks{false};
+  /// Spacing of the cache checkpoints that split a cold prompt. A runner that
+  /// works on several chunks per step asks for at least that many tokens.
+  std::size_t prefill_checkpoint_interval{2048};
   /// Prefill honors the state's prefill poll: a long step ends within about one
   /// chunk's time when asked, so a lone prompt may run in one step without
   /// holding up admission or cancellation.

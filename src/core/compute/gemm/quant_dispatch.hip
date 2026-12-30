@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 
 #include "src/core/compute/gemm/gemm.hpp"
@@ -107,6 +109,11 @@ q::Status QuantGemmPrefill(const void* w, int type, const __half* x16, float* y,
                            hipStream_t stream) {
   if (w == nullptr || x16 == nullptr || y == nullptr || batch == 0 || m == 0 || k == 0)
     return q::Status::kBadShape;
+#if defined(MBUFO_ENABLE_NPU)
+  if (TryNpuSlicePrefill(w, type, x16, y, batch, m, k, wdq_scratch, wdq_bytes, stream)) {
+    return q::Status::kOk;
+  }
+#endif
   q::Status st = q::Status::kUnsupportedType;
   const bool known = q::AllFormats::Dispatch(type, [&](auto fm) {
     using F = decltype(fm);
@@ -143,6 +150,99 @@ q::Status QuantGemmPrefill(const void* w, int type, const __half* x16, float* y,
     }
   });
   return known ? st : q::Status::kUnsupportedType;
+}
+
+namespace {
+// F16 (device) -> BF16 bits (pinned host dst, GPU-writable): the NPU
+// slice path's activation staging, done on-GPU so no host conversion
+// sits between the producer kernels and the NPU.
+__global__ void EncodeBf16PinnedKernel(const __half* __restrict__ x,
+                                       std::uint16_t* __restrict__ dst,
+                                       std::size_t n) {
+  const std::size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::size_t stride = blockDim.x * gridDim.x;
+  for (std::size_t j = i; j < n; j += stride) {
+    const float f = __half2float(x[j]);
+    std::uint32_t u;
+    __builtin_memcpy(&u, &f, sizeof(u));
+    u += 0x7FFFu + ((u >> 16) & 1u);  // round to nearest even
+    dst[j] = static_cast<std::uint16_t>(u >> 16);
+  }
+}
+}  // namespace
+
+struct TiledSpanParams {
+  std::uint32_t k0[4];
+  std::uint32_t s[4];
+  std::uint32_t nspans;
+};
+
+// F16 (device, [M][K] contiguous) -> BF16 in the long-K tiled layout the
+// staged NPU path consumes: per 256-row chunk, per K-span segment of
+// [256][s*1024]. Out-of-range rows/cols write 0 (padding).
+__global__ void EncodeBf16TiledKernel(const __half* __restrict__ x,
+                                      std::uint16_t* __restrict__ dst,
+                                      std::uint32_t M, std::uint32_t K,
+                                      TiledSpanParams prm) {
+  const std::uint32_t seg = blockIdx.y;
+  const std::uint32_t chunk = seg / prm.nspans;
+  const std::uint32_t spi = seg % prm.nspans;
+  const std::uint32_t width = prm.s[spi] * 1024u;
+  const std::uint32_t seg_elems = 256u * width;
+  std::uint32_t chunk_elems = 0;
+  std::uint32_t prefix = 0;
+  for (std::uint32_t i = 0; i < prm.nspans; ++i) {
+    chunk_elems += 256u * prm.s[i] * 1024u;
+    if (i < spi) prefix += 256u * prm.s[i] * 1024u;
+  }
+  std::uint16_t* seg_dst = dst + chunk * chunk_elems + prefix;
+  const std::uint32_t k0 = prm.k0[spi];
+  for (std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < seg_elems;
+       idx += blockDim.x * gridDim.x) {
+    const std::uint32_t row = chunk * 256u + idx / width;
+    const std::uint32_t col = k0 + idx % width;
+    if (row >= M || col >= K) {
+      seg_dst[idx] = 0;
+      continue;
+    }
+    const float f = __half2float(x[static_cast<std::size_t>(row) * K + col]);
+    std::uint32_t u;
+    __builtin_memcpy(&u, &f, sizeof(u));
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    seg_dst[idx] = static_cast<std::uint16_t>(u >> 16);
+  }
+}
+
+void EncodeBf16Tiled(const __half* x, std::uint16_t* dst, std::size_t M,
+                     std::size_t K, const std::uint32_t* span_k0,
+                     const std::uint32_t* span_s, std::uint32_t nspans,
+                     hipStream_t stream) {
+  if (x == nullptr || dst == nullptr || nspans == 0 || nspans > 4) return;
+  TiledSpanParams prm{};
+  prm.nspans = nspans;
+  std::uint32_t total_w = 0;
+  for (std::uint32_t i = 0; i < nspans; ++i) {
+    prm.k0[i] = span_k0[i];
+    prm.s[i] = span_s[i];
+    total_w += span_s[i] * 1024u;
+  }
+  const std::uint32_t chunks = static_cast<std::uint32_t>((M + 255) / 256);
+  const std::uint32_t seg_elems = 256u * total_w / nspans;  // per-seg max below
+  (void)seg_elems;
+  const std::uint32_t max_seg_elems = 256u * 4096u;  // s<=4 segment bound
+  const unsigned blocks_x =
+      static_cast<unsigned>((max_seg_elems + 255) / 256);
+  dim3 grid(blocks_x > 4096 ? 4096 : blocks_x, chunks * nspans);
+  EncodeBf16TiledKernel<<<grid, 256, 0, stream>>>(
+      x, dst, static_cast<std::uint32_t>(M), static_cast<std::uint32_t>(K), prm);
+}
+
+void EncodeBf16Pinned(const __half* x, std::uint16_t* dst, std::size_t n,
+                      hipStream_t stream) {
+  if (x == nullptr || dst == nullptr || n == 0) return;
+  const std::size_t blocks = (n + 255) / 256;
+  EncodeBf16PinnedKernel<<<static_cast<unsigned>(blocks > 65535 ? 65535 : blocks), 256, 0,
+                           stream>>>(x, dst, n);
 }
 
 }  // namespace mbufo::core::compute::gemm

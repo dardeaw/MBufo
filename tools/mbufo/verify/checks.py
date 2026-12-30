@@ -939,9 +939,9 @@ class _Runner:
                 raise _SkipCase(f"speculative_mode={mode!r} (not active)")
             prompts = (
                 "Write a concise technical explanation of how CPU branch prediction works, covering bimodal counters and global history tables.",
-                "Write a concise technical explanation of how TCP congestion control works, covering slow start, congestion avoidance, and fast recovery.",
+                "Write a concise technical explanation of how a B-tree index works, covering node structure, lookup, and node splits.",
             )
-            max_tok = 160
+            max_tok = 1024
 
             def _one(prompt: str) -> dict[str, Any]:
                 resp = self.client.chat(

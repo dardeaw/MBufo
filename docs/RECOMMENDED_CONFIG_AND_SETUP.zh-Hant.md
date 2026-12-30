@@ -133,6 +133,7 @@ MCP 的 Windows 作法（第 3 節）：用 `py -m venv .venv` 建橋接 venv，
 | `/admin/models` | GET | 查詢並駐模型清單、Slot 狀態與 UMA 記憶體遙測 |
 | `/admin/catalog` | GET | 掃描本地模型庫並自動配對 `mmproj` / draft sidecar |
 | `/admin/load` / `/admin/eject` | POST | 線上熱載入或平滑排空卸載模型 |
+| `/admin/estimate` | POST | 試算載入所需記憶體（逐項列出）與會被卸載的模型；請求內容同 `/admin/load`。`device` 可為 `gpu`、`npu` 或 `fusion`（GPU 與 NPU 一起跑，需模型支援） |
 | `/admin/default` | POST | 動態切換預設主模型（`{"id": "<model-id>"}`） |
 | `/admin/settings`、`/admin/mcp/schema` | GET / POST | 讀寫 `server_config.json` 與取得 MCP 層 2 參數結構表 |
 

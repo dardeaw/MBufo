@@ -17,9 +17,12 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <type_traits>
 
 #include "src/core/compute/gemm/gemm.hpp"
 
@@ -89,9 +92,14 @@ __device__ __forceinline__ std::int32_t Dot4S8(std::uint32_t a,
 }
 
 __device__ __forceinline__ float SituActivate(float g, float u) {
-  const float gs = 4.0F * tanhf(g * 0.25F);
-  const float us = 25.0F * tanhf(u * 0.04F);
-  return gs * (1.0F / (1.0F + __expf(-g))) * us;
+  // tanh(x) = (e^2x - 1) / (e^2x + 1), and e^(g/2) squared is e^g, so one
+  // exponential serves both gate factors. The clamps keep the ratios finite
+  // far past saturation.
+  const float eg = __expf(fminf(fmaxf(g, -80.0F), 80.0F) * 0.5F);
+  const float eu = __expf(fminf(fmaxf(u, -500.0F), 500.0F) * 0.08F);
+  const float e2 = eg * eg;
+  return 100.0F * (eg - 1.0F) * e2 * (eu - 1.0F) /
+         ((eg + 1.0F) * (1.0F + e2) * (eu + 1.0F));
 }
 
 using TrellisU16x2 = __attribute__((__vector_size__(4))) std::uint16_t;
@@ -715,6 +723,23 @@ bool DeviceSupportsGfx11Wmma() {
   return supported;
 }
 
+// A full routed grid can hold thousands of short blocks that each reload the
+// codebook, so the WMMA kernels run a few persistent blocks per compute unit
+// that walk the tiles instead.
+std::uint32_t RoutedPersistentGrid(std::uint32_t max_tiles,
+                                  std::uint32_t tile_rows) {
+  if (max_tiles <= 1 || tile_rows < 32) return max_tiles;
+  static const std::uint32_t cu_count = [] {
+    int value = 4;
+    if (hipDeviceGetAttribute(&value, hipDeviceAttributeMultiprocessorCount,
+                             0) == hipSuccess &&
+        value > 0)
+      return static_cast<std::uint32_t>(value);
+    return 4U;
+  }();
+  return std::min(max_tiles, cu_count * 4U);
+}
+
 // RDNA3 / RDNA3.5 INT8 WMMA trellis routed prefill kernel (TILE_N = 16 or 32):
 // each wave32 decodes 32 consecutive rows (4 trellis steps = 16 int8 weights
 // per lane), swaps half-waves via single-cycle v_permlanex16 (zero weight LDS),
@@ -732,14 +757,19 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
     const std::int32_t* __restrict__ rows_in,
     const std::int32_t* __restrict__ rows_out, __half* __restrict__ out_half,
     float* __restrict__ out_f32, std::uint32_t rows, std::uint32_t cols,
-    const std::uint32_t* __restrict__ d_n_tiles) {
+    const std::uint32_t* __restrict__ d_n_tiles,
+    std::uint32_t max_tiles) {
   static_assert(TILE_N == 16u || TILE_N == 32u || TILE_N == 64u,
                 "WMMA TILE_N must be 16, 32, or 64");
-  const std::uint32_t tile_idx = blockIdx.y;
-  if (d_n_tiles != nullptr && tile_idx >= *d_n_tiles) return;
+  // On the 4-CU target GPU, a maximal tile grid launches thousands of short
+  // blocks and reloads the same codebook for every tile.  The launcher limits
+  // gridDim.y to a small persistent grid; each block walks tiles with a grid
+  // stride.  With d_n_tiles == nullptr, max_tiles is the exact tile count.
+  const std::uint32_t tile_count =
+      d_n_tiles != nullptr ? *d_n_tiles : max_tiles;
 
   union SharedBuf {
-    alignas(16) TrellisInt32x4 q[36][TILE_N];  // 9 KB (16), 18 KB (32), 36 KB (64)
+    alignas(16) TrellisInt32x4 q[36][TILE_N];
     alignas(16) __half h_out[8][16][34];       // 8.7 KB epilogue transpose
   };
   __shared__ std::uint32_t s_rot[4096];
@@ -756,6 +786,13 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
   const std::uint32_t sub_lane = lane_id & 15u;
   const std::uint32_t half_id = lane_id >> 4;
 
+  // The codebook is model-global, not expert-local.  A persistent block can
+  // therefore rotate it once and reuse it for every tile it walks.
+  LoadPreRotatedCodebook(s_rot, s_sm, codebook, tid, blockDim.x);
+
+  for (std::uint32_t tile_idx = blockIdx.y; tile_idx < tile_count;
+       tile_idx += gridDim.y) {
+
   const std::uint32_t desc = static_cast<std::uint32_t>(routed_tiles[tile_idx]);
   const std::uint32_t expert = desc & 0xFFFFu;
   const std::uint32_t chunk = desc >> 16;
@@ -769,9 +806,8 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
                  ? static_cast<std::uint32_t>(bucket_end - base)
                  : TILE_N)
           : 0u;
-  if (active_n == 0u) return;
+  if (active_n == 0u) continue;
 
-  LoadPreRotatedCodebook(s_rot, s_sm, codebook, tid, blockDim.x);
   if (tid < TILE_N) {
     const std::int32_t p = base + static_cast<std::int32_t>(tid);
     const bool ok = p < bucket_end;
@@ -813,8 +849,14 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
   float acc_hi3[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   const TrellisInt32x4 zero4 = {0, 0, 0, 0};
 
+  auto load_act = [&](std::uint32_t tile, std::uint32_t token,
+                      std::uint32_t k16) {
+    return s_buf.q[k16][token];
+  };
+
   for (std::uint32_t tile = 0; tile < n_tiles; ++tile) {
-    for (std::uint32_t idx = tid; idx < load_vecs * 36u; idx += blockDim.x) {
+    for (std::uint32_t idx = tid; idx < load_vecs * 36u;
+         idx += blockDim.x) {
       const std::uint32_t v = idx / 36u;
       const std::uint32_t k16 = idx - v * 36u;
       const std::int32_t src_row = s_in[v];
@@ -852,7 +894,8 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           const std::uint32_t m = ms[i];
-          const std::uint32_t w_rot = s_rot[(m & 1023u) | ((m >> 4) & 3072u)];
+          const std::uint32_t w_rot =
+              s_rot[(m & 1023u) | ((m >> 4) & 3072u)];
           const std::uint32_t xor_m = s_sm[(m >> 10) & 0xFu];
           vm[i] = static_cast<int>(NegateMaskedBytes(w_rot, xor_m));
         }
@@ -864,24 +907,28 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
         const TrellisInt32x4 a_lo = (half_id == 0u) ? vm : vo;
         const TrellisInt32x4 a_hi = (half_id == 0u) ? vo : vm;
         const std::uint32_t k16 = t >> 2;
-        const TrellisInt32x4 b0 = s_buf.q[k16][sub_lane];
+        const TrellisInt32x4 b0 =
+            load_act(tile, sub_lane, k16);
         c_lo0 = TrellisWmmaI8(a_lo, b0, c_lo0);
         c_hi0 = TrellisWmmaI8(a_hi, b0, c_hi0);
         if constexpr (TILE_N >= 32u) {
           if (use_t1) {
-            const TrellisInt32x4 b1 = s_buf.q[k16][16u + sub_lane];
+            const TrellisInt32x4 b1 =
+                load_act(tile, 16u + sub_lane, k16);
             c_lo1 = TrellisWmmaI8(a_lo, b1, c_lo1);
             c_hi1 = TrellisWmmaI8(a_hi, b1, c_hi1);
           }
         }
         if constexpr (TILE_N == 64u) {
           if (use_t2) {
-            const TrellisInt32x4 b2 = s_buf.q[k16][32u + sub_lane];
+            const TrellisInt32x4 b2 =
+                load_act(tile, 32u + sub_lane, k16);
             c_lo2 = TrellisWmmaI8(a_lo, b2, c_lo2);
             c_hi2 = TrellisWmmaI8(a_hi, b2, c_hi2);
           }
           if (use_t3) {
-            const TrellisInt32x4 b3 = s_buf.q[k16][48u + sub_lane];
+            const TrellisInt32x4 b3 =
+                load_act(tile, 48u + sub_lane, k16);
             c_lo3 = TrellisWmmaI8(a_lo, b3, c_lo3);
             c_hi3 = TrellisWmmaI8(a_hi, b3, c_hi3);
           }
@@ -1022,6 +1069,10 @@ __global__ void __launch_bounds__(256) TrellisRoutedWmmaKernel(
       emit_chunk(48u, acc_lo3, acc_hi3);
     }
   }
+  // All shared fragments belong to this tile.  Do not let the next grid-stride iteration overwrite them while a previous
+  // epilogue is still reading them.
+  __syncthreads();
+  }  // persistent tile loop
 }
 
 __global__ void __launch_bounds__(256) TrellisExpertMatvecGroupedKernel(
@@ -1119,12 +1170,11 @@ __device__ __forceinline__ void TrellisRotateQuantizeImpl(
     LoadVal&& load_val, const float* __restrict__ rot_sign,
     const float* __restrict__ rot_q, std::int8_t* __restrict__ q_out,
     float* __restrict__ scales_out, std::uint32_t n_q, std::uint32_t n_h,
-    std::uint32_t cols) {
+    std::uint32_t cols, const std::uint32_t vec) {
   __shared__ float s[kMaxCols];
   __shared__ float t[kMaxCols];
   __shared__ float s_rot_q[256];
   __shared__ float red[8];
-  const std::uint32_t vec = blockIdx.x;
   const std::uint32_t tid = threadIdx.x;
   const std::uint32_t wave = tid >> 5;
   const std::uint32_t lane = tid & 31u;
@@ -1241,7 +1291,7 @@ __global__ void __launch_bounds__(256) TrellisRotateQuantizeKernel(
       [x, cols](std::uint32_t vec, std::uint32_t i) {
         return x[static_cast<std::size_t>(vec) * cols + i];
       },
-      rot_sign, rot_q, q_out, scales_out, n_q, n_h, cols);
+      rot_sign, rot_q, q_out, scales_out, n_q, n_h, cols, blockIdx.x);
 }
 
 __global__ void __launch_bounds__(256) TrellisRotateQuantizeF16Kernel(
@@ -1253,7 +1303,7 @@ __global__ void __launch_bounds__(256) TrellisRotateQuantizeF16Kernel(
       [x, cols](std::uint32_t vec, std::uint32_t i) {
         return __half2float(x[static_cast<std::size_t>(vec) * cols + i]);
       },
-      rot_sign, rot_q, q_out, scales_out, n_q, n_h, cols);
+      rot_sign, rot_q, q_out, scales_out, n_q, n_h, cols, blockIdx.x);
 }
 
 __global__ void __launch_bounds__(256) TrellisSituRotateQuantizeKernel(
@@ -1266,7 +1316,7 @@ __global__ void __launch_bounds__(256) TrellisSituRotateQuantizeKernel(
         const float* row = gateup + static_cast<std::size_t>(vec) * (2ULL * ff);
         return SituActivate(row[i], row[ff + i]);
       },
-      rot_sign, rot_q, q_out, scales_out, n_q, n_h, ff);
+      rot_sign, rot_q, q_out, scales_out, n_q, n_h, ff, blockIdx.x);
 }
 
 __global__ void __launch_bounds__(256) TrellisSituRotateQuantizeHalfKernel(
@@ -1279,7 +1329,537 @@ __global__ void __launch_bounds__(256) TrellisSituRotateQuantizeHalfKernel(
         const __half* row = gateup + static_cast<std::size_t>(vec) * (2ULL * ff);
         return SituActivate(__half2float(row[i]), __half2float(row[ff + i]));
       },
-      rot_sign, rot_q, q_out, scales_out, n_q, n_h, ff);
+      rot_sign, rot_q, q_out, scales_out, n_q, n_h, ff, blockIdx.x);
+}
+
+// Row-wise variant of the Half Situ kernel.  The rotation body is intentionally
+// identical to TrellisRotateQuantizeImpl; only the final amax/quantize epilogue
+// changes from independent 576-column tiles to one reduction over all ff values.
+template <typename LoadVal>
+__device__ __forceinline__ void TrellisRotateRowsQuantizeImpl(
+    LoadVal&& load_val, const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q, std::uint32_t n_q, std::uint32_t n_h,
+    std::uint32_t cols, std::uint32_t q_out_stride,
+    std::int8_t* __restrict__ q_out,
+    float* __restrict__ scales_out) {
+  __shared__ float s[kMaxCols];
+  __shared__ float t[kMaxCols];
+  __shared__ float s_rot_q[256];
+  __shared__ float red[8];
+  const std::uint32_t vec = blockIdx.x;
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t wave = tid >> 5;
+  const std::uint32_t lane = tid & 31u;
+  const std::uint32_t nq2 = n_q * n_q;
+  if (nq2 <= 256u && tid < nq2) s_rot_q[tid] = rot_q[tid];
+
+  if (n_h >= 32u && (cols & 31u) == 0u) {
+    const std::uint32_t n_chunks = cols >> 5;
+    for (std::uint32_t ch = wave; ch < n_chunks; ch += 8u) {
+      const std::uint32_t i = (ch << 5) + lane;
+      float v = load_val(vec, i) * rot_sign[i];
+#pragma unroll
+      for (std::uint32_t d = 1u; d < 32u; d <<= 1u) {
+        const float partner = __shfl_xor(v, static_cast<int>(d), 32);
+        v = (lane & d) ? (partner - v) : (v + partner);
+      }
+      s[i] = v;
+    }
+    __syncthreads();
+    for (std::uint32_t len = 32u; len < n_h; len *= 2u) {
+      for (std::uint32_t i = tid; i < cols / 2u; i += blockDim.x) {
+        const std::uint32_t block = (i / len) * (2u * len) + (i % len);
+        const float a = s[block];
+        const float b = s[block + len];
+        s[block] = a + b;
+        s[block + len] = a - b;
+      }
+      __syncthreads();
+    }
+  } else {
+    for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+      s[i] = load_val(vec, i) * rot_sign[i];
+    }
+    __syncthreads();
+    for (std::uint32_t len = 1u; len < n_h; len *= 2u) {
+      for (std::uint32_t i = tid; i < cols / 2u; i += blockDim.x) {
+        const std::uint32_t block = (i / len) * (2u * len) + (i % len);
+        const float a = s[block];
+        const float b = s[block + len];
+        s[block] = a + b;
+        s[block + len] = a - b;
+      }
+      __syncthreads();
+    }
+  }
+
+  const float norm = rsqrtf(static_cast<float>(n_h));
+  const float* rq = (nq2 <= 256u) ? s_rot_q : rot_q;
+  for (std::uint32_t idx = tid; idx < cols; idx += blockDim.x) {
+    const std::uint32_t qi = idx / n_h;
+    const std::uint32_t j = idx - qi * n_h;
+    float acc = 0.0F;
+    const float* rq_row = rq + qi * n_q;
+    for (std::uint32_t k = 0; k < n_q; ++k) {
+      acc = fmaf(rq_row[k], s[k * n_h + j], acc);
+    }
+    t[idx] = acc * norm;
+  }
+  __syncthreads();
+
+  float amax = 0.0F;
+  for (std::uint32_t i = tid; i < cols; i += blockDim.x) {
+    amax = fmaxf(amax, fabsf(t[i]));
+  }
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    amax = fmaxf(amax, __shfl_xor(amax, off, 32));
+  }
+  if (lane == 0u) red[wave] = amax;
+  __syncthreads();
+  float row_max = 0.0F;
+  if (tid < 8u) row_max = red[tid];
+  if (wave == 0u) {
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+      row_max = fmaxf(row_max, __shfl_xor(row_max, off, 32));
+    }
+    if (tid == 0u) red[0] = row_max;
+  }
+  __syncthreads();
+
+  const float row_scale =
+      (red[0] == 0.0F) ? 1.0F : (red[0] / 127.0F);
+  const float inv = (red[0] > 0.0F) ? (127.0F / red[0]) : 0.0F;
+  if (tid == 0u) scales_out[vec] = row_scale;
+
+  std::uint32_t* qrow32 = reinterpret_cast<std::uint32_t*>(
+      q_out + static_cast<std::size_t>(vec) * q_out_stride);
+  for (std::uint32_t base = 0; base < cols; base += 576u) {
+    if (tid < 144u) {
+      const std::uint32_t idx = base + tid * 4u;
+      std::uint32_t packed = 0u;
+#pragma unroll
+      for (std::uint32_t j = 0; j < 4u; ++j) {
+        std::int32_t v = __float2int_rn(t[idx + j] * inv);
+        v = v < -127 ? -127 : (v > 127 ? 127 : v);
+        packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(v))
+                  << (8u * j);
+      }
+      qrow32[(base + tid * 4u) / 4u] = packed;
+    }
+  }
+  for (std::uint32_t c = cols + tid; c < q_out_stride; c += 256u) {
+    q_out[static_cast<std::size_t>(vec) * q_out_stride + c] = 0;
+  }
+}
+
+// ---- NPU hot-expert offload -------------------------------------------------
+// Rows of the experts an NPU matmul serves live in dense staging rows
+// ("hot rows"); `positions[r]` is the row's index in the compacted expert
+// buckets, or -1 for padding.
+
+// Unpacks one expert into the NPU matmul's consumption order: axes
+// (n/64, k/256, k%256/128, n%64/8, k%128/8, k%8, n%8). The codebook integers
+// are the stored weights, so the copy is exact and the per-output-row scale
+// stays outside. One wave decodes 32 rows of one 576-weight tile.
+__global__ void __launch_bounds__(256) TrellisUnpackNpuKernel(
+    const std::uint32_t* __restrict__ tiles,
+    const std::int32_t* __restrict__ codebook, std::uint32_t first,
+    std::uint32_t rate, std::uint32_t rows, std::uint32_t cols,
+    std::uint32_t k_stride, std::uint32_t* __restrict__ out) {
+  __shared__ std::uint32_t s_rot[4096];
+  __shared__ std::uint32_t s_sm[16];
+  const std::uint32_t tid = threadIdx.x;
+  const std::uint32_t lane = tid & 31u;
+  LoadPreRotatedCodebook(s_rot, s_sm, codebook, tid, blockDim.x);
+  __syncthreads();
+  const std::uint32_t n_tiles = cols / ::mbufo::core::quant::trellis::kTileWeights;
+  const std::uint32_t n_words = ::mbufo::core::quant::trellis::TileWords(rate);
+  const std::uint32_t unit = blockIdx.x * (blockDim.x >> 5) + (tid >> 5);
+  if (unit >= (rows / 32u) * n_tiles) return;
+  const std::uint32_t row0 = (unit / n_tiles) * 32u;
+  const std::uint32_t tile = unit % n_tiles;
+  const std::uint32_t* words =
+      tiles + first + static_cast<std::size_t>(unit) * n_words * 32u + lane;
+  const std::uint32_t row = row0 + lane;
+  // Bytes of one 8x8 micro-tile are k-major, so transpose each 4x4 byte group
+  // across four lanes and store one word per lane.
+  const std::size_t base =
+      static_cast<std::size_t>(row / 64u) * 64u * k_stride +
+      ((row % 64u) / 8u) * 1024u;
+  const auto transpose = [&](std::uint32_t w) {
+    const std::uint32_t p = __shfl_xor(w, 1, 32);
+    w = (lane & 1u) ? (((p >> 8) & 0x00FF00FFu) | (w & 0xFF00FF00u))
+                    : ((w & 0x00FF00FFu) | ((p & 0x00FF00FFu) << 8));
+    const std::uint32_t q = __shfl_xor(w, 2, 32);
+    return (lane & 2u) ? ((q >> 16) | (w & 0xFFFF0000u))
+                       : ((w & 0xFFFFu) | (q << 16));
+  };
+  const auto emit = [&](std::uint32_t t, std::uint32_t m0, std::uint32_t m1,
+                        std::uint32_t m2, std::uint32_t m3) {
+    const auto weights = [&](std::uint32_t m) {
+      return transpose(NegateMaskedBytes(
+          s_rot[(m & 1023u) | ((m >> 4) & 3072u)], s_sm[(m >> 10) & 0xFu]));
+    };
+    // A micro-tile is one 64-byte line, k-half by k-half. The two lanes that
+    // share its words trade one each, so a store fills whole lines: the target
+    // is host-visible memory, where partial lines cost full ones.
+    const std::uint32_t pairs[2][2] = {{m0, m1}, {m2, m3}};
+#pragma unroll
+    for (std::uint32_t i = 0; i < 2u; ++i) {
+      const std::uint32_t lo = weights(pairs[i][0]);
+      const std::uint32_t hi = weights(pairs[i][1]);
+      const bool upper = (lane & 4u) != 0u;
+      const std::uint32_t other = __shfl_xor(upper ? lo : hi, 4, 32);
+      const std::uint32_t k = tile * 576u + (t + 2u * i) * 4u;
+      const std::size_t at = base + (k / 256u) * 16384u +
+                             ((k % 256u) / 128u) * 8192u +
+                             ((k % 128u) / 8u) * 64u + (lane & 7u) * 8u;
+      *reinterpret_cast<uint2*>(out + (at >> 2)) =
+          upper ? make_uint2(other, hi) : make_uint2(lo, other);
+    }
+  };
+  switch (rate) {
+    case 4u: TrellisDecodeRateLoop<4u>(words, emit); break;
+    case 5u: TrellisDecodeRateLoop<5u>(words, emit); break;
+    case 6u: TrellisDecodeRateLoop<6u>(words, emit); break;
+    case 7u: TrellisDecodeRateLoop<7u>(words, emit); break;
+    default: TrellisDecodeRateLoop<8u>(words, emit); break;
+  }
+}
+
+// Copies hot rows into the NPU input with one scale per row. Every tile of `q`
+// already peaks at 127, so the row maximum is the largest tile scale.
+__global__ void TrellisGatherHotRowsKernel(
+    const uint4* __restrict__ q, const float* __restrict__ q_scales,
+    const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ rows_token,
+    const std::int32_t* __restrict__ rows_slot, uint4* __restrict__ out,
+    float* __restrict__ row_scales, std::int32_t* __restrict__ slot_row,
+    std::uint32_t rows, std::uint32_t cols) {
+  const std::uint32_t vecs = cols / 16u;
+  const std::uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * vecs) return;
+  const std::uint32_t row = idx / vecs;
+  const std::uint32_t v = idx - row * vecs;
+  const std::int32_t pos = positions[row];
+  if (pos < 0) return;
+  const std::uint32_t token = static_cast<std::uint32_t>(rows_token[pos]);
+  const std::uint32_t n_tiles = cols / 576u;
+  const float* ts = q_scales + static_cast<std::size_t>(token) * n_tiles;
+  float top = 0.0F;
+  for (std::uint32_t t = 0; t < n_tiles; ++t) top = fmaxf(top, ts[t]);
+  if (v == 0u) {
+    row_scales[row] = top;
+    slot_row[rows_slot[pos]] = static_cast<std::int32_t>(row);
+  }
+  const float ratio = top > 0.0F ? ts[v / 36u] / top : 0.0F;
+  uint4 x = q[static_cast<std::size_t>(token) * vecs + v];
+  std::uint32_t* w = reinterpret_cast<std::uint32_t*>(&x);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    std::uint32_t packed = 0u;
+#pragma unroll
+    for (std::uint32_t j = 0; j < 4u; ++j) {
+      const auto b = static_cast<std::int8_t>(w[i] >> (8u * j));
+      const std::int32_t r =
+          __float2int_rn(static_cast<float>(b) * ratio);
+      packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(r))
+                << (8u * j);
+    }
+    w[i] = packed;
+  }
+  out[idx] = x;
+}
+
+// Rotation + int8 quantization of one row by a single wave32. The rotation is
+// 9 blocks of `kChunks` * 128 columns: a Hadamard transform inside each block,
+// then a dense 9x9 mix across blocks. A lane holds four consecutive columns of
+// every 128-column chunk, so each stage stays in registers and rows need
+// neither LDS nor barriers. `load4(v)` returns columns 4v..4v+3.
+constexpr std::uint32_t kRotationBlocks = 9;
+
+template <std::uint32_t kChunks, bool kPerTileScale, typename Load4>
+__device__ __forceinline__ void TrellisRotateRowQuantizeWave(
+    Load4&& load4, const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q, std::uint32_t* __restrict__ q_out,
+    float* __restrict__ scales_out, std::uint32_t q_out_stride) {
+  constexpr std::uint32_t kB = kRotationBlocks;
+  constexpr std::uint32_t kBlock = kChunks * 128u;
+  constexpr std::uint32_t kCols = kB * kBlock;
+  constexpr std::uint32_t kTiles =
+      kPerTileScale ? kCols / ::mbufo::core::quant::trellis::kTileWeights : 1u;
+  const std::uint32_t lane = threadIdx.x & 31u;
+  const auto* sign4 = reinterpret_cast<const float4*>(rot_sign);
+  float v[kB][kChunks][4];
+#pragma unroll
+  for (std::uint32_t b = 0; b < kB; ++b) {
+#pragma unroll
+    for (std::uint32_t c = 0; c < kChunks; ++c) {
+      const std::uint32_t at = (b * kBlock + c * 128u) / 4u + lane;
+      const float4 x = load4(at);
+      const float4 g = sign4[at];
+      const float a0 = x.x * g.x, a1 = x.y * g.y, a2 = x.z * g.z,
+                  a3 = x.w * g.w;
+      const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+      float* w = v[b][c];
+      w[0] = b0 + b2;
+      w[1] = b1 + b3;
+      w[2] = b0 - b2;
+      w[3] = b1 - b3;
+#pragma unroll
+      for (std::uint32_t d = 1u; d < 32u; d <<= 1) {
+#pragma unroll
+        for (std::uint32_t j = 0; j < 4u; ++j) {
+          const float partner = __shfl_xor(w[j], static_cast<int>(d), 32);
+          w[j] = (lane & d) ? (partner - w[j]) : (w[j] + partner);
+        }
+      }
+    }
+    if constexpr (kChunks == 2u) {
+#pragma unroll
+      for (std::uint32_t j = 0; j < 4u; ++j) {
+        const float a = v[b][0][j];
+        const float z = v[b][1][j];
+        v[b][0][j] = a + z;
+        v[b][1][j] = a - z;
+      }
+    }
+  }
+
+  const float norm = rsqrtf(static_cast<float>(kBlock));
+  float mix[kB * kB];
+#pragma unroll
+  for (std::uint32_t i = 0; i < kB * kB; ++i) mix[i] = rot_q[i];
+#pragma unroll
+  for (std::uint32_t c = 0; c < kChunks; ++c) {
+#pragma unroll
+    for (std::uint32_t j = 0; j < 4u; ++j) {
+      float y[kB];
+#pragma unroll
+      for (std::uint32_t b = 0; b < kB; ++b) {
+        float acc = 0.0F;
+#pragma unroll
+        for (std::uint32_t k = 0; k < kB; ++k)
+          acc = fmaf(mix[b * kB + k], v[k][c][j], acc);
+        y[b] = acc * norm;
+      }
+#pragma unroll
+      for (std::uint32_t b = 0; b < kB; ++b) v[b][c][j] = y[b];
+    }
+  }
+
+  // A 576-column tile may end inside a chunk, always at a lane boundary.
+  const auto tile_of = [&](std::uint32_t base) {
+    if constexpr (!kPerTileScale) return 0u;
+    constexpr std::uint32_t w = ::mbufo::core::quant::trellis::kTileWeights;
+    return (base + lane * 4u) / w;
+  };
+  float peak[kTiles];
+#pragma unroll
+  for (std::uint32_t t = 0; t < kTiles; ++t) {
+    float m = 0.0F;
+#pragma unroll
+    for (std::uint32_t b = 0; b < kB; ++b) {
+#pragma unroll
+      for (std::uint32_t c = 0; c < kChunks; ++c) {
+        const float* w = v[b][c];
+        const float top = fmaxf(fmaxf(fabsf(w[0]), fabsf(w[1])),
+                                fmaxf(fabsf(w[2]), fabsf(w[3])));
+        const std::uint32_t base = b * kBlock + c * 128u;
+        if constexpr (kPerTileScale) {
+          constexpr std::uint32_t kW =
+              ::mbufo::core::quant::trellis::kTileWeights;
+          if (t < base / kW || t > (base + 127u) / kW) continue;
+        }
+        m = tile_of(base) == t ? fmaxf(m, top) : m;
+      }
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+      m = fmaxf(m, __shfl_xor(m, off, 32));
+    peak[t] = m;
+    if (lane == 0u) {
+      if constexpr (kPerTileScale)
+        scales_out[t] = m * (1.0F / 127.0F);
+      else
+        scales_out[0] = m == 0.0F ? 1.0F : m / 127.0F;
+    }
+  }
+#pragma unroll
+  for (std::uint32_t b = 0; b < kB; ++b) {
+#pragma unroll
+    for (std::uint32_t c = 0; c < kChunks; ++c) {
+      const std::uint32_t base = b * kBlock + c * 128u;
+      const std::uint32_t tile = tile_of(base);
+      float top = peak[0];
+#pragma unroll
+      for (std::uint32_t t = 1; t < kTiles; ++t) top = tile == t ? peak[t] : top;
+      const float inv = top > 0.0F ? 127.0F / top : 0.0F;
+      std::uint32_t packed = 0u;
+#pragma unroll
+      for (std::uint32_t j = 0; j < 4u; ++j) {
+        std::int32_t q = __float2int_rn(v[b][c][j] * inv);
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        packed |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(q))
+                  << (8u * j);
+      }
+      q_out[base / 4u + lane] = packed;
+    }
+  }
+  for (std::uint32_t at = kCols / 4u + lane; at < q_out_stride / 4u; at += 32u)
+    q_out[at] = 0u;
+}
+
+__device__ __forceinline__ float Bf16At(const std::uint16_t* p) {
+  return __uint_as_float(static_cast<std::uint32_t>(*p) << 16);
+}
+
+// Gate/up rows from the NPU -> SiTU -> rotation -> down-projection input.
+// One wave per row, eight rows per block.
+__global__ void __launch_bounds__(256) TrellisSituRotateHotRowsKernel(
+    const std::uint16_t* __restrict__ gateup,
+    const float* __restrict__ row_scales,
+    const float* __restrict__ expert_scales,
+    const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ experts,
+    const float* __restrict__ rot_sign, const float* __restrict__ rot_q,
+    std::int8_t* __restrict__ q_out, float* __restrict__ scales_out,
+    std::uint32_t rows, std::uint32_t ff, std::uint32_t q_out_stride) {
+  const std::uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+  if (row >= rows || positions[row] < 0) return;
+  const auto* gu = reinterpret_cast<const uint2*>(
+      gateup + static_cast<std::size_t>(row) * 2u * ff);
+  const auto* es = reinterpret_cast<const float4*>(
+      expert_scales + static_cast<std::size_t>(experts[row]) * 2u * ff);
+  const float rs = row_scales[row];
+  const auto widen = [rs](uint2 h, float4 e) {
+    return make_float4(__uint_as_float(h.x << 16) * rs * e.x,
+                       __uint_as_float(h.x & 0xFFFF0000u) * rs * e.y,
+                       __uint_as_float(h.y << 16) * rs * e.z,
+                       __uint_as_float(h.y & 0xFFFF0000u) * rs * e.w);
+  };
+  TrellisRotateRowQuantizeWave<1u, false>(
+      [=](std::uint32_t i) {
+        const float4 g = widen(gu[i], es[i]);
+        const float4 u = widen(gu[ff / 4u + i], es[ff / 4u + i]);
+        return make_float4(SituActivate(g.x, u.x), SituActivate(g.y, u.y),
+                           SituActivate(g.z, u.z), SituActivate(g.w, u.w));
+      },
+      rot_sign, rot_q,
+      reinterpret_cast<std::uint32_t*>(
+          q_out + static_cast<std::size_t>(row) * q_out_stride),
+      scales_out + row, q_out_stride);
+}
+
+// SiTU + rotation of the expert rows that stay on the GPU.
+__global__ void __launch_bounds__(256) TrellisSituRotateColdRowsKernel(
+    const __half* __restrict__ gateup,
+    const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ rows_slot,
+    std::int32_t* __restrict__ slot_row, const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q, std::int8_t* __restrict__ q_out,
+    float* __restrict__ scales_out, std::uint32_t first_row,
+    std::uint32_t rows, std::uint32_t ff) {
+  const std::uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const auto slot = static_cast<std::uint32_t>(rows_slot[positions[row]]);
+  const std::uint32_t out_row = first_row + row;
+  if ((threadIdx.x & 31u) == 0u)
+    slot_row[slot] = static_cast<std::int32_t>(out_row);
+  const auto* gu = reinterpret_cast<const uint2*>(
+      gateup + static_cast<std::size_t>(out_row) * 2u * ff);
+  const auto widen = [](uint2 h) {
+    const float2 lo = __half22float2(reinterpret_cast<const __half2&>(h.x));
+    const float2 hi = __half22float2(reinterpret_cast<const __half2&>(h.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+  };
+  TrellisRotateRowQuantizeWave<1u, true>(
+      [=](std::uint32_t i) {
+        const float4 g = widen(gu[i]);
+        const float4 u = widen(gu[ff / 4u + i]);
+        return make_float4(SituActivate(g.x, u.x), SituActivate(g.y, u.y),
+                           SituActivate(g.z, u.z), SituActivate(g.w, u.w));
+      },
+      rot_sign, rot_q,
+      reinterpret_cast<std::uint32_t*>(
+          q_out + static_cast<std::size_t>(slot) * ff),
+      scales_out + static_cast<std::size_t>(slot) *
+                       (ff / ::mbufo::core::quant::trellis::kTileWeights),
+      ff);
+}
+
+// Rotation of wide token batches, one wave per row.
+__global__ void __launch_bounds__(256) TrellisRotateRowsF16Kernel(
+    const __half* __restrict__ x, const float* __restrict__ rot_sign,
+    const float* __restrict__ rot_q, std::int8_t* __restrict__ q_out,
+    float* __restrict__ scales_out, std::uint32_t rows, std::uint32_t cols) {
+  const std::uint32_t row = blockIdx.x * 8u + (threadIdx.x >> 5);
+  if (row >= rows) return;
+  const auto* in = reinterpret_cast<const uint2*>(
+      x + static_cast<std::size_t>(row) * cols);
+  TrellisRotateRowQuantizeWave<2u, true>(
+      [=](std::uint32_t i) {
+        const uint2 h = in[i];
+        const float2 lo = __half22float2(reinterpret_cast<const __half2&>(h.x));
+        const float2 hi = __half22float2(reinterpret_cast<const __half2&>(h.y));
+        return make_float4(lo.x, lo.y, hi.x, hi.y);
+      },
+      rot_sign, rot_q,
+      reinterpret_cast<std::uint32_t*>(
+          q_out + static_cast<std::size_t>(row) * cols),
+      scales_out + static_cast<std::size_t>(row) *
+                       (cols / ::mbufo::core::quant::trellis::kTileWeights),
+      cols);
+}
+
+// Weighted top-k sum over the output rows: BF16 up to `hot_rows` (NPU), F16
+// beyond (GPU).
+__global__ void TrellisMixedEpilogueKernel(
+    const __half* __restrict__ gpu_out, const std::uint16_t* __restrict__ npu_out,
+    const std::int32_t* __restrict__ slot_row,
+    const float* __restrict__ row_scales,
+    const std::int32_t* __restrict__ experts,
+    const float* __restrict__ expert_scales, const float* __restrict__ weights,
+    float* __restrict__ out, std::uint32_t hot_rows, std::uint32_t k,
+    std::uint32_t dim) {
+  const std::size_t token = blockIdx.x;
+  const std::uint32_t vecs = dim / 4u;
+  for (std::uint32_t v = threadIdx.x; v < vecs; v += blockDim.x) {
+    float4 sum = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+    for (std::uint32_t i = 0; i < k; ++i) {
+      const std::size_t slot = token * k + i;
+      const auto row = static_cast<std::uint32_t>(slot_row[slot]);
+      float w = weights[slot];
+      if (row >= hot_rows) {
+        const uint2 h = reinterpret_cast<const uint2*>(
+            gpu_out + static_cast<std::size_t>(row) * dim)[v];
+        const float2 lo = __half22float2(reinterpret_cast<const __half2&>(h.x));
+        const float2 hi = __half22float2(reinterpret_cast<const __half2&>(h.y));
+        sum.x += w * lo.x;
+        sum.y += w * lo.y;
+        sum.z += w * hi.x;
+        sum.w += w * hi.y;
+      } else {
+        w *= row_scales[row];
+        const uint2 b = reinterpret_cast<const uint2*>(
+            npu_out + static_cast<std::size_t>(row) * dim)[v];
+        const float4 es = reinterpret_cast<const float4*>(
+            expert_scales + static_cast<std::size_t>(experts[row]) * dim)[v];
+        sum.x += w * es.x * __uint_as_float(b.x << 16);
+        sum.y += w * es.y * __uint_as_float(b.x & 0xFFFF0000u);
+        sum.z += w * es.z * __uint_as_float(b.y << 16);
+        sum.w += w * es.w * __uint_as_float(b.y & 0xFFFF0000u);
+      }
+    }
+    reinterpret_cast<float4*>(out + token * dim)[v] = sum;
+  }
+}
+
+template <std::uint32_t kChunks>
+bool RotatesInOneWave(std::uint32_t n_q, std::uint32_t cols) {
+  return n_q == kRotationBlocks && cols == n_q * kChunks * 128u;
 }
 
 bool TrellisViewOk(const TrellisExpertView& v) {
@@ -1287,6 +1867,100 @@ bool TrellisViewOk(const TrellisExpertView& v) {
 }
 
 }  // namespace
+
+bool LaunchTrellisRotateQuantizeF16(const __half* x, const float* rot_sign,
+                                    const float* rot_q, std::uint32_t n_q,
+                                    std::uint32_t n_h, std::int8_t* q_out,
+                                    float* scales_out, std::uint32_t n_vecs,
+                                    std::uint32_t cols, hipStream_t stream) {
+  if (x == nullptr || rot_sign == nullptr || rot_q == nullptr ||
+      q_out == nullptr || scales_out == nullptr || n_vecs == 0 ||
+      n_q == 0 || n_h == 0 || cols == 0 || cols > kMaxCols ||
+      cols != n_q * n_h || (cols % 576) != 0) {
+    return false;
+  }
+  if (n_vecs >= 8u && RotatesInOneWave<2u>(n_q, cols)) {
+    hipLaunchKernelGGL(TrellisRotateRowsF16Kernel, dim3((n_vecs + 7u) / 8u),
+                       dim3(256), 0, stream, x, rot_sign, rot_q, q_out,
+                       scales_out, n_vecs, cols);
+    return true;
+  }
+  hipLaunchKernelGGL(TrellisRotateQuantizeF16Kernel, dim3(n_vecs), dim3(256), 0,
+                     stream, x, rot_sign, rot_q, q_out, scales_out, n_q, n_h,
+                     cols);
+  return true;
+}
+
+bool LaunchTrellisUnpackNpu(const TrellisExpertView& view, std::uint32_t first,
+                            std::uint32_t rate, std::uint32_t k_stride,
+                            void* out, hipStream_t stream) {
+  if (!TrellisViewOk(view) || out == nullptr || rate < 4u || rate > 8u ||
+      k_stride < view.cols || k_stride % 256u != 0u || view.rows % 64u != 0u) {
+    return false;
+  }
+  const std::uint32_t units = view.rows / 32u * view.tiles_per_row();
+  hipLaunchKernelGGL(TrellisUnpackNpuKernel, dim3((units + 7u) / 8u), dim3(256),
+                     0, stream, view.tiles, view.codebook, first, rate,
+                     view.rows, view.cols, k_stride,
+                     static_cast<std::uint32_t*>(out));
+  return true;
+}
+
+void LaunchTrellisGatherHotRows(const std::int8_t* q, const float* q_scales,
+                                const std::int32_t* rows_token,
+                                const std::int32_t* rows_slot,
+                                const TrellisHotRows& hot, std::uint32_t cols,
+                                hipStream_t stream) {
+  if (hot.rows == 0) return;
+  hipLaunchKernelGGL(TrellisGatherHotRowsKernel,
+                     dim3((hot.rows * (cols / 16u) + 255u) / 256u), dim3(256),
+                     0, stream, reinterpret_cast<const uint4*>(q), q_scales,
+                     hot.positions, rows_token, rows_slot,
+                     reinterpret_cast<uint4*>(hot.gu_in), hot.gu_scale,
+                     hot.slot_row, hot.rows, cols);
+}
+
+bool LaunchTrellisSituRotateHotRows(const TrellisHotRows& hot,
+                                    const float* gu_expert_scales,
+                                    const float* rot_sign, const float* rot_q,
+                                    std::uint32_t n_q, std::uint32_t ff,
+                                    hipStream_t stream) {
+  if (!RotatesInOneWave<1u>(n_q, ff)) return false;
+  if (hot.rows == 0) return true;
+  hipLaunchKernelGGL(TrellisSituRotateHotRowsKernel,
+                     dim3((hot.rows + 7u) / 8u), dim3(256), 0, stream,
+                     hot.gu_out, hot.gu_scale, gu_expert_scales, hot.positions,
+                     hot.experts, rot_sign, rot_q, hot.dn_in, hot.dn_scale,
+                     hot.rows, ff, hot.dn_stride);
+  return true;
+}
+
+bool LaunchTrellisSituRotateColdRows(
+    const TrellisHotRows& hot, const std::int32_t* rows_slot,
+    const float* rot_sign, const float* rot_q, std::uint32_t n_q,
+    std::int8_t* q_out, float* scales_out, std::uint32_t ff,
+    hipStream_t stream) {
+  if (!RotatesInOneWave<1u>(n_q, ff)) return false;
+  if (hot.cold_rows == 0) return true;
+  hipLaunchKernelGGL(TrellisSituRotateColdRowsKernel,
+                     dim3((hot.cold_rows + 7u) / 8u), dim3(256), 0, stream,
+                     reinterpret_cast<const __half*>(hot.cold_out),
+                     hot.cold_positions, rows_slot, hot.slot_row, rot_sign,
+                     rot_q, q_out, scales_out, hot.rows, hot.cold_rows, ff);
+  return true;
+}
+
+void LaunchTrellisMixedEpilogue(const TrellisHotRows& hot,
+                                const float* dn_expert_scales,
+                                const float* weights, float* out,
+                                std::uint32_t n_tokens, std::uint32_t k,
+                                std::uint32_t dim, hipStream_t stream) {
+  if (n_tokens == 0 || dim % 4u != 0u) return;
+  hipLaunchKernelGGL(TrellisMixedEpilogueKernel, dim3(n_tokens), dim3(288), 0,
+                     stream, reinterpret_cast<const __half*>(hot.cold_out),
+                     hot.dn_out, hot.slot_row, hot.dn_scale, hot.experts,
+                     dn_expert_scales, weights, out, hot.rows, k, dim);
+}
 
 bool LaunchTrellisRotateQuantize(const float* x, const float* rot_sign,
                                  const float* rot_q, std::uint32_t n_q,
@@ -1300,23 +1974,6 @@ bool LaunchTrellisRotateQuantize(const float* x, const float* rot_sign,
     return false;
   }
   hipLaunchKernelGGL(TrellisRotateQuantizeKernel, dim3(n_vecs), dim3(256), 0,
-                     stream, x, rot_sign, rot_q, q_out, scales_out, n_q, n_h,
-                     cols);
-  return true;
-}
-
-bool LaunchTrellisRotateQuantizeF16(const __half* x, const float* rot_sign,
-                                    const float* rot_q, std::uint32_t n_q,
-                                    std::uint32_t n_h, std::int8_t* q_out,
-                                    float* scales_out, std::uint32_t n_vecs,
-                                    std::uint32_t cols, hipStream_t stream) {
-  if (x == nullptr || rot_sign == nullptr || rot_q == nullptr ||
-      q_out == nullptr || scales_out == nullptr || n_vecs == 0 ||
-      n_q == 0 || n_h == 0 || cols == 0 || cols > kMaxCols ||
-      cols != n_q * n_h || (cols % 576) != 0) {
-    return false;
-  }
-  hipLaunchKernelGGL(TrellisRotateQuantizeF16Kernel, dim3(n_vecs), dim3(256), 0,
                      stream, x, rot_sign, rot_q, q_out, scales_out, n_q, n_h,
                      cols);
   return true;
@@ -1411,7 +2068,12 @@ bool LaunchTrellisRoutedMatmul(const TrellisExpertView& view,
       (out_half == nullptr) == (out_f32 == nullptr)) {
     return false;
   }
-  const dim3 grid((view.rows + 255) / 256, max_tiles);
+  const bool use_wmma =
+      (tile_rows == 16u || tile_rows == 32u || tile_rows == 64u) &&
+      (view.rows % 32u) == 0u && DeviceSupportsGfx11Wmma();
+  const dim3 grid((view.rows + 255) / 256,
+                  use_wmma ? RoutedPersistentGrid(max_tiles, tile_rows)
+                           : max_tiles);
   if (tile_rows == 4u) {
     hipLaunchKernelGGL((TrellisRoutedMatmulKernel<4u>), grid, dim3(256), 0,
                        stream, view.tiles, view.index, view.scale,
@@ -1434,7 +2096,7 @@ bool LaunchTrellisRoutedMatmul(const TrellisExpertView& view,
                          stream, view.tiles, view.index, view.scale,
                          view.codebook, q, q_scales, routed_tiles, pad_bounds,
                          rows_in, rows_out, out_half, out_f32, view.rows,
-                         view.cols, d_n_tiles);
+                         view.cols, d_n_tiles, max_tiles);
       return true;
     }
     hipLaunchKernelGGL((TrellisRoutedMatmulKernel<16u>), grid, dim3(256), 0,
@@ -1445,26 +2107,22 @@ bool LaunchTrellisRoutedMatmul(const TrellisExpertView& view,
     return true;
   }
   if (tile_rows == 32u) {
-    if ((view.rows % 32u) == 0u && DeviceSupportsGfx11Wmma()) {
-      hipLaunchKernelGGL((TrellisRoutedWmmaKernel<32u>), grid, dim3(256), 0,
-                         stream, view.tiles, view.index, view.scale,
-                         view.codebook, q, q_scales, routed_tiles, pad_bounds,
-                         rows_in, rows_out, out_half, out_f32, view.rows,
-                         view.cols, d_n_tiles);
-      return true;
-    }
-    return false;
+    if (!use_wmma) return false;
+    hipLaunchKernelGGL((TrellisRoutedWmmaKernel<32u>), grid, dim3(256), 0,
+                       stream, view.tiles, view.index, view.scale,
+                       view.codebook, q, q_scales, routed_tiles, pad_bounds,
+                       rows_in, rows_out, out_half, out_f32, view.rows,
+                       view.cols, d_n_tiles, max_tiles);
+    return true;
   }
   if (tile_rows == 64u) {
-    if ((view.rows % 32u) == 0u && DeviceSupportsGfx11Wmma()) {
-      hipLaunchKernelGGL((TrellisRoutedWmmaKernel<64u>), grid, dim3(256), 0,
-                         stream, view.tiles, view.index, view.scale,
-                         view.codebook, q, q_scales, routed_tiles, pad_bounds,
-                         rows_in, rows_out, out_half, out_f32, view.rows,
-                         view.cols, d_n_tiles);
-      return true;
-    }
-    return false;
+    if (!use_wmma) return false;
+    hipLaunchKernelGGL((TrellisRoutedWmmaKernel<64u>), grid, dim3(256), 0,
+                       stream, view.tiles, view.index, view.scale,
+                       view.codebook, q, q_scales, routed_tiles, pad_bounds,
+                       rows_in, rows_out, out_half, out_f32, view.rows,
+                       view.cols, d_n_tiles, max_tiles);
+    return true;
   }
   return false;
 }

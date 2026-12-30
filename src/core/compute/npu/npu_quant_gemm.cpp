@@ -1645,7 +1645,8 @@ double NpuQuantGemmEngine::BlockMicros(std::size_t M, NpuQuantMode mode) const {
 bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
                                  std::size_t M, const QuantWeightMatrix& W,
                                  std::span<const Output> outs,
-                                 double* npu_ms_accum, std::string* error) {
+                                 double* npu_ms_accum, std::string* error,
+                                 const StagedInfo* staged) {
   float* const C = outs.empty() ? nullptr : outs[0].c;
   const float* const bias = outs.empty() ? nullptr : outs[0].bias;
   if (!ready_ || session_ == nullptr) {
@@ -1761,16 +1762,16 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
   // family are dispatched back to back instead of alternating per chunk.
   // `spans` (long-K kernels) replaces the blocks: a dispatch then covers
   // spans[i].s slices, and `a_span` gives the slices that share one A buffer.
-  auto run_phase = [&](std::size_t dim, std::size_t rows,
-                       const std::vector<const QuantWeightBlock*>& blks,
-                       const std::vector<QuantWeightMatrix::KSpan>* spans,
-                       const std::size_t* a_span, const char* kernel,
-                       const bool* need, std::size_t n_slices,
-                       std::unique_ptr<hrx::bo>* a_bo0,
-                       std::unique_ptr<hrx::bo>* a_bo1, std::size_t batch,
-                       std::unique_ptr<hrx::ext::bo>* b_stage,
-                       std::unique_ptr<hrx::bo>* c_bo0,
-                       std::unique_ptr<hrx::bo>* c_bo1) -> bool {
+  auto run_phase =
+      [&](std::size_t dim, std::size_t rows,
+          const std::vector<const QuantWeightBlock*>& blks,
+          const std::vector<QuantWeightMatrix::KSpan>* spans,
+          const std::size_t* a_span, const char* kernel, const bool* need,
+          std::size_t n_slices, std::unique_ptr<hrx::bo>* a_bo0,
+          std::unique_ptr<hrx::bo>* a_bo1, std::size_t batch,
+          std::unique_ptr<hrx::ext::bo>* b_stage,
+          std::unique_ptr<hrx::bo>* c_bo0, std::unique_ptr<hrx::bo>* c_bo1,
+          const StagedInfo* staged_phase) -> bool {
     const std::size_t n_jobs = spans != nullptr ? spans->size() : blks.size();
     if (n_jobs == 0)
       return true;
@@ -1808,7 +1809,7 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
         pipelined = false;
         break;
       }
-    pipelined = pipelined && units.size() > 1;
+    pipelined = pipelined && units.size() > 1 && staged_phase == nullptr;
     if (pipelined) {  // second buffer set, allocated on first use
       const std::size_t sz = rows * dim * sizeof(std::uint16_t);
       if (!a_bo1[0])
@@ -1822,6 +1823,8 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
                                                 pipelined ? c_bo1 : c_bo0};
 
     auto prep = [&](const Unit& u) {
+      if (staged_phase != nullptr)
+        return;  // A already staged (imported BO)
       const std::size_t m_valid = std::min<std::size_t>(rows, M - u.m0);
       std::unique_ptr<hrx::bo>* a_bo = a_set[u.chunk & 1u];
       for (std::size_t ks = 0; ks < n_slices; ++ks) {
@@ -1847,8 +1850,10 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
                           (width - k_valid) * sizeof(std::uint16_t));
           }
         };
-        if (m_valid >= 16) PoolFor(m_valid, pack_rows, 8);
-        else pack_rows(0, m_valid);
+        if (m_valid >= 16)
+          PoolFor(m_valid, pack_rows, 8);
+        else
+          pack_rows(0, m_valid);
         a_bo[ks]->flush();
       }
     };
@@ -1888,9 +1893,12 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
       };
       for (std::size_t i = 0; spans != nullptr && i < u.b_cnt; ++i) {
         const auto& sp = (*spans)[u.b0 + i];
+        const hrx::bo* a_ptr =
+            staged_phase != nullptr
+                ? (*staged_phase->seg_views)[u.chunk * spans->size() + i].get()
+                : static_cast<const hrx::bo*>(a_bo[sp.k0 / dim].get());
         steps.push_back(
-            {LongKName(q8, sp.s),
-             {a_bo[sp.k0 / dim].get(), sp.view.get(), c_bo[i].get()}});
+            {LongKName(q8, sp.s), {a_ptr, sp.view.get(), c_bo[i].get()}});
       }
       for (std::size_t i = 0; spans == nullptr && i < u.b_cnt; ++i) {
         const QuantWeightBlock* blk = blks[u.b0 + i];
@@ -2090,6 +2098,8 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
     long_k = ((M + kLongKRows - 1u) / kLongKRows) * cost <
              static_cast<double>(blks_1024.size()) * block_us;
   }
+  if (staged != nullptr)
+    long_k = true;  // staged A only exists for long-K
   if (long_k ? !EnsureLongKBuffers(error)
              : wide != nullptr && !EnsureWideBuffers(*wide, error))
     return false;
@@ -2097,19 +2107,19 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
       long_k ? run_phase(1024u, kLongKRows, blks_1024, &W.k_spans, lk_span, "",
                          lk_need, kMaxK1024Slices, lk_a_[0].data(),
                          lk_a_[1].data(), kBatch1024, nullptr, lk_c_[0].data(),
-                         lk_c_[1].data())
+                         lk_c_[1].data(), staged)
       : wide != nullptr
           ? run_phase(1024u, wide->rows, blks_1024, nullptr, nullptr,
                       wide->name, need_1024, kMaxK1024Slices, wide->a_bo.data(),
                       wide->a_bo2.data(), kBatch1024,
                       q8 ? b_q8_stage_1024_.data() : b_q4_stage_1024_.data(),
-                      wide->c_bo.data(), wide->c_bo2.data())
+                      wide->c_bo.data(), wide->c_bo2.data(), nullptr)
           : run_phase(1024u, kQuantGemmM, blks_1024, nullptr, nullptr,
                       q8 ? "q8_1024x1024" : "q4_1024x1024", need_1024,
                       kMaxK1024Slices, a_bo_1024_.data(), a_bo2_1024_.data(),
                       kBatch1024,
                       q8 ? b_q8_stage_1024_.data() : b_q4_stage_1024_.data(),
-                      c_bo_1024_.data(), c_bo2_1024_.data());
+                      c_bo_1024_.data(), c_bo2_1024_.data(), nullptr);
   if (!ok_1024)
     return false;
   WideKernel* wide256 = blks_256.empty() ? nullptr : pick(256u, q8 ? 5.8 : 7.5);
@@ -2129,12 +2139,78 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
                      wide256->name, need_256, kMaxK256Slices,
                      wide256->a_bo.data(), wide256->a_bo2.data(), kBatch256,
                      q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(),
-                     wide256->c_bo.data(), wide256->c_bo2.data());
+                     wide256->c_bo.data(), wide256->c_bo2.data(), nullptr);
   return run_phase(256u, kQuantGemmM, blks_256, nullptr, nullptr,
                    q8 ? "q8_256x256" : "q4_256x256", need_256, kMaxK256Slices,
                    a_bo_256_.data(), nullptr, kBatch256,
                    q8 ? b_q8_stage_256_.data() : b_q4_stage_256_.data(),
-                   c_bo_256_.data(), nullptr);
+                   c_bo_256_.data(), nullptr, nullptr);
+}
+
+bool NpuQuantGemmEngine::SupportsStaged(
+    const QuantWeightMatrix& W) const noexcept {
+  if (!ready_ || session_ == nullptr)
+    return false;
+  if (W.mode != NpuQuantMode::kQ8Bfp16 || W.cpu_w_nk != nullptr)
+    return false;
+  if (W.k_spans.empty())
+    return false;
+  for (const auto& blk : W.blocks) {
+    if (blk.block_dim != 1024u)
+      return false;
+  }
+  return true;
+}
+
+bool NpuQuantGemmEngine::GemmStaged(const std::uint16_t* tiled_bf16,
+                                    std::size_t M, const QuantWeightMatrix& W,
+                                    float* C, const float* bias,
+                                    double* npu_ms_accum, std::string* error) {
+  if (!SupportsStaged(W) || tiled_bf16 == nullptr || M == 0 || C == nullptr) {
+    if (error != nullptr)
+      *error = "GemmStaged: unsupported shape/weights";
+    return false;
+  }
+  const std::size_t rows = kLongKRows;  // 256-row units, long-K layout
+  const std::size_t chunks = (M + rows - 1) / rows;
+  const std::size_t nspans = W.k_spans.size();
+  std::size_t chunk_elems = 0;
+  for (const auto& sp : W.k_spans)
+    chunk_elems += rows * sp.s * 1024u;
+  const std::size_t total_bytes = chunks * chunk_elems * sizeof(std::uint16_t);
+
+  hrx::bo* parent = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(run_mu_);
+    const auto key =
+        std::make_pair(static_cast<const void*>(tiled_bf16), total_bytes);
+    auto it = staged_parents_.find(key);
+    if (it == staged_parents_.end()) {
+      if (staged_parents_.size() >= 8)
+        staged_parents_.clear();
+      auto bo = session_->ImportBo(const_cast<std::uint16_t*>(tiled_bf16),
+                                   total_bytes, error);
+      if (!bo)
+        return false;
+      it = staged_parents_.emplace(key, std::move(bo)).first;
+    }
+    parent = it->second.get();
+  }
+
+  std::vector<std::unique_ptr<hrx::bo>> views;
+  views.reserve(chunks * nspans);
+  std::size_t off = 0;
+  for (std::size_t c = 0; c < chunks; ++c) {
+    for (const auto& sp : W.k_spans) {
+      const std::size_t seg_bytes = rows * sp.s * 1024u * sizeof(std::uint16_t);
+      views.push_back(std::make_unique<hrx::bo>(*parent, seg_bytes, off));
+      views.back()->flush();  // publish GPU-written pinned bytes to the NPU
+      off += seg_bytes;
+    }
+  }
+  const StagedInfo info{parent, &views};
+  const Output out{C, W.N, bias};
+  return RunGemm(nullptr, nullptr, M, W, {&out, 1}, npu_ms_accum, error, &info);
 }
 
 }  // namespace mbufo::core::npu
