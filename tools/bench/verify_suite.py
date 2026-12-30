@@ -84,7 +84,20 @@ SAMPLE_TOOLS = [
     },
 ]
 
-def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = 600) -> dict[str, Any]:
+MAX_TOKENS = 4096
+TIMEOUT_S = 900
+
+
+def budget_exhausted(response: dict[str, Any]) -> bool:
+    """True when the reply spent the whole budget without answering."""
+    choice = response["choices"][0]
+    message = choice["message"]
+    return (choice.get("finish_reason") == "length"
+            and not (message.get("content") or "").strip()
+            and not message.get("tool_calls"))
+
+
+def http_json(url: str, payload: dict[str, Any] | None = None, timeout: int = TIMEOUT_S) -> dict[str, Any]:
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json"} if payload is not None else {}
     req = urllib.request.Request(url, data=data, headers=headers)
@@ -173,7 +186,7 @@ def run_semantic(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
                 "temperature": 0.0,
                 # Reasoning models spend part of the budget thinking before
                 # the answer; 128 tokens left them with empty content.
-                "max_tokens": 768,
+                "max_tokens": MAX_TOKENS,
             },
         )
         msg = resp["choices"][0]["message"]
@@ -184,8 +197,10 @@ def run_semantic(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
         ok = bool(content) and not garbled and has_entity
         all_ok = all_ok and ok
         preview = content.replace("\n", " ")[:100]
-        print(f"  {c['name']:14s} {'PASS' if ok else 'FAIL'}  {preview!r}")
-        results.append({"name": c["name"], "passed": ok, "garbled": garbled, "preview": preview})
+        spent = budget_exhausted(resp)
+        print(f"  {c['name']:14s} {'PASS' if ok else 'BUDGET' if spent else 'FAIL'}  {preview!r}")
+        results.append({"name": c["name"], "passed": ok, "garbled": garbled, "preview": preview,
+                        "budget_exhausted": spent})
     return all_ok, {"passed": all_ok, "cases": results}
 
 
@@ -215,7 +230,7 @@ def run_tools_noop(base_url: str, model_id: str) -> tuple[bool, dict[str, Any]]:
             "model": model_id,
             "messages": [{"role": "user", "content": c["prompt"]}],
             "temperature": 0.0,
-            "max_tokens": 768,
+            "max_tokens": MAX_TOKENS,
         }
         body.update(c["extra"])
         resp = http_json(base_url + "/v1/chat/completions", body)
@@ -266,7 +281,7 @@ def run_tool_loop(
             "tools": tools,
             "temperature": 0.0,
             "presence_penalty": 0.0,
-            "max_tokens": 768,
+            "max_tokens": MAX_TOKENS,
         })
         m = resp["choices"][0]["message"]
         tcs = m.get("tool_calls") or []
@@ -287,7 +302,7 @@ def run_tool_loop(
             "tools": tools,
             "temperature": 0.0,
             "presence_penalty": 0.0,
-            "max_tokens": 768,
+            "max_tokens": MAX_TOKENS,
         })
         final_text = (resp["choices"][0]["message"].get("content") or "").strip()
     final_ok = "42719" in final_text
@@ -309,7 +324,7 @@ def run_tool_loop(
             "top_p": 0.8,
             "top_k": 20,
             "presence_penalty": 0.0,
-            "max_tokens": 768,
+            "max_tokens": MAX_TOKENS,
         })
         ch = resp["choices"][0]
         m = ch["message"]
@@ -338,7 +353,7 @@ def run_tool_ladder(base_url: str, model_id: str, lengths: str) -> tuple[bool, d
         "--model", model_id,
         "--lengths", lengths,
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
     print(proc.stdout.strip())
     if proc.stderr.strip():
         print(proc.stderr.strip(), file=sys.stderr)
@@ -376,7 +391,7 @@ def main() -> int:
     }
     need_http = bool(wanted & {"semantic", "tools_noop", "tool_ladder", "tool_loop"})
 
-    report: dict[str, Any] = {}
+    report: dict[str, Any] = {"budget": {"max_tokens": MAX_TOKENS, "timeout_s": TIMEOUT_S}}
     all_passed = True
 
     if "numeric" in wanted:

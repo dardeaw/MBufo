@@ -15,7 +15,7 @@ from pathlib import Path
 import sys
 from typing import Any
 
-from .verdict import INCONCLUSIVE, report_verdict
+from .verdict import INCONCLUSIVE, report_verdict, limitation_errors
 
 SCHEMA = "mbufo-quality-ledger/1"
 
@@ -40,6 +40,7 @@ def make_entry(
     environment: dict[str, Any] | None = None,
     evidence: Path | None = None,
     recorded_at: dt.datetime | None = None,
+    limitations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Create a stable entry; the timestamp is metadata, not part of its ID."""
     verdict = report_verdict(payload)
@@ -64,6 +65,12 @@ def make_entry(
         "command": payload.get("command"), "evidence": evidence_info,
         "report": payload.get("report", payload),
     }
+    for item in limitations or []:
+        problems = limitation_errors(item)
+        if problems:
+            raise ValueError("; ".join(problems))
+    if limitations:
+        identity["limitations"] = limitations
     entry_id = hashlib.sha256(_json_text(identity).encode("utf-8")).hexdigest()
     return {
         "schema": SCHEMA,
@@ -79,6 +86,8 @@ def make_entry(
         "evidence": evidence_info,
         "reason": payload.get("reason") or payload.get("error"),
         "report": payload.get("report", payload),
+        "budget": payload.get("budget") or nested.get("budget"),
+        "limitations": limitations or [],
     }
 
 
@@ -131,6 +140,14 @@ def markdown_entry(entry: dict[str, Any]) -> str:
         f"- Evidence: {cell(evidence_text)}  \n"
         f"- Conclusion: **{entry['verdict']}**; this entry is append-only and does not "
         "replace earlier observations.\n"
+    ) + (
+        f"- Budget: {entry['budget'].get('max_tokens')} output tokens, "
+        f"{entry['budget'].get('timeout_s')} s per request.\n"
+        if entry.get("budget") else ""
+    ) + "".join(
+        f"- Limitation ({cell(item['cause'])}): `{cell(item['suite'])}/{cell(item['check'])}`, "
+        f"same behaviour in {cell(item['reference'])}. {cell(item['note'])}\n"
+        for item in entry.get("limitations") or []
     )
 
 
@@ -155,12 +172,14 @@ def append_report(
     model: str | None = None,
     build: str | None = None,
     environment: dict[str, Any] | None = None,
+    limitations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Append the same verdict to the requested card and/or JSONL ledger."""
     if quality is None and ledger is None:
         raise ValueError("at least one of --quality or --ledger is required")
     entry = make_entry(
         payload, model=model, build=build, environment=environment, evidence=evidence,
+        limitations=limitations,
     )
     written = []
     if ledger is not None and append_jsonl(ledger, entry):
@@ -179,6 +198,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", help="override the model/engine name")
     parser.add_argument("--build", help="pin the binary revision or fingerprint")
     parser.add_argument("--environment", help="JSON object describing the test environment")
+    parser.add_argument("--limitations", type=Path,
+                        help="JSON list of model/quantization limitations backed by llama.cpp")
     return parser
 
 
@@ -189,9 +210,12 @@ def main(argv: list[str] | None = None) -> int:
         environment = json.loads(args.environment) if args.environment else None
         if environment is not None and not isinstance(environment, dict):
             raise ValueError("--environment must be a JSON object")
+        limitations = (json.loads(args.limitations.read_text(encoding="utf-8"))
+                       if args.limitations else None)
         entry = append_report(
             payload, quality=args.quality, ledger=args.ledger, evidence=args.report,
             model=args.model, build=args.build, environment=environment,
+            limitations=limitations,
         )
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)

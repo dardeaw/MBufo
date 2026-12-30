@@ -49,8 +49,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Expected vision support (auto from metadata, on, or off)",
     )
-    parser.add_argument("--timeout", type=int, default=180, help="Per-request HTTP timeout (s)")
-    parser.add_argument("--max-tokens", type=int, default=1024, help="Max generation tokens per check")
+    parser.add_argument("--timeout", type=int, default=900, help="Per-request HTTP timeout (s)")
+    parser.add_argument("--max-tokens", type=int, default=4096, help="Max generation tokens per check")
     parser.add_argument(
         "--cache-words",
         type=int,

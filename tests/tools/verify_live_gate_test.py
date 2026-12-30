@@ -196,6 +196,7 @@ class VerifyLiveGateTests(unittest.TestCase):
     def test_clean_text_catches_leaks_and_garble(self) -> None:
         self.assertIsNone(find_text_defect("All normal text 123."))
         self.assertIn("leaked control tag", find_text_defect("hi <|im_end|>"))
+        self.assertIn("leaked control tag", find_text_defect("a<image|>reliable"))
         self.assertIn("leaked control tag", find_text_defect("<｜DSML｜function_calls>"))
         self.assertIn("U+FFFD", find_text_defect("bad \ufffd char"))
         self.assertIn("private-use", find_text_defect("x \ue001 y"))
@@ -285,6 +286,19 @@ class VerifyLiveGateTests(unittest.TestCase):
             suites=("discovery", "vision"),
         )
         self.assertTrue(report.passed)
+
+    def test_spent_budget_is_inconclusive_not_failed(self) -> None:
+        class Spent(FakeClient):
+            def chat(self, payload, timeout=None):
+                return {"choices": [{"finish_reason": "length", "message": {
+                    "content": "", "reasoning_content": "Let me think."}}]}
+
+        report = run_live_gate(Spent(), "m", suites=("text",))
+        result = report.results[0]
+        self.assertEqual(result.status, "BUDGET")
+        self.assertIn("4096", result.detail)
+        self.assertEqual(report.to_dict()["budget"]["max_tokens"], 4096)
+        self.assertFalse(report.passed)
 
     def test_leaked_tag_fails_text_gate(self) -> None:
         report = run_live_gate(

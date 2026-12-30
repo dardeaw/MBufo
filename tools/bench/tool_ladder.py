@@ -80,7 +80,7 @@ TOOL_CHOICE = _args.tool_choice
 LENGTHS = [int(x) for x in _args.lengths.split(",")]
 
 
-def call(messages, max_tokens=1024):
+def call(messages, max_tokens=4096):
     body = json.dumps({"model": MODEL, "messages": messages,
                        "tools": TOOLS, "tool_choice": TOOL_CHOICE,
                        "temperature": 0.0, "max_tokens": max_tokens,
@@ -189,6 +189,8 @@ def main():
                 else:
                     kind = "text-json" if re.search(
                         r"get_weather|send_email|search_docs", content) else "no-call"
+                    if finish == "length" and not calls and not content.strip():
+                        kind = "budget"
                     detail = f"{kind} {content[:70]!r}"
                 if ok:
                     by_task[task][0] += 1

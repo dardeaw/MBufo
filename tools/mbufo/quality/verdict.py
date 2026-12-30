@@ -73,3 +73,47 @@ def report_verdict(payload: dict[str, Any] | None) -> str:
     # A bare boolean is not positive evidence: the report must also carry an
     # explicit verdict/status or check results.
     return INCONCLUSIVE
+
+
+# A failed check may be accepted as a property of the model or its quantization,
+# never of MBufo. The verdict stays "failed"; only the release gate reads this.
+LIMITATION_CAUSES = ("model", "quantization")
+_LIMITATION_FIELDS = ("suite", "check", "cause", "reference", "evidence", "note")
+
+
+def limitation_errors(limitation: Any) -> list[str]:
+    """Return why one limitation record is not acceptable."""
+    if not isinstance(limitation, dict):
+        return ["limitation is not an object"]
+    errors = [f"limitation is missing {key}" for key in _LIMITATION_FIELDS
+              if not limitation.get(key)]
+    if errors:
+        return errors
+    if limitation["cause"] not in LIMITATION_CAUSES:
+        errors.append(f"limitation cause must be one of {LIMITATION_CAUSES}")
+    if not str(limitation["reference"]).startswith("llama.cpp "):
+        errors.append("limitation reference must be 'llama.cpp <revision>'")
+    evidence = limitation["evidence"]
+    digest = str(evidence.get("sha256", "")) if isinstance(evidence, dict) else ""
+    if (not isinstance(evidence, dict) or not str(evidence.get("path", "")).endswith(".json")
+            or len(digest) != 64 or set(digest.lower()) - set("0123456789abcdef")):
+        errors.append("limitation evidence needs a .json path and its sha256")
+    return errors
+
+
+def uncovered_failures(results: list[dict[str, Any]], limitations: Any) -> list[str]:
+    """Non-passing results that no valid limitation accounts for.
+
+    Only FAIL can be covered: ERROR and SKIP mean nothing was measured.
+    """
+    covered = {
+        (item["suite"], item["check"])
+        for item in (limitations or [])
+        if not limitation_errors(item)
+    }
+    return [
+        f"{row.get('suite')}/{row.get('name')}={row.get('status')}"
+        for row in results
+        if row.get("status") != "PASS"
+        and not (row.get("status") == "FAIL" and (row.get("suite"), row.get("name")) in covered)
+    ]

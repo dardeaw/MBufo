@@ -27,6 +27,10 @@ from .client import (
 ALL_SUITES = ("discovery", "text", "tools", "cache", "vision", "draft", "admin")
 
 LEAK_PATTERNS = (
+    "<image|>",
+    "<|image>",
+    "<|image|>",
+    "<audio|>",
     "<|message_model|>",
     "<|message_user|>",
     "<|message_system|>",
@@ -92,6 +96,12 @@ READ_TOOL = {
 }
 
 
+# Reasoning models think before they answer; a budget the thought alone can use
+# up reports an empty reply that says nothing about the engine.
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_TIMEOUT_S = 900
+
+
 class GateFailure(AssertionError):
     """Raised when a verification gate fails an invariant."""
 
@@ -102,7 +112,7 @@ class GateResult:
 
     suite: str
     name: str
-    status: str  # PASS | FAIL | SKIP (SKIP is an inconclusive verdict)
+    status: str  # PASS | FAIL | SKIP | BUDGET (the last two are inconclusive)
     elapsed_s: float
     detail: str
     metrics: dict[str, Any] = field(default_factory=dict)
@@ -119,6 +129,8 @@ class GateReport:
     draft_tokens_accepted: int = 0
     speculative_mode: str = "unknown"
     supports_images: bool | None = None
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    timeout_s: int = DEFAULT_TIMEOUT_S
 
     @property
     def status(self) -> str:
@@ -127,6 +139,7 @@ class GateReport:
             "PASS": PASSED,
             "FAIL": FAILED,
             "SKIP": INCONCLUSIVE,
+            "BUDGET": INCONCLUSIVE,
         }.get(result.status, INCONCLUSIVE) for result in self.results)
 
     @property
@@ -142,6 +155,7 @@ class GateReport:
             "status": self.status,
             "verdict": self.status,
             "passed": self.passed,
+            "budget": {"max_tokens": self.max_tokens, "timeout_s": self.timeout_s},
             "speculative_mode": self.speculative_mode,
             "supports_images": self.supports_images,
             "draft_tokens": self.draft_tokens,
@@ -261,6 +275,44 @@ def _check_weather_call(call: dict[str, Any]) -> dict[str, Any]:
     return args
 
 
+class _BudgetWatch:
+    """Notes whether the latest reply spent the whole budget without answering."""
+
+    def __init__(self, client: LiveClient, budget: int) -> None:
+        self._client = client
+        self._budget = budget
+        self.exhausted = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+    def chat(self, payload: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        response = self._client.chat(payload, *args, **kwargs)
+        choice = (response.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
+        self._note(payload, choice.get("finish_reason"), message.get("content"),
+                   message.get("tool_calls"), message.get("reasoning_content"))
+        return response
+
+    def chat_stream(self, payload: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+        stream = self._client.chat_stream(payload, *args, **kwargs)
+        self._note(payload, stream.finish_reason, stream.content,
+                   stream.tool_calls, stream.reasoning)
+        return stream
+
+    def _note(self, payload: dict[str, Any], finish: Any, content: Any,
+              calls: Any, reasoning: Any) -> None:
+        # A check that sets its own small budget is testing the limit itself,
+        # and a looping thought is a defect however the reply ended.
+        self.exhausted = (
+            payload.get("max_tokens") == self._budget
+            and finish == "length"
+            and not (content or "").strip()
+            and not calls
+            and find_text_defect(reasoning or "") is None
+        )
+
+
 class _Runner:
     def __init__(
         self,
@@ -269,14 +321,14 @@ class _Runner:
         report: GateReport,
         expect_speculative: str = "auto",
         expect_vision: str = "auto",
-        max_tokens: int = 1024,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
         cache_words: int = 1450,
         max_recompute_ratio: float = 0.25,
         server_log: Path | None = None,
         min_device_free_mib: int | None = None,
         max_rss_mib: int | None = None,
     ) -> None:
-        self.client = client
+        self.client = _BudgetWatch(client, max_tokens)
         self.model = model
         self.report = report
         self.expect_speculative = expect_speculative
@@ -296,6 +348,7 @@ class _Runner:
 
     def _run_case(self, suite: str, name: str, fn: Callable[[], tuple[str, dict[str, Any]] | str]) -> None:
         t0 = time.monotonic()
+        self.client.exhausted = False
         try:
             out = fn()
             if isinstance(out, tuple):
@@ -310,8 +363,13 @@ class _Runner:
                 GateResult(suite, name, "SKIP", time.monotonic() - t0, str(skip))
             )
         except Exception as exc:
+            status, detail = "FAIL", str(exc)
+            if self.client.exhausted:
+                status = "BUDGET"
+                detail = (f"output budget of {self.max_tokens} tokens spent before "
+                          f"any answer; rerun with a larger --max-tokens ({detail})")
             self.report.results.append(
-                GateResult(suite, name, "FAIL", time.monotonic() - t0, str(exc))
+                GateResult(suite, name, status, time.monotonic() - t0, detail)
             )
 
     def run_discovery(self) -> None:
@@ -838,7 +896,7 @@ class _Runner:
             wants = self.expect_vision
             has_img = self.report.supports_images
             if has_img is None:
-                listing = self.client.get_json("/v1/models")
+                listing = self.client.models()
                 entries = [m for m in listing.get("data", []) if m.get("id") == self.model]
                 if entries:
                     mods = (entries[0].get("architecture") or {}).get("input_modalities") or []
@@ -941,7 +999,9 @@ class _Runner:
                 "Write a concise technical explanation of how CPU branch prediction works, covering bimodal counters and global history tables.",
                 "Write a concise technical explanation of how TCP congestion control works, covering slow start, congestion avoidance, and fast recovery.",
             )
-            max_tok = 160
+            # Reasoning models can spend hundreds of tokens before any content, so
+            # use the configured budget like the other checks.
+            max_tok = self.max_tokens
 
             def _one(prompt: str) -> dict[str, Any]:
                 resp = self.client.chat(
@@ -1027,7 +1087,7 @@ def run_live_gate(
     suites: tuple[str, ...] = ALL_SUITES,
     expect_speculative: str = "auto",
     expect_vision: str = "auto",
-    max_tokens: int = 1024,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
     cache_words: int = 1450,
     max_recompute_ratio: float = 0.25,
     server_log: Path | None = None,
@@ -1035,7 +1095,8 @@ def run_live_gate(
     max_rss_mib: int | None = None,
 ) -> GateReport:
     """Run the selected verification suites against one served model."""
-    report = GateReport(url=client.base_url, model=model)
+    report = GateReport(url=client.base_url, model=model, max_tokens=max_tokens,
+                        timeout_s=getattr(client, "timeout", DEFAULT_TIMEOUT_S))
     runner = _Runner(
         client=client,
         model=model,

@@ -128,6 +128,54 @@ class EvidenceGateTest(unittest.TestCase):
         )
         self.assertTrue(any("needs a reason" in error for error in errors))
 
+    def limited(self, status: str = "FAIL", **override) -> list[str]:
+        limitation = {
+            "suite": "text", "check": "chat", "cause": "model",
+            "reference": "llama.cpp 4066b9d40",
+            "evidence": {"path": "evidence/llama.json", "sha256": "c" * 64},
+            "note": "same repetition",
+        }
+        limitation.update(override)
+        row = ledger_row()
+        row["verdict"] = "failed"
+        row["report"] = {"verdict": "failed", "results": [
+            {"suite": "text", "name": "chat", "status": status},
+            {"suite": "cache", "name": "reuse", "status": "PASS"},
+        ]}
+        row["limitations"] = [limitation]
+        entry = new_model_entry()
+        files = {
+            entry["manifest"]: json.dumps({"engines": [{}]}),
+            entry["quality"]: "# q\n",
+            entry["ledger"]: json.dumps(row) + "\n",
+        }
+        return gate.evaluate_pr(
+            body(verdict="model-limited"), ["docs/models/new-model/QUALITY.md"],
+            {"models": [entry]}, {"new-model"}, files.get,
+        )
+
+    def test_model_limitation_with_reference_passes(self) -> None:
+        self.assertEqual(self.limited(), [])
+
+    def test_error_cannot_be_excused(self) -> None:
+        self.assertTrue(self.limited(status="ERROR"))
+
+    def test_engine_cause_is_rejected(self) -> None:
+        self.assertTrue(self.limited(cause="engine"))
+
+    def test_limitation_without_reference_run_is_rejected(self) -> None:
+        self.assertTrue(self.limited(reference="looks fine"))
+
+    def test_limitation_must_name_the_failed_check(self) -> None:
+        self.assertTrue(self.limited(check="other"))
+
+    def test_model_limited_change_needs_a_ledger_row(self) -> None:
+        errors = gate.evaluate_pr(
+            body(verdict="model-limited"), ["src/models/x/a.cpp"],
+            {"models": []}, set(), lambda _: None,
+        )
+        self.assertTrue(any("model-limited" in error for error in errors))
+
 
 if __name__ == "__main__":
     unittest.main()
