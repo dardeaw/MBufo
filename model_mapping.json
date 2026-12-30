@@ -1831,7 +1831,6 @@
    ],
    "recommended_backend": "gpu_hip",
    "speculative": [
-    "dflash2",
     "fermion-eagle3"
    ],
    "kv_cache": [
@@ -1847,9 +1846,10 @@
     "/v1/completions"
    ],
    "draft": {
-    "file": "Inkling-2-Mini-DFlash2-Q4_K_M.gguf",
-    "kind": "dflash2",
-    "bytes": 300207584
+    "file": "neutrino-2-draft.gguf",
+    "kind": "eagle3_v2_nf4_g128_v2",
+    "source": "FermionResearch/Neutrino-2-Draft",
+    "bytes": 136455910
    },
    "status": "production",
    "default_subdir": "inkling-2-mini",

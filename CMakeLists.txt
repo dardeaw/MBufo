@@ -1499,6 +1499,10 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   target_link_libraries(memory_estimate_test PRIVATE mbufo_core)
   add_test(NAME memory_estimate_test COMMAND memory_estimate_test)
   set_tests_properties(memory_estimate_test PROPERTIES LABELS "cpu;server;golden")
+  add_executable(release_tag_test tests/server/release_tag_test.cpp)
+  target_link_libraries(release_tag_test PRIVATE mbufo_core)
+  add_test(NAME release_tag_test COMMAND release_tag_test)
+  set_tests_properties(release_tag_test PROPERTIES LABELS "cpu;server")
   add_executable(companion_defaults_test tests/server/companion_defaults_test.cpp)
   target_link_libraries(companion_defaults_test PRIVATE mbufo_core)
   add_test(NAME companion_defaults_test COMMAND companion_defaults_test)
@@ -1618,6 +1622,11 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
     COMMAND ${Python3_EXECUTABLE}
       ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/verify_live_gate_test.py)
   set_tests_properties(verify_live_gate_test PROPERTIES LABELS "cpu;tools" TIMEOUT 30)
+
+  add_test(NAME self_update_test
+    COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/tools/self_update_test.py)
+  set_tests_properties(self_update_test PROPERTIES LABELS "cpu;tools" TIMEOUT 60)
 
   if(ENGINE_ENABLE_HIP)
     # A compiler update can make a kernel spill with no source change. Clang 23

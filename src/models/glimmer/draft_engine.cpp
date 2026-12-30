@@ -151,6 +151,7 @@ struct DraftSession::Impl {
   float* topk_vals{nullptr};        ///< [kMaxScoreRows][top_k]
   std::int32_t* topk_tmp_ids{nullptr};  ///< [kMaxScoreRows][64 splits][top_k]
   float* topk_tmp_vals{nullptr};
+  core::compute::gemm::TopKCandidate* topk_scratch{nullptr};
   float* gate_buf{nullptr};         ///< [kMaxScoreRows][rank]
   float* lattice{nullptr};          ///< [chunk][top_k + top_k^2]
   std::vector<float> host_lattice;
@@ -204,12 +205,17 @@ struct DraftSession::Impl {
     topk_vals = buffers.Alloc<float>(kMaxScoreRows * top_k, error);
     topk_tmp_ids = buffers.Alloc<std::int32_t>(kMaxScoreRows * 64 * top_k, error);
     topk_tmp_vals = buffers.Alloc<float>(kMaxScoreRows * 64 * top_k, error);
+    if (top_k == 16) {
+      topk_scratch = buffers.Alloc<core::compute::gemm::TopKCandidate>(
+          kMaxScoreRows * core::compute::gemm::kTopKMaxParts * 16, error);
+    }
     gate_buf = buffers.Alloc<float>(kMaxScoreRows * rank, error);
     lattice = buffers.Alloc<float>(chunk * (top_k + top_k * top_k), error);
     host_lattice.assign(chunk * (top_k + top_k * top_k), 0.0f);
     return dyn != nullptr && conv_buf != nullptr && topk_ids != nullptr &&
            topk_vals != nullptr && topk_tmp_ids != nullptr &&
-           topk_tmp_vals != nullptr && gate_buf != nullptr &&
+           topk_tmp_vals != nullptr && (top_k != 16 || topk_scratch != nullptr) &&
+           gate_buf != nullptr &&
            lattice != nullptr && feat != nullptr && prime_x16 != nullptr &&
            fused != nullptr && hidden != nullptr && normed != nullptr &&
            qbuf != nullptr && kbuf != nullptr && vbuf != nullptr &&
@@ -1052,18 +1058,32 @@ bool DraftSession::ScoreLattices(std::span<BlockLane> lanes,
         }
       }
     }
-    const std::size_t logit_count = static_cast<std::size_t>(count) * vocab;
-    if (c.logit_scale > 0.0F && c.logit_scale != 1.0F)
-      kernels::ScaleInplace(impl.score_logits, c.logit_scale, logit_count,
-                            stream);
-    if (c.final_logit_softcapping > 0.0F)
-      kernels::SoftCap(impl.score_logits, c.final_logit_softcapping,
-                       logit_count, stream);
     DraftGemm(w.selector_hidden, impl.normed, impl.gate_buf, count, rank,
               hidden, stream);
-    kernels::Dflash2TopK(impl.score_logits, impl.topk_ids, impl.topk_vals,
-                         impl.topk_tmp_ids, impl.topk_tmp_vals, count, vocab,
-                         top_k, stream);
+    if (top_k == 16 && vocab >= 180000 && impl.topk_scratch != nullptr) {
+      // Positive scale and softcap are strictly monotonic, so rank raw logits
+      // first with the fast two-stage Top16 and transform only the winners.
+      core::compute::gemm::Top16(impl.score_logits, impl.topk_scratch,
+                                 impl.topk_vals, impl.topk_ids, count, vocab,
+                                 vocab, stream);
+      const std::size_t win_count = static_cast<std::size_t>(count) * top_k;
+      if (c.logit_scale > 0.0F && c.logit_scale != 1.0F)
+        kernels::ScaleInplace(impl.topk_vals, c.logit_scale, win_count, stream);
+      if (c.final_logit_softcapping > 0.0F)
+        kernels::SoftCap(impl.topk_vals, c.final_logit_softcapping, win_count,
+                         stream);
+    } else {
+      const std::size_t logit_count = static_cast<std::size_t>(count) * vocab;
+      if (c.logit_scale > 0.0F && c.logit_scale != 1.0F)
+        kernels::ScaleInplace(impl.score_logits, c.logit_scale, logit_count,
+                              stream);
+      if (c.final_logit_softcapping > 0.0F)
+        kernels::SoftCap(impl.score_logits, c.final_logit_softcapping,
+                         logit_count, stream);
+      kernels::Dflash2TopK(impl.score_logits, impl.topk_ids, impl.topk_vals,
+                           impl.topk_tmp_ids, impl.topk_tmp_vals, count, vocab,
+                           top_k, stream);
+    }
     for (std::uint32_t at = 0; first < end; at += lanes[first++].count)
       kernels::Dflash2Lattice(
           impl.topk_ids + static_cast<std::size_t>(at) * top_k,

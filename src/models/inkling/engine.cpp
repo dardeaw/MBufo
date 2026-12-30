@@ -5477,11 +5477,14 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
     rounds[i].session->joint_accept_.FillReach(chains[i]);
   PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n), 0,
                   std::span(lengths).first(n), &model.joint_.costs);
+  std::array<bool, kMaxJointRounds> probed{};
   for (std::size_t i = 0; i < n; ++i) {
     Session& s = *rounds[i].session;
     auto& streak = s.dspark_plain_streak_;
-    if (lengths[i] == 0 && limits[i] != 0 && ++streak >= s.joint_probe_every_)
+    if (lengths[i] == 0 && limits[i] != 0 && ++streak >= s.joint_probe_every_) {
       lengths[i] = limits[i];
+      probed[i] = true;
+    }
     if (lengths[i] != 0)
       streak = 0;
   }
@@ -5538,8 +5541,14 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
           chain *= ExpectedAccept(drafts[draft_of[i]].confidence[k]);
           predicted[i][k] = static_cast<float>(chain);
         }
-        rounds[i].session->joint_accept_.CalibrateReach(predicted[i],
-                                                        chains[i]);
+        if (probed[i]) {
+          // Do not squash a freshly probed lane by a stale low calibration
+          // ratio before it has a chance to observe fresh acceptance.
+          chains[i] = predicted[i];
+        } else {
+          rounds[i].session->joint_accept_.CalibrateReach(predicted[i],
+                                                          chains[i]);
+        }
       } else {
         rounds[i].session->joint_accept_.FillReach(chains[i]);
       }
@@ -5549,6 +5558,12 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
     for (std::size_t i = 0; i < n; ++i) {
       if (limits[i] == 0)
         continue;
+      // DraftBlocks was already paid for probed lanes; verify at least 1 high-
+      // enough candidate so ObservePredicted breaks any stale low-ratio lock.
+      if (has_selector && probed[i] && lengths[i] == 0 &&
+          predicted[i][0] >= 0.35F) {
+        lengths[i] = 1U;
+      }
       auto& every = rounds[i].session->joint_probe_every_;
       every = lengths[i] != 0 ? kMinProbe : std::min(every * 2U, kMaxProbe);
     }
