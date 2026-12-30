@@ -95,6 +95,29 @@ inline int ReasoningStrength(const ReasoningOptions& reasoning) {
   return 512;
 }
 
+// The template writes schemas with Jinja's `tojson`, which puts a space after
+// every ':' and ','. Compact JSON is off-distribution: Muse then issued each
+// call twice.
+inline std::string SpacedJson(std::string_view compact) {
+  std::string out;
+  out.reserve(compact.size() + compact.size() / 4);
+  bool in_string = false;
+  bool escaped = false;
+  for (const char c : compact) {
+    out += c;
+    if (escaped) {
+      escaped = false;
+    } else if (in_string && c == '\\') {
+      escaped = true;
+    } else if (c == '"') {
+      in_string = !in_string;
+    } else if (!in_string && (c == ':' || c == ',')) {
+      out += ' ';
+    }
+  }
+  return out;
+}
+
 inline std::string FunctionLine(const tokenization::ChatTool& tool) {
   json::Value params = tool.parameters_json.empty()
                            ? json::Value::object()
@@ -116,11 +139,11 @@ inline std::string FunctionLine(const tokenization::ChatTool& tool) {
         "{\"type\": \"object\", \"properties\": {}, "
         "\"additionalProperties\": false}";
   } else if (is_object && !has_additional) {
-    schema = params.dump();
+    schema = SpacedJson(params.dump());
     schema.pop_back();
     schema += ", \"additionalProperties\": false}";
   } else {
-    schema = params.dump();
+    schema = SpacedJson(params.dump());
   }
   return "\n{\"name\": " + Esc(json::Value(tool.name).dump()) +
          ", \"description\": " + Esc(json::Value(tool.description).dump()) +
