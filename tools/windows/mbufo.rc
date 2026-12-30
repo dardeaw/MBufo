@@ -1,3 +1,9 @@
 // MBufo application icon (shared by mbufo.exe and mbufo-tray.exe).
 // "Mixed" mark: two peaks overlapping into an M (tools/windows/mbufo.ico).
 101 ICON "mbufo.ico"
+
+// MinGW's std::filesystem converts narrow paths as UTF-8, so the process code
+// page must be UTF-8 or a non-ASCII profile directory aborts at startup.
+#ifdef __MINGW32__
+1 24 "tools/windows/mbufo-utf8.manifest"
+#endif
