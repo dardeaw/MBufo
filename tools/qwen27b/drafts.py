@@ -60,7 +60,7 @@ def main() -> int:
                         help="include the BF16 companion in the matched comparison")
     parser.add_argument("--output", type=Path, required=True,
                         help="new output directory; existing reports are never silently reused")
-    parser.add_argument("--max-tokens", type=int, default=128)
+    parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--draft-tokens", type=int, default=7)
     parser.add_argument("--draft-policy", choices=("fixed", "adaptive"),
                         help="override each binary's default DFlash2 controller")

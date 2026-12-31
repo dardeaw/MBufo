@@ -3,16 +3,20 @@
 
 Starts MBufo with the given model and MTP sidecar, sends each scenario three
 times through /v1/chat/completions with the server defaults (thinking off) and
-reports the median decode rate from the server's own `timings`.
+reports the median decode rate from the server's own `timings`. A scenario gets
+no median when any reply is shorter than MIN_TOKENS: fixed per-request costs
+would skew it.
 """
 import argparse, json, statistics, subprocess, time, urllib.request
 
+MIN_TOKENS = 256
+
 SCENARIOS = {
-    "prose": ("Write a short essay about the history of the printing press.", {"temperature": 0.4}, 128),
-    "fibonacci": ("Write a Python function that returns the n-th Fibonacci number using memoization.", {"temperature": 0.4}, 128),
-    "json": ("Return a JSON object with the keys name, age and city describing a fictional person.", {"temperature": 0, "response_format": {"type": "json_object"}}, 128),
-    "greedy_code": ("Write a Python function that merges two sorted lists.", {"temperature": 0}, 128),
-    "repetitive": ("Write the word banana 200 times separated by spaces.", {"temperature": 0}, 256),
+    "prose": ("Write a long essay about the history of the printing press.", {"temperature": 0.4}, MIN_TOKENS),
+    "fibonacci": ("Write a Python function that returns the n-th Fibonacci number using memoization, then explain every line in detail.", {"temperature": 0.4}, MIN_TOKENS),
+    "json": ("Return a JSON object with the key people: an array of 30 fictional people, each with the keys name, age and city.", {"temperature": 0, "response_format": {"type": "json_object"}}, MIN_TOKENS),
+    "greedy_code": ("Write a Python function that merges two sorted lists, then explain every line in detail.", {"temperature": 0}, MIN_TOKENS),
+    "repetitive": ("Write the word banana 200 times separated by spaces.", {"temperature": 0}, MIN_TOKENS),
 }
 
 def post(url, body):
@@ -49,7 +53,9 @@ def main():
                 rates.append(t["predicted_per_second"]); toks.append(t["predicted_n"])
                 if t.get("draft_n"): acc.append(t["draft_n_accepted"] / t["draft_n"])
             rates = rates[1:]
-            res[name] = {"tg_median": round(statistics.median(rates), 1), "tg": [round(r, 1) for r in rates],
+            short = min(toks[1:]) < MIN_TOKENS
+            if short: print(f"warn: {name} replied with fewer than {MIN_TOKENS} tokens", flush=True)
+            res[name] = {"tg_median": None if short else round(statistics.median(rates), 1), "tg": [round(r, 1) for r in rates],
                          "tokens": toks[1:], "accept": round(statistics.mean(acc), 3) if acc else None}
             print(name, res[name], flush=True)
         json.dump(res, open(o.out, "w"), indent=1)

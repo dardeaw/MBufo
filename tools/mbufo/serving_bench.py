@@ -1631,7 +1631,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Free-text note stored in the artifact (server flags, version)",
     )
-    parser.add_argument("--max-tokens", type=int, default=128)
+    parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument(
         "--concurrency",

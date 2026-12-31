@@ -17,7 +17,7 @@ namespace mbufo::cli {
 struct BenchOptions {
   std::string model_path;
   std::vector<std::size_t> n_prompts{2048};
-  std::vector<std::size_t> n_gens{128};
+  std::vector<std::size_t> n_gens{256};
   std::vector<std::size_t> n_depths{0};
   std::vector<std::size_t> concurrency{1};
   std::size_t repetitions{1};

@@ -29,7 +29,7 @@ for name, prompts, temp in [w for w in (("prose t0.4", PROSE, 0.4), ("code t0", 
         for r in range(rounds):
             res = [None] * c
             def run(i):
-                res[i] = ask(prompts[(i + r) % 8], temp, "%s-%d-%d-%d" % (name[:2], c, r, i), 192)
+                res[i] = ask(prompts[(i + r) % 8], temp, "%s-%d-%d-%d" % (name[:2], c, r, i), 256)
             ths = [threading.Thread(target=run, args=(i,)) for i in range(c)]
             t0 = time.time()
             [t.start() for t in ths]; [t.join() for t in ths]
