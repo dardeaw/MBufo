@@ -1,0 +1,60 @@
+{
+  "budget": {
+    "max_tokens": 4096,
+    "timeout_s": 900
+  },
+  "semantic": {
+    "passed": true,
+    "cases": [
+      {
+        "name": "email_db7",
+        "passed": true,
+        "garbled": false,
+        "preview": "Subject: Disk Full on db\u20117  Hi Ops Team,  The disk on **db\u20117** is full. Please investigate and free ",
+        "budget_exhausted": false
+      },
+      {
+        "name": "email_server9",
+        "passed": true,
+        "garbled": false,
+        "preview": "Subject: Server\u20119 CPU Alert    Hi Bob,  Just a quick heads\u2011up: server\u20119 CPU is at 99%. Please check.",
+        "budget_exhausted": false
+      },
+      {
+        "name": "math_fact",
+        "passed": true,
+        "garbled": false,
+        "preview": "Tokyo is the capital of Japan, and 17\u202f\u00d7\u202f6 equals 102.",
+        "budget_exhausted": false
+      }
+    ]
+  },
+  "tools_noop": {
+    "passed": true,
+    "cases": [
+      {
+        "name": "no_tool_needed",
+        "passed": true,
+        "finish": "stop",
+        "tool_calls": 0
+      },
+      {
+        "name": "tcp_handshake",
+        "passed": true,
+        "finish": "stop",
+        "tool_calls": 0
+      },
+      {
+        "name": "tool_choice_none",
+        "passed": true,
+        "finish": "stop",
+        "tool_calls": 0
+      }
+    ]
+  },
+  "tool_ladder": {
+    "passed": true,
+    "lengths": "0,2048,8192,16384",
+    "returncode": 0
+  }
+}
