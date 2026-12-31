@@ -711,6 +711,9 @@ class _Runner:
 
             # Only C has to finish its answer. A, its repeat and B measure prefix
             # reuse; letting a thinking model finish them took most of the gate.
+            # Low effort for all four: at the default effort some models copy the
+            # whole filler into their reasoning before answering C. It must match
+            # across requests because templates render it ahead of the prefix.
             probe_tokens = min(256, self.max_tokens)
 
             def _text(reply: dict[str, Any]) -> tuple[str, str]:
@@ -724,6 +727,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
+                    "reasoning_effort": "low",
                     "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
@@ -738,6 +742,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
+                    "reasoning_effort": "low",
                     "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
@@ -753,6 +758,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
+                    "reasoning_effort": "low",
                     "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_b}],
                 }
@@ -767,6 +773,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
+                    "reasoning_effort": "low",
                     "max_tokens": self.max_tokens,
                     "messages": [{"role": "user", "content": q_c}],
                 }
