@@ -336,6 +336,7 @@ For container configurations and system tuning, refer to the [upstream build gui
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Development workflow, presets, and local testing |
 | [docs/TESTING.md](docs/TESTING.md) | Continuous integration and local quality suites |
 | [docs/QUALITY_METHOD.md](docs/QUALITY_METHOD.md) | Model quality: references, samples and thresholds |
+| [Quality status](docs/models/README.md#quality-status) | Quality results by model, and models not measured yet |
 | [docs/Tools.md](docs/Tools.md) | Reusable user-facing verification, quality, and benchmark entry points |
 | [docs/models/README.md](docs/models/README.md) | Model-specific configuration guides and benchmarks |
 | [CHANGELOG.md](CHANGELOG.md) | Release history and changelogs |

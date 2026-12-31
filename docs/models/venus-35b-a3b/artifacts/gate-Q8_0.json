@@ -1,0 +1,229 @@
+{
+  "url": "http://127.0.0.1:8749",
+  "model": "Agent Venus 35BA3B",
+  "status": "passed",
+  "verdict": "passed",
+  "passed": true,
+  "budget": {
+    "max_tokens": 4096,
+    "timeout_s": 900
+  },
+  "speculative_mode": "mtp",
+  "supports_images": true,
+  "draft_tokens": 2204,
+  "draft_tokens_accepted": 1318,
+  "results": [
+    {
+      "suite": "discovery",
+      "name": "health_and_metadata",
+      "status": "PASS",
+      "elapsed_s": 0.346,
+      "detail": "ctx=32768 kv=q8 spec=mtp modalities=['text', 'image']",
+      "metrics": {
+        "context_length": 32768,
+        "kv_cache_quant": "q8",
+        "speculative_mode": "mtp",
+        "input_modalities": [
+          "text",
+          "image"
+        ]
+      }
+    },
+    {
+      "suite": "text",
+      "name": "chat_nonstream_greedy",
+      "status": "PASS",
+      "elapsed_s": 0.45,
+      "detail": "finish=stop",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_zh_fact",
+      "status": "PASS",
+      "elapsed_s": 1.095,
+      "detail": "finish=stop matched=4/4 rep=0.00 (n=8)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_trace",
+      "status": "PASS",
+      "elapsed_s": 0.453,
+      "detail": "finish=stop matched=1/1 rep=0.00 (n=0)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_write",
+      "status": "PASS",
+      "elapsed_s": 1.899,
+      "detail": "finish=stop matched=2/2 rep=0.00 (n=5)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_greedy",
+      "status": "PASS",
+      "elapsed_s": 1.913,
+      "detail": "finish=stop tokens=127",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 1.199,
+      "detail": "finish=stop tokens=63",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "stop_sequence",
+      "status": "PASS",
+      "elapsed_s": 0.324,
+      "detail": "stop sequence honoured",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "max_tokens",
+      "status": "PASS",
+      "elapsed_s": 0.255,
+      "detail": "finish=length completion_tokens=8",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tools_noop",
+      "status": "PASS",
+      "elapsed_s": 3.397,
+      "detail": "tool_choice=none suppressed calls",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_stream_greedy",
+      "status": "PASS",
+      "elapsed_s": 0.883,
+      "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 0.716,
+      "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_roundtrip",
+      "status": "PASS",
+      "elapsed_s": 0.626,
+      "detail": "tool result round-trip ok",
+      "metrics": {}
+    },
+    {
+      "suite": "cache",
+      "name": "prefix_reuse",
+      "status": "PASS",
+      "elapsed_s": 5.75,
+      "detail": "prompt=4711 recomputed_repeat=0/4711 (0.0%) recomputed_extend=14/4711 (0.3%)",
+      "metrics": {
+        "prompt_tokens": 4711,
+        "cached_repeat": 4711,
+        "recomputed_repeat": 0,
+        "recompute_repeat_ratio": 0.0,
+        "cached_extend": 4697,
+        "cached_extend_b": 4096,
+        "cached_extend_c": 4697,
+        "recomputed_extend": 14,
+        "recompute_extend_ratio": 0.0029717682020802376
+      }
+    },
+    {
+      "suite": "cache",
+      "name": "tool_loop_cache",
+      "status": "PASS",
+      "elapsed_s": 10.166,
+      "detail": "turns=3 prompts=[4927, 9798, 14677] cached=[0, 4927, 9798] max_recompute=0.0%",
+      "metrics": {
+        "prompts": [
+          4927,
+          9798,
+          14677
+        ],
+        "cached": [
+          0,
+          4927,
+          9798
+        ],
+        "recomputed": [
+          0,
+          0
+        ],
+        "max_recompute_ratio": 0.0
+      }
+    },
+    {
+      "suite": "cache",
+      "name": "server_log_cache_audit",
+      "status": "PASS",
+      "elapsed_s": 0.0,
+      "detail": "no reservation_mismatch; kv-contract effective=q8",
+      "metrics": {}
+    },
+    {
+      "suite": "vision",
+      "name": "image_color_split",
+      "status": "PASS",
+      "elapsed_s": 0.766,
+      "detail": "recognized red+blue ('Left half: red. Right half: blue.')",
+      "metrics": {}
+    },
+    {
+      "suite": "draft",
+      "name": "speculative_execution",
+      "status": "PASS",
+      "elapsed_s": 0.0,
+      "detail": "mode=mtp draft_tokens=976 accepted=589",
+      "metrics": {
+        "speculative_mode": "mtp",
+        "draft_tokens": 976,
+        "draft_tokens_accepted": 589
+      }
+    },
+    {
+      "suite": "draft",
+      "name": "concurrent_draft_execution",
+      "status": "PASS",
+      "elapsed_s": 22.137,
+      "detail": "C2 draft_tokens=(595,633) accepted=(373,356)",
+      "metrics": {
+        "lane0": {
+          "draft_tokens": 595,
+          "draft_accepted": 373,
+          "completion_tokens": 798
+        },
+        "lane1": {
+          "draft_tokens": 633,
+          "draft_accepted": 356,
+          "completion_tokens": 913
+        }
+      }
+    },
+    {
+      "suite": "admin",
+      "name": "memory_and_state",
+      "status": "PASS",
+      "elapsed_s": 0.0,
+      "detail": "rss=5204MiB device_free=75860MiB loaded=1",
+      "metrics": {
+        "process_rss_mib": 5204,
+        "device_free_mib": 75860
+      }
+    }
+  ]
+}
