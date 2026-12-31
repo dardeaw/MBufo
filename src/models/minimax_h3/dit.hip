@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 
 #include <hip/hip_runtime.h>
@@ -27,6 +28,7 @@
 #include "src/models/minimax_h3/dense.hip.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
+#include "src/models/minimax_h3/rocblas_solution.hpp"
 
 namespace mbufo::minimax_h3 {
 namespace {
@@ -90,17 +92,17 @@ bool ValidateTarget(int* device, std::string* error) {
     SetError(error, HipError("hipGetDeviceProperties", status));
     return false;
   }
-  if (!std::string_view(properties.gcnArchName).starts_with("gfx1151") ||
+  if (!mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) ||
       properties.integrated == 0) {
     SetError(error,
-             "MiniMax H3 DiT supports only integrated gfx1151 Strix Halo; "
+             "MiniMax H3 DiT needs an integrated gfx1150 to gfx1153 GPU; "
              "detected " +
                  std::string(properties.gcnArchName));
     return false;
   }
   if (properties.sharedMemPerBlock <
       kMaximumScalarAttentionRows * sizeof(float)) {
-    SetError(error, "gfx1151 reports insufficient shared memory for H3 SDPA");
+    SetError(error, "the GPU reports insufficient shared memory for H3 SDPA");
     return false;
   }
   return true;
@@ -417,7 +419,7 @@ public:
     if (Execute(weight, input, output, batch, rows, columns,
                 plan->solution_index) != rocblas_status_success) {
       SetError(error,
-               "pinned gfx1151 rocBLAS BF16 DiT solution is unavailable");
+               "rocBLAS BF16 DiT solution is unavailable");
       return false;
     }
     hipError_t hip_status = hipMemcpyAsync(
@@ -453,7 +455,7 @@ public:
     }
     if (host_mismatch != std::numeric_limits<unsigned long long>::max()) {
       SetError(error,
-               "pinned gfx1151 rocBLAS BF16 DiT solution is not deterministic");
+               "rocBLAS BF16 DiT solution is not deterministic");
       return false;
     }
     plan->selected = true;
@@ -499,6 +501,7 @@ private:
                          rocblas_int solution_index) const {
     constexpr float alpha = 1.0F;
     constexpr float beta = 0.0F;
+    const auto pinned = mbufo::models::minimax_h3::PinnedOnGfx1151(solution_index);
     return rocblas_gemm_ex(
         handle_, rocblas_operation_transpose, rocblas_operation_none,
         static_cast<rocblas_int>(rows), static_cast<rocblas_int>(batch),
@@ -507,8 +510,7 @@ private:
         rocblas_datatype_bf16_r, static_cast<rocblas_int>(columns), &beta,
         output, rocblas_datatype_bf16_r, static_cast<rocblas_int>(rows), output,
         rocblas_datatype_bf16_r, static_cast<rocblas_int>(rows),
-        rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index,
-        solution_index, 0);
+        rocblas_datatype_f32_r, pinned.algo, pinned.index, 0);
   }
 
   rocblas_handle handle_{nullptr};

@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/diagnostics/artifact_validator.h"
 
 #include <algorithm>
@@ -89,7 +90,7 @@ ValidationResult ValidateArtifactContent(std::string_view content) {
     const auto check_architecture = [&](const json::Value& object) {
       if (object.contains("gpuArchitecture")) {
         const auto arch = String(object, "gpuArchitecture");
-        if (!arch.empty() && arch != "gfx1151")
+        if (!arch.empty() && !hip::IsSupportedGpuArch(arch))
           fail("Incompatible GPU architecture: " + arch);
       }
     };

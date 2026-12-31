@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
 
 namespace mbufo::minimax_h3 {
@@ -32,14 +33,14 @@ public:
       SetHipError(error, "hipGetDeviceProperties", status);
       return false;
     }
-    if (std::string_view(properties.gcnArchName).starts_with("gfx1151") &&
+    if (mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) &&
         properties.integrated != 0) {
       return true;
     }
     if (error != nullptr) {
       *error =
-          "MiniMax H3 supports only the integrated gfx1151 Strix Halo "
-          "GPU; detected " +
+          "MiniMax H3 needs an integrated RDNA 3.5 GPU "
+          "(gfx1150 to gfx1153); detected " +
           std::string(properties.gcnArchName);
     }
     return false;

@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 // Blocked-Q8 Split-K decode attention (d == 256 SWA / d == 128 dense).
 //
 // d == 128 reuses the same 256-thread block: lanes i >= kHeadDim are
@@ -35,7 +36,7 @@ namespace {
 // Wave-shuffle helpers copied verbatim from blocked_kv.hip.cpp (same wave32
 // DPP transport as the scalar kernel).
 __device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#if MBUFO_GFX115X()
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);

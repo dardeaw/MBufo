@@ -1,5 +1,6 @@
 #ifndef MBUFO_CORE_QUANT_INT_DOT_HPP_
 #define MBUFO_CORE_QUANT_INT_DOT_HPP_
+#include "src/core/hip/gpu_arch.hpp"
 
 // 4 x int8 dot-accumulate helpers shared by every quantized-activation kernel (Q8_1 / Q8_K). Moved verbatim from
 // compute/gemm/gemm_device.cuh, which keeps its device:: names as forwarding aliases. HIP translation units only.
@@ -11,10 +12,9 @@ namespace mbufo::core::quant::intdot {
 
 // unsigned-4-bit x signed-8-bit (the Q4 nibble codes are unsigned, the activations signed)
 __device__ __forceinline__ int Dot4U4S8(int u4_packed, int s8_packed, int acc) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1152__) || defined(__gfx1153__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
+#if MBUFO_GFX115X() || defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || \
+    defined(__gfx1201__)
   return __builtin_amdgcn_sudot4(true, u4_packed, true, s8_packed, acc, false);
 #elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || \
     defined(__gfx942__) || defined(__gfx1030__)

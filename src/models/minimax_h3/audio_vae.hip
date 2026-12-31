@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 
 #include <hip/hip_runtime.h>
@@ -86,10 +87,10 @@ bool ValidateTarget(int* device, std::string* error) {
     SetError(error, HipError("hipGetDeviceProperties", status));
     return false;
   }
-  if (!std::string_view(properties.gcnArchName).starts_with("gfx1151") ||
+  if (!mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) ||
       properties.integrated == 0) {
     SetError(error,
-             "MiniMax H3 AudioVAE supports only integrated gfx1151 MBufo "
+             "MiniMax H3 AudioVAE needs an integrated gfx1150 to gfx1153 GPU "
              "Halo; detected " +
                  std::string(properties.gcnArchName));
     return false;

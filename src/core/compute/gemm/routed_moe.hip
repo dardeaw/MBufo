@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 // Phase C-1 (GGUF通用化.md v2 §4): shared-core home for the quantized-GEMM
 // launchers gemma4 previously reached through
 // models/qwen38_flash_next/kernels/rocm/kernels.hip.cpp. Every body below is
@@ -38,8 +39,7 @@ __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
 /// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
 /// every lane must be active, as the shuffle's callers already require.
 __device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__)
+#if MBUFO_GFX115X()
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);

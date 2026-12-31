@@ -51,8 +51,8 @@ void print_version() {
 void print_help(std::string_view program_name) {
   std::cout
       << "Usage: " << program_name << " <COMMAND> [OPTIONS]\n\n"
-      << "Fast LLM & DiT video inference engine for AMD Strix Halo "
-         "(gfx1151).\n\n"
+      << "Fast LLM & DiT video inference engine for AMD Ryzen AI "
+         "APUs (gfx1150 to gfx1153).\n\n"
       << "Commands:\n"
       << "  serve          Start the OpenAI-compatible HTTP server\n"
       << "  prompt         Execute one prompt request and exit\n"

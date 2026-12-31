@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 
 // Euler arithmetic adapted from antirez/h3.c h3_shaders.metal at
@@ -38,11 +39,11 @@ bool ValidateTarget(std::string* error) {
                         hipGetErrorString(status));
     return false;
   }
-  if (!std::string_view(properties.gcnArchName).starts_with("gfx1151") ||
+  if (!mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) ||
       properties.integrated == 0) {
     SetError(error,
-             "MiniMax H3 Euler sampling supports only integrated gfx1151 "
-             "Strix Halo; detected " +
+             "MiniMax H3 Euler sampling needs an integrated gfx1150 to "
+             "gfx1153 GPU; detected " +
                  std::string(properties.gcnArchName));
     return false;
   }

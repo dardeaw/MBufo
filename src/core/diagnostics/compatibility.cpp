@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/diagnostics/compatibility.h"
 
 #include <sstream>
@@ -59,21 +60,21 @@ CompatibilityReport EvaluateCompatibility(const SystemInventory& inventory,
     report.items.push_back(std::move(platform_item));
   }
 
-  // 2. GPU Architecture Check (gfx1151)
+  // 2. GPU Architecture Check
   if (section == "all" || section == "gpu" || section == "inventory") {
     CompatibilityItem gpu_item;
     gpu_item.component = "gpu";
     gpu_item.detected_value = inventory.gpu.architecture;
-    gpu_item.required_value = "gfx1151";
+    gpu_item.required_value = std::string(hip::kSupportedGpuArchs);
     gpu_item.evidence = inventory.gpu.source;
-    if (inventory.gpu.architecture == "gfx1151") {
+    if (hip::IsSupportedGpuArch(inventory.gpu.architecture)) {
       gpu_item.verdict = CompatibilityVerdict::kSupported;
       gpu_item.remediation_hint = "None";
     } else {
       gpu_item.verdict = CompatibilityVerdict::kUnsupported;
       gpu_item.remediation_hint =
-          "mbufo requires AMD Strix Halo gfx1151 GPU (Radeon 8060S / "
-          "8050S). Detected: " +
+          "mbufo needs an RDNA 3.5 GPU (" +
+          std::string(hip::kSupportedGpuArchs) + "). Detected: " +
           inventory.gpu.architecture;
       overall = CompatibilityVerdict::kUnsupported;
     }

@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 
 // Qwen3-VL layer sequencing and tensor boundaries adapted from antirez/h3.c
@@ -109,11 +110,11 @@ bool ValidateTarget(int* device, std::string* error) {
     SetError(error, HipError("hipGetDeviceProperties", status));
     return false;
   }
-  if (!std::string_view(properties.gcnArchName).starts_with("gfx1151") ||
+  if (!mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) ||
       properties.integrated == 0) {
     SetError(error,
-             "MiniMax H3 prompt encoder supports only integrated gfx1151 "
-             "Strix Halo; detected " +
+             "MiniMax H3 prompt encoder needs an integrated gfx1150 to "
+             "gfx1153 GPU; detected " +
                  std::string(properties.gcnArchName));
     return false;
   }

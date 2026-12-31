@@ -39,6 +39,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
 
 #include <algorithm>
@@ -82,8 +83,7 @@
 #define NARROW_Q8_RDNA3
 #endif
 
-#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__)
+#if MBUFO_GFX115X()
 #define NARROW_Q8_RDNA3_5
 #endif
 
@@ -165,8 +165,7 @@ static __device__ __forceinline__ int get_int_b4(const void* x,
 // crossbar (ds_bpermute). Only the transport differs, so sums stay bitwise.
 template <int offset>
 static __device__ __forceinline__ int xor_lane(int x) {
-#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__)
+#if MBUFO_GFX115X()
   if constexpr (offset < 16) {
     return __builtin_amdgcn_update_dpp(0, x, 0x160 | offset, 0xF, 0xF, false);
   } else if constexpr (offset == 16) {

@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 
 #include <hip/hip_runtime.h>
@@ -26,6 +27,7 @@
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/video_vae.hpp"
 #include "src/models/minimax_h3/video_vae_ops.hip.hpp"
+#include "src/models/minimax_h3/rocblas_solution.hpp"
 
 namespace mbufo::minimax_h3 {
 namespace {
@@ -85,10 +87,10 @@ bool ValidateTarget(int* device, std::string* error) {
     SetError(error, HipError("hipGetDeviceProperties", status));
     return false;
   }
-  if (!std::string_view(properties.gcnArchName).starts_with("gfx1151") ||
+  if (!mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) ||
       properties.integrated == 0) {
     SetError(error,
-             "MiniMax H3 VisualVAE supports only integrated gfx1151 MBufo "
+             "MiniMax H3 VisualVAE needs an integrated gfx1150 to gfx1153 GPU "
              "Halo; detected " +
                  std::string(properties.gcnArchName));
     return false;
@@ -312,6 +314,7 @@ public:
                 (rows == kHidden && columns == kFeedForward)
             ? kGfx1151RocblasF32WideSolution
             : kGfx1151RocblasF32CompactSolution;
+    const auto pinned = mbufo::models::minimax_h3::PinnedOnGfx1151(solution);
     const rocblas_status status = rocblas_gemm_ex(
         handle_, rocblas_operation_transpose, rocblas_operation_none,
         static_cast<rocblas_int>(rows), static_cast<rocblas_int>(batch),
@@ -320,7 +323,7 @@ public:
         rocblas_datatype_f32_r, static_cast<rocblas_int>(columns), &beta,
         output, rocblas_datatype_f32_r, static_cast<rocblas_int>(rows), output,
         rocblas_datatype_f32_r, static_cast<rocblas_int>(rows),
-        rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index, solution, 0);
+        rocblas_datatype_f32_r, pinned.algo, pinned.index, 0);
     if (status != rocblas_status_success) {
       SetError(error, "MiniMax H3 VisualVAE F32 GEMM failed: " +
                           std::to_string(static_cast<int>(status)));

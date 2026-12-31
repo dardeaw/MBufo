@@ -60,7 +60,7 @@ void PrintStartupBanner(std::string_view version,
   std::clog << "  " << tint << ",___," << reset << "   " << bold << "mbufo"
             << reset << ' ' << version << '\n'
             << "  " << tint << eyes << reset << "   Fast LLM & DiT inference"
-            << separator << "gfx1151\n"
+            << separator << "AMD Ryzen AI\n"
             << std::flush;
 }
 

@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 // Gemma 4 full-layer (d=512) prefill attention on the WMMA matrix cores.
 //
 // Ported from the validated Qwen 27B WMMA prefill kernel. Only the
@@ -67,7 +68,7 @@ __device__ __forceinline__ v16h LoadFrag(const __half* p) {
 /// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
 /// every lane must be active, as the shuffle's callers already require.
 __device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1151__)
+#if MBUFO_GFX115X()
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);

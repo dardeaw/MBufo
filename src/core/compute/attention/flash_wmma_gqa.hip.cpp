@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 // Launcher of the shared WMMA flash-attention prefill for dense F16 KV planes; the kernel is in flash_wmma_kernel.hpp.
 #if defined(ENGINE_ENABLE_HIP)
 #include "src/core/compute/attention/flash_wmma_gqa.hpp"
@@ -17,7 +18,7 @@ namespace mbufo::core::compute::flash_wmma_gqa {
 namespace {
 
 __device__ __forceinline__ float HwExp2(float x) {
-#if defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#if MBUFO_GFX115X()
   float y;
   asm("v_exp_f32 %0, %1" : "=v"(y) : "v"(x));
   return y;
@@ -27,7 +28,7 @@ __device__ __forceinline__ float HwExp2(float x) {
 }
 
 __device__ __forceinline__ unsigned Perm16(unsigned v) {
-#if defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#if MBUFO_GFX115X()
   return static_cast<unsigned>(__builtin_amdgcn_permlanex16(
       static_cast<int>(v), static_cast<int>(v), 0x76543210, 0xfedcba98, false,
       false));
@@ -42,6 +43,7 @@ __device__ __forceinline__ unsigned Perm16(unsigned v) {
 template <std::uint32_t kHeadDim, std::uint32_t kHeadWaves,
           std::uint32_t kQBlocks, typename Kv>
 __global__ __launch_bounds__(32 * kHeadWaves * kQBlocks)
+// Eight waves need gfx1151's larger vector register file.
 #if defined(__gfx1151__)
 __attribute__((amdgpu_waves_per_eu(8, 8)))
 #endif
@@ -280,7 +282,7 @@ static void Launch(const float* q, const __half* k, const __half* v, const float
               hipGetDeviceProperties(&prop, dev) != hipSuccess) {
             return false;
           }
-          return std::strstr(prop.gcnArchName, "gfx1151") != nullptr;
+          return mbufo::hip::IsGfx1151(prop.gcnArchName);
         }();
         if (is_gfx1151) {
           hipLaunchKernelGGL((FlashWmmaDbl32Kernel<128, 4, 4, F16DenseKv>), grid,

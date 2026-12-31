@@ -13,10 +13,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "mmq/ds41_mmq.h"
 #include "resident_api.h"
 #include <gufo/ext/host.hpp>
-#include <gufo/ext/experimental/arch.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/platform/os_info.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
@@ -331,7 +331,7 @@ extern "C" int ds41_gpu_init(void) {
     /* Native MMQ runs on both RDNA 3.5 parts and sizes its grids from the
      * device's CU count; this only selects the device-info initialisation
      * and the log line. */
-    rdna35 = mbufo::hip::IsRdna35(prop.gcnArchName);
+    rdna35 = mbufo::hip::IsSupportedGpuArch(prop.gcnArchName);
     mbufo::server::Logger::LogFormatted(mbufo::server::LogLevel::kInfo, "ds41",
                                        "backend initialized on %s (%s)",
                                        prop.name, prop.gcnArchName);

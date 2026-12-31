@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include <cstdio>
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/compute/gemm/gemm.hpp"
 #include "src/core/compute/attention/flash_wmma_large.hpp"
 #include "src/models/gemma4/kernels/kernels.hpp"
@@ -157,7 +158,7 @@ __global__ void RmsNormMulKernel(const float* x, const float* gamma,
 }
 
 __device__ __forceinline__ int XorLaneI(int v, int offset) {
-#if defined(__gfx1151__)
+#if MBUFO_GFX115X()
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);
@@ -370,9 +371,9 @@ struct alignas(8) BlockQ8_1 {
 static_assert(sizeof(BlockQ8_1) == 40, "BlockQ8_1 size mismatch");
 
 __device__ __forceinline__ int Dot4U4S8(int u4_packed, int s8_packed, int acc) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1200__) || defined(__gfx1201__)
+#if MBUFO_GFX115X() || defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || \
+    defined(__gfx1201__)
   return __builtin_amdgcn_sudot4(true, u4_packed, true, s8_packed, acc, false);
 #elif defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || \
     defined(__gfx942__) || defined(__gfx1030__)

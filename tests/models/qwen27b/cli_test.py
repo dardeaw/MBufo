@@ -114,7 +114,7 @@ def run(binary, model, mode, backend, sampling=None):
     count = 1 if mode == "prompt" else 2
     if len(traces) != count or any(int(tokens) != max_tokens for tokens, _ in traces):
         raise AssertionError(f"incomplete {mode} {backend}: {result.stderr}")
-    if "gfx1151 GPU Executor" not in result.stdout:
+    if "GPU Executor" not in result.stdout:
         raise AssertionError(f"{mode} ignored GPU execution")
     steps = STEPS.findall(result.stderr)
     if backend and (len(steps) != count or any(int(s) == 0 for s in steps)):

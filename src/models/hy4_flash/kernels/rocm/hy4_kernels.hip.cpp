@@ -2,6 +2,7 @@
 // Written for correctness first: one block per row or token, FP32
 // arithmetic, shared-memory reductions.
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "hy4_kernels.h"
 
 #include <hip/hip_fp16.h>
@@ -6213,7 +6214,8 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
           for (uint32_t ks_i = 0; ks_i < kKSteps; ++ks_i) {
             const half16_t kb = *reinterpret_cast<const half16_t*>(ks + row * kD + ks_i * 16u);
-#if defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__)
+#if MBUFO_GFX115X() || defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1103__)
             acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[ks_i], kb, acc);
 #else
             (void)kb;

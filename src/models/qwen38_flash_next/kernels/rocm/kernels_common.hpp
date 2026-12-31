@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/compute/device_math.cuh"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
 
@@ -40,7 +41,7 @@ __device__ __forceinline__ float Materialize(float v) {
 /// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
 /// every lane must be active, as the shuffle's callers already require.
 __device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1151__)
+#if MBUFO_GFX115X()
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);

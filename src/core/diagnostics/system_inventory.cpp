@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/diagnostics/system_inventory.h"
 
 #include <iomanip>
@@ -98,10 +99,10 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
       inv.gpu.compute_units =
           static_cast<std::uint32_t>(prop.multiProcessorCount);
 
-      // Normalize architecture to gfx1151
+      // Without the feature suffixes ("gfx1151:xnack-" -> "gfx1151").
       const std::string_view raw_view(prop.gcnArchName);
-      if (raw_view.find("gfx1151") != std::string_view::npos) {
-        inv.gpu.architecture = "gfx1151";
+      if (hip::IsSupportedGpuArch(raw_view)) {
+        inv.gpu.architecture = raw_view.substr(0, raw_view.find(':'));
         inv.gpu.availability = "available";
       } else {
         inv.gpu.architecture = prop.gcnArchName;
@@ -121,16 +122,19 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
   // the reference-machine defaults on Windows. Report unknowns instead of
   // claiming Strix Halo hardware that is not there; the NPU is probed by
   // the HRX runtime (fastflow probe), not by this inventory.
-  inv.gpu.name = "unknown (not probed on Windows)";
-  inv.gpu.architecture = "unknown";
-  inv.gpu.raw_arch_name.clear();
-  inv.gpu.compute_units = 0;
+  const bool hip_found = !inv.gpu.raw_arch_name.empty();
+  if (!hip_found) {
+    inv.gpu.name = "unknown (no HIP device)";
+    inv.gpu.architecture = "unknown";
+    inv.gpu.compute_units = 0;
+    inv.gpu.availability = "not probed on Windows (NPU via HRX/MCDM)";
+  }
   inv.gpu.driver_name = "amdkmdag (Windows display driver)";
   inv.gpu.pci_id.clear();
   inv.gpu.pci_slot.clear();
   inv.gpu.power_mode = "unknown";
-  inv.gpu.availability = "not probed on Windows (NPU via HRX/MCDM)";
-  inv.gpu.source = "Windows (sysfs/HIP inventory unavailable)";
+  inv.gpu.source = hip_found ? "Windows (HIP)"
+                             : "Windows (sysfs/HIP inventory unavailable)";
   inv.toolchain.kernel_release = "windows";
   inv.toolchain.amdgpu_status = "n/a (Windows)";
   inv.toolchain.rocm_version = "n/a (Windows NPU via HRX/MCDM)";

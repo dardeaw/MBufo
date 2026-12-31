@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/models/minimax_h3/sampling.hpp"
 
 namespace {
@@ -62,7 +63,7 @@ bool CheckTarget() {
       hipGetDeviceProperties(&properties, device) != hipSuccess) {
     return false;
   }
-  return std::string(properties.gcnArchName).starts_with("gfx1151") &&
+  return mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) &&
          properties.integrated != 0;
 }
 
@@ -180,7 +181,7 @@ bool RunEulerTrajectory(
 
 int main() {
   if (!CheckTarget()) {
-    std::cerr << "MiniMax H3 sampling HIP test requires integrated gfx1151\n";
+    std::cerr << "MiniMax H3 sampling HIP test requires a supported integrated GPU\n";
     return 77;
   }
   std::array<float, 7> first{};
