@@ -2280,16 +2280,14 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto asst = literal("<|start|>assistant");
     grammar->rules_[loop_head].push_back({asst, reply});
     const auto commentary_text = text_until_strict("<|end|>", loop_head);
-    // Models close final messages with <|end|> in practice; the
-    // strict span must accept it as a terminator or generation spirals
-    // into separator repetition past the intended end.
-    // After <|end|> the turn is only complete once <|return|> follows:
-    // transitioning straight to the accept rule would leave the sampler
-    // in a completed state where every token is reachable again (the
-    // empty stack survives Advance), letting the model free-run into
-    // repetition loops of new-message cycles past its intended end.
+    // A final message ends with <|return|>, a stop token that the sampler
+    // admits only where the grammar is complete. The span is therefore
+    // lenient: a strict one masks <|return|>, and the model repeats its
+    // answer because it cannot end the turn. Some answers close with <|end|>
+    // instead; then only <|return|> may follow, since a completed state
+    // admits every token again.
     const auto after_end_return = text_until_strict("<|return|>", after);
-    const auto final_text_end = text_until_strict("<|end|>", after_end_return);
+    const auto final_text_end = text_until("<|end|>", after_end_return);
     const auto commentary_msg = literal("<|channel|>commentary<|message|>");
     const auto final_msg = literal("<|channel|>final<|message|>");
     const auto tool_head = literal("<|channel|>commentary to=functions.");

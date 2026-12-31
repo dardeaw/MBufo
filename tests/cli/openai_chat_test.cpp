@@ -856,6 +856,18 @@ void TestHarmonyToolFraming() {
              "Harmony framing never streams as content: " + text);
     }
   }
+  // <|return|> is a stop token, admitted only where the grammar is complete.
+  const auto may_stop = [&](std::string_view text) {
+    auto state = grammar->Start();
+    for (const char byte : text)
+      state = grammar->Advance(state, static_cast<unsigned char>(byte));
+    return grammar->Complete(state);
+  };
+  Expect(may_stop("<|channel|>final<|message|>Sunny."),
+         "A Harmony final answer may end the turn");
+  Expect(!may_stop("<|channel|>final") &&
+             !may_stop("<|channel|>commentary<|message|>Checking."),
+         "A Harmony turn cannot stop before its reply");
   Expect(!Accepts(*grammar, " to=functions.other"),
          "Undeclared Harmony recipient is masked");
 }
