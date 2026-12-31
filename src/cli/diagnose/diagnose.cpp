@@ -110,12 +110,13 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     check.name = "platform";
     if (inventory.cpu.architecture == "x86_64") {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = "Supported architecture: Linux x86-64";
-      check.details["targetArchitecture"] = "x86_64-linux";
+      check.message = "Supported architecture: x86-64";
+      check.details["targetArchitecture"] =
+          inventory.toolchain.kernel_release == "windows" ? "x86_64-windows"
+                                                          : "x86_64-linux";
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
-      check.message =
-          "Unsupported target platform: only Linux x86-64 is supported";
+      check.message = "Unsupported target platform: only x86-64 is supported";
       report.AddError("Unsupported platform architecture detected");
     }
     report.AddCheck(std::move(check));
