@@ -2868,6 +2868,20 @@ void TestContractValidationGateAcceptsValidAndRejectsBroken() {
   }
   {
     auto d = valid_decl();
+    d.fusion.emplace();
+    d.fusion->kernel_family = "test_family";
+    d.fusion->groups.push_back(
+        {.name = "qkv", .k = 256, .total_n = 512, .member_count = 3, .layers = 1});
+    auto runner =
+        std::make_shared<ContractRunner>(std::make_shared<FakeStats>(), d);
+    Expect(ValidateRunnerContracts(*runner).ok(), "valid Fusion spec passes");
+    d.fusion->groups[0].packed_3bo = false;
+    expect_rejected(d, "Fusion group over the Windows buffer limit is rejected");
+    d.fusion->groups.clear();
+    expect_rejected(std::move(d), "Fusion spec without groups is rejected");
+  }
+  {
+    auto d = valid_decl();
     d.attention_kernels->decode.split_k_origin = SplitKOrigin::kModelPrivate;
     d.attention_kernels->decode.split_k_reason.clear();
     expect_rejected(std::move(d),

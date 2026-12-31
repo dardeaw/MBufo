@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #if defined(ENGINE_ENABLE_HIP)
 
 #include <hip/hip_runtime.h>
@@ -28,6 +29,7 @@
 #include "src/models/minimax_h3/denoiser.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
+#include "src/models/minimax_h3/rocblas_solution.hpp"
 
 namespace mbufo::minimax_h3 {
 namespace {
@@ -85,10 +87,10 @@ bool ValidateTarget(int* device, std::string* error) {
     SetError(error, HipError("hipGetDeviceProperties", status));
     return false;
   }
-  if (!std::string_view(properties.gcnArchName).starts_with("gfx1151") ||
+  if (!mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) ||
       properties.integrated == 0) {
     SetError(error,
-             "MiniMax H3 denoising supports only integrated gfx1151 MBufo "
+             "MiniMax H3 denoising needs an integrated gfx1150 to gfx1153 GPU "
              "Halo; detected " +
                  std::string(properties.gcnArchName));
     return false;
@@ -357,7 +359,7 @@ public:
     if (Execute(weight, input, output, batch, rows, columns) !=
         rocblas_status_success) {
       SetError(error,
-               "pinned gfx1151 MiniMax H3 BF16 GEMM solution is unavailable");
+               "MiniMax H3 BF16 GEMM solution is unavailable");
       return false;
     }
     hipError_t status =
@@ -452,6 +454,7 @@ private:
                          std::size_t columns) const {
     constexpr float alpha = 1.0F;
     constexpr float beta = 0.0F;
+    const auto pinned = mbufo::models::minimax_h3::PinnedOnGfx1151(kGfx1151RocblasBf16Solution);
     return rocblas_gemm_ex(
         handle_, rocblas_operation_transpose, rocblas_operation_none,
         static_cast<rocblas_int>(rows), static_cast<rocblas_int>(batch),
@@ -460,8 +463,7 @@ private:
         rocblas_datatype_bf16_r, static_cast<rocblas_int>(columns), &beta,
         output, rocblas_datatype_bf16_r, static_cast<rocblas_int>(rows), output,
         rocblas_datatype_bf16_r, static_cast<rocblas_int>(rows),
-        rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index,
-        kGfx1151RocblasBf16Solution, 0);
+        rocblas_datatype_f32_r, pinned.algo, pinned.index, 0);
   }
 
   rocblas_handle handle_{nullptr};

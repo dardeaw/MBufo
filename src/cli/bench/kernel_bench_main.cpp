@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/cli/bench/kernel_bench.hpp"
 #include "src/core/diagnostics/fingerprint.h"
 #include "src/core/diagnostics/system_inventory.h"
@@ -144,7 +145,7 @@ private:
 void PrintHelp(std::string_view program) {
   std::cout
       << "Usage: " << program << " [options]\n\n"
-      << "Benchmark existing gfx1151 GPU kernels with unprofiled HIP-event "
+      << "Benchmark existing GPU kernels with unprofiled HIP-event "
          "timing.\n\n"
       << "Options:\n"
       << "  --kernel <LIST>       Comma-separated cases: decode-attention, "
@@ -1029,9 +1030,9 @@ int Run(std::span<const char* const> args) {
   HIP_CHECK(hipGetDevice(&device));
   hipDeviceProp_t properties{};
   HIP_CHECK(hipGetDeviceProperties(&properties, device));
-  if (std::string_view(properties.gcnArchName).find("gfx1151") ==
-      std::string_view::npos) {
-    throw std::runtime_error("mbufo-kernel-bench requires gfx1151");
+  if (!mbufo::hip::IsSupportedGpuArch(properties.gcnArchName)) {
+    throw std::runtime_error("mbufo-kernel-bench requires " +
+                             std::string(mbufo::hip::kSupportedGpuArchs));
   }
 
   const auto inventory = mbufo::diagnostics::CollectSystemInventory();

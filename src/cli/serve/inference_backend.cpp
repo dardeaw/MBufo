@@ -247,6 +247,14 @@ struct InferenceBackend::Impl {
       SetError(error, report.problems.front());
       return false;
     }
+    if ((device_target == "fusion") != decl->fusion.has_value()) {
+      SetError(error, "Runner '" + decl->engine_name + "' was loaded for '" +
+                          device_target + "' but " +
+                          (decl->fusion.has_value() ? "declares"
+                                                    : "does not declare") +
+                          " a Fusion spec");
+      return false;
+    }
     for (const auto& warning : report.warnings) {
       Logger::Warn("kv", "[kv-contract] " + decl->engine_name + ": " + warning);
     }

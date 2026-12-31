@@ -7,6 +7,7 @@
 
 #include <cstdint>
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/quant/int_dot.hpp"
 #include "src/core/quant/row_dot_traits.hpp"
 
@@ -26,8 +27,7 @@ namespace device {
 }
 
 __device__ __forceinline__ int XorLaneI(int v, int offset) {
-#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__)
+#if MBUFO_GFX115X()
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);

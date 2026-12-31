@@ -1,6 +1,7 @@
 #pragma once
 
 #define HIP_DISABLE_WARP_SYNC_BUILTINS 1
+#include "src/core/hip/gpu_arch.hpp"
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <hip/hip_fp16.h>
@@ -65,7 +66,7 @@
 #define RDNA3
 #endif
 
-#if defined(__gfx1150__) || defined(__gfx1151__)
+#if MBUFO_GFX115X()
 #define RDNA3_5
 #endif
 

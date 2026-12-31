@@ -17,8 +17,8 @@ overrides it.
 
 | Chip | GPU (HIP) | NPU | Linux preset | Windows preset |
 |---|---|---|---|---|
-| Strix Halo (Ryzen AI Max) | gfx1151 | XDNA2 npu5 | `linux-npu` (HIP + NPU) or `release` | `windows-npu` |
-| Strix Point (Ryzen AI 9 HX) | gfx1150 | XDNA2 npu2 | `linux-npu` | `windows-npu` |
+| Strix Halo (Ryzen AI Max) | gfx1151 | XDNA2 npu5 | `linux-npu` (HIP + NPU) or `release` | `windows-npu` or `windows-hip` |
+| Strix Point (Ryzen AI 9 HX) | gfx1150 | XDNA2 npu2 | `linux-npu` | `windows-npu` or `windows-hip` |
 | Krackan Point (Ryzen AI 7 350) | gfx1152 | XDNA2 npu2 | `linux-npu` | `windows-npu` or `windows-hip` |
 
 ### Windows
@@ -52,17 +52,20 @@ cmake --build build\windows-npu
 
 ### Windows with the GPU
 
-Needs MSVC BuildTools and an AMD TheRock dist (`therock-dist-windows-gfx115X-all-<ver>.tar.gz` from
+Needs MSVC BuildTools and an AMD TheRock dist (`therock-dist-windows-<gfx>-<ver>.tar.gz`, one per GPU, from
 `https://stable.repo.amd.com/rocm/core/tarball/`):
 
 ```
 # extract the dist -> %HIP_PATH%
 python tools\windows\patch_sdk_math.py %HIP_PATH%
 :: vcvars64 environment, then:
-set MBUFO_HIP_ARCH=gfx1152
+set MBUFO_HIP_ARCH=gfx1150;gfx1151;gfx1152;gfx1153
 cmake --preset windows-hip
 cmake --build build\windows-hip --target mbufo
 ```
+
+`MBUFO_HIP_ARCH` lists the GPUs the executable runs on; name one chip for a faster build. The
+rocBLAS and hipBLASLt files beside the executable must cover the same chips.
 
 Set `-c <context>` and `-j 1` when a small GPU cannot hold the default context.
 

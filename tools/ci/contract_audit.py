@@ -1062,6 +1062,7 @@ def scan_backdoor_registry(repo: Path) -> dict:
         "private_tool_scanner_files": sorted(set(private_tool_scanners)),
         "registered_draft_backend_files": sorted(set(registered_drafts)),
         "draft_backend_classes": sorted(unregistered_draft_classes),
+        "single_chip_errors": check_single_chip(repo),
         "draft_kv_storage_errors": check_draft_kv_storage(
             repo, sorted(unregistered_draft_classes)
         ),
@@ -1070,6 +1071,38 @@ def scan_backdoor_registry(repo: Path) -> dict:
         "text_model_runner_hpp_getenv_hits": runner_hdr_getenv_hits,
         "scheduler_behavioral_getenv_hits": sched_beh_getenv_hits,
     }
+
+
+# Files that may name one GPU, and why. All other code uses
+# src/core/hip/gpu_arch.hpp, so that every gfx115x chip takes the same path.
+SINGLE_CHIP_ALLOWED: dict[str, str] = {
+    "src/core/hip/gpu_arch.hpp": "the shared definition",
+    "src/core/compute/attention/flash_wmma_gqa.hip.cpp":
+        "waves per SIMD that need gfx1151's larger register file",
+    "src/cache/device_arch.hpp": "identity of checkpoints written on gfx1151",
+}
+SINGLE_CHIP_RE = re.compile(
+    r"__gfx115\d__"
+    r"|(?:==|!=)\s*\"gfx115\d"
+    r"|(?:find|starts_with|strstr|strcmp|strncmp|contains)\s*\([^;\n]*\"gfx115\d"
+)
+
+
+def check_single_chip(repo: Path) -> list[str]:
+    """Kernel guards and host checks that name one gfx115x chip."""
+    errors: list[str] = []
+    for path in sorted((repo / "src").rglob("*")):
+        if path.suffix not in {".cpp", ".hpp", ".h", ".hip", ".cuh", ".inc"}:
+            continue
+        rel = path.relative_to(repo).as_posix()
+        if rel in SINGLE_CHIP_ALLOWED:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for number, line in enumerate(text.splitlines(), 1):
+            if SINGLE_CHIP_RE.search(line):
+                errors.append(
+                    f"{rel}:{number} names one GPU; use src/core/hip/gpu_arch.hpp")
+    return errors
 
 
 def check_draft_kv_storage(repo: Path, classes: list[str]) -> list[str]:
@@ -1305,6 +1338,7 @@ def check_invariants(report: dict) -> list[str]:
     if unexpected_drafts:
         errors.append(f"unexpected draft backend class not registered/listed (B8): {unexpected_drafts}")
     errors.extend(bd.get("draft_kv_storage_errors", []))
+    errors.extend(bd.get("single_chip_errors", []))
     unexpected_sampling = [
         f for f in bd.get("private_sampling_files", [])
         if f not in ALLOWED_PRIVATE_SAMPLING_FILES

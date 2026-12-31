@@ -18,7 +18,7 @@ struct CanonicalFingerprint {
   std::uint64_t memory_total_bytes{0};
   std::string memory_type{"LPDDR5X (Unified)"};
   std::string gpu_name;
-  std::string gpu_architecture{"gfx1151"};
+  std::string gpu_architecture{"unknown"};
   std::uint32_t gpu_compute_units{0};
   std::string gpu_driver{"amdgpu"};
   std::string gpu_pci_id{"1002:1586"};

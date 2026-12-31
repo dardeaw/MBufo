@@ -2,6 +2,8 @@
 
 #include <sstream>
 
+#include "src/core/hip/gpu_arch.hpp"
+
 namespace mbufo::diagnostics {
 
 namespace {
@@ -40,48 +42,51 @@ CompatibilityReport EvaluateCompatibility(const SystemInventory& inventory,
                                           std::string_view section) {
   CompatibilityReport report;
   CompatibilityVerdict overall = CompatibilityVerdict::kSupported;
+  const bool windows = inventory.toolchain.kernel_release == "windows";
+  const std::string platform = windows ? "x86_64-windows" : "x86_64-linux";
 
   // 1. Platform Check
   if (section == "all" || section == "platform" || section == "inventory") {
     CompatibilityItem platform_item;
     platform_item.component = "platform";
-    platform_item.detected_value = inventory.cpu.architecture + "-linux";
-    platform_item.required_value = "x86_64-linux";
+    platform_item.detected_value =
+        inventory.cpu.architecture + (windows ? "-windows" : "-linux");
+    platform_item.required_value = platform;
     platform_item.evidence = "CPU architecture / host OS";
     if (inventory.cpu.architecture == "x86_64") {
       platform_item.verdict = CompatibilityVerdict::kSupported;
       platform_item.remediation_hint = "None";
     } else {
       platform_item.verdict = CompatibilityVerdict::kUnsupported;
-      platform_item.remediation_hint = "mbufo only supports Linux x86-64";
+      platform_item.remediation_hint = "mbufo only supports x86-64";
       overall = CompatibilityVerdict::kUnsupported;
     }
     report.items.push_back(std::move(platform_item));
   }
 
-  // 2. GPU Architecture Check (gfx1151)
+  // 2. GPU Architecture Check
   if (section == "all" || section == "gpu" || section == "inventory") {
     CompatibilityItem gpu_item;
     gpu_item.component = "gpu";
     gpu_item.detected_value = inventory.gpu.architecture;
-    gpu_item.required_value = "gfx1151";
+    gpu_item.required_value = std::string(hip::kSupportedGpuArchs);
     gpu_item.evidence = inventory.gpu.source;
-    if (inventory.gpu.architecture == "gfx1151") {
+    if (hip::IsSupportedGpuArch(inventory.gpu.architecture)) {
       gpu_item.verdict = CompatibilityVerdict::kSupported;
       gpu_item.remediation_hint = "None";
     } else {
       gpu_item.verdict = CompatibilityVerdict::kUnsupported;
-      gpu_item.remediation_hint =
-          "mbufo requires AMD Strix Halo gfx1151 GPU (Radeon 8060S / "
-          "8050S). Detected: " +
-          inventory.gpu.architecture;
+      gpu_item.remediation_hint = "mbufo needs an RDNA 3.5 GPU (" +
+                                  std::string(hip::kSupportedGpuArchs) +
+                                  "). Detected: " + inventory.gpu.architecture;
       overall = CompatibilityVerdict::kUnsupported;
     }
     report.items.push_back(std::move(gpu_item));
   }
 
-  // 3. Kernel Driver Check
-  if (section == "all" || section == "inventory") {
+  // 3. Kernel Driver Check. Windows has no amdgpu module to look for: HIP only
+  // finds the GPU above when its driver works.
+  if (!windows && (section == "all" || section == "inventory")) {
     CompatibilityItem driver_item;
     driver_item.component = "kernel_driver";
     driver_item.detected_value = "amdgpu: " + inventory.toolchain.amdgpu_status;

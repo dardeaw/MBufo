@@ -31,7 +31,7 @@ struct MemoryInventory {
 
 struct GpuInventory {
   std::string name{"AMD Radeon 8060S Graphics"};
-  std::string architecture{"gfx1151"};
+  std::string architecture{"unknown"};
   std::string raw_arch_name;
   std::uint32_t compute_units{40};
   std::uint64_t total_memory_bytes{0};

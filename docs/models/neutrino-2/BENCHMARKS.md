@@ -2,8 +2,10 @@
 
 ## Strix Halo
 
-Not measured. The results below are from a much smaller APU and say nothing
-about Strix Halo.
+No numbers for this version yet. The engine targets this chip, so it is expected
+to work: please try it and [open an issue](https://github.com/dardeaw/MBufo/issues/new)
+with your results or any problem (memory size, operating system, command,
+prompt length and tok/s).
 
 ## Windows (Krackan)
 

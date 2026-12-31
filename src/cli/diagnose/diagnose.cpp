@@ -17,6 +17,7 @@
 #include "src/core/diagnostics/fingerprint.h"
 #include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/diagnostics/system_inventory.h"
+#include "src/core/hip/gpu_arch.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -30,7 +31,7 @@ void PrintDiagnoseHelp(std::string_view program_name) {
   std::cout
       << "Usage: " << program_name << " diagnose [OPTIONS]\n\n"
       << "Run non-interactive system, hardware, and benchmark diagnostics for "
-         "Strix Halo.\n\n"
+         "AMD Ryzen AI APUs.\n\n"
       << "Options:\n"
       << "  --json                       Emit structured JSON output "
          "conforming "
@@ -109,12 +110,13 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     check.name = "platform";
     if (inventory.cpu.architecture == "x86_64") {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = "Supported architecture: Linux x86-64";
-      check.details["targetArchitecture"] = "x86_64-linux";
+      check.message = "Supported architecture: x86-64";
+      check.details["targetArchitecture"] =
+          inventory.toolchain.kernel_release == "windows" ? "x86_64-windows"
+                                                          : "x86_64-linux";
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
-      check.message =
-          "Unsupported target platform: only Linux x86-64 is supported";
+      check.message = "Unsupported target platform: only x86-64 is supported";
       report.AddError("Unsupported platform architecture detected");
     }
     report.AddCheck(std::move(check));
@@ -163,14 +165,15 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     check.details["pciId"] = inventory.gpu.pci_id;
     check.details["powerMode"] = inventory.gpu.power_mode;
 
-    if (inventory.gpu.architecture == "gfx1151") {
+    if (hip::IsSupportedGpuArch(inventory.gpu.architecture)) {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = "Detected AMD Strix Halo GPU (gfx1151)";
+      check.message =
+          "Detected supported AMD GPU (" + inventory.gpu.architecture + ")";
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
-      check.message =
-          "Unsupported GPU architecture: expected gfx1151, detected " +
-          inventory.gpu.architecture;
+      check.message = "Unsupported GPU architecture: expected " +
+                      std::string(hip::kSupportedGpuArchs) + ", detected " +
+                      inventory.gpu.architecture;
       report.AddError("Unsupported GPU architecture: " +
                       inventory.gpu.architecture);
     }
@@ -481,7 +484,7 @@ int RunProbe(std::span<const char* const> args) {
     parser.PrintHelp();
     return 0;
   }
-  std::printf("Hello, Strix Halo!\n");
+  std::printf("Hello, MBufo!\n");
 
 #if defined(ENGINE_ENABLE_HIP)
   std::printf("Build: CMake, C++20, ROCm/HIP enabled\n");

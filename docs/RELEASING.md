@@ -105,6 +105,13 @@ Windows artifacts are built by hand (no CI job covers Windows). From a
 (`hrx.dll`, `libopenblas.dll`, MinGW runtime) plus `docs/WINDOWS_NPU_PORT.md`
 as `WINDOWS.md`. Attach the zip to the GitHub release for the tag.
 
+For the GPU zip, use the `windows-hip` preset with all four GPUs in
+`MBUFO_HIP_ARCH`. Beside `mbufo.exe` it also needs, from the TheRock dist of
+each GPU, `rocblas/library/<gfx>`, `hipblaslt/library/<gfx>` and
+`.kpack/{blas,solver}_lib_<gfx>.kpack`. Link `libomp.dll` from an open-source
+LLVM build: Microsoft's `libomp140.x86_64.dll` may not be redistributed. Test
+the unpacked zip with only the Windows directories on `PATH`.
+
 ## Model launch
 
 The one-time procedure for taking any model from a checkout to a served,

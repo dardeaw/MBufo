@@ -129,6 +129,14 @@ RunnerValidationReport ValidateRunnerContracts(const TextModelRunner& runner) {
         "' declares moe == false (dense) but reports moe_layers > 0");
   }
 
+  if (decl->fusion.has_value()) {
+    const auto fusion = core::engine::ValidateFusionSpec(*decl->fusion);
+    for (const auto& problem : fusion.problems) {
+      report.problems.push_back(
+          "engine '" + tag + "' violates the Fusion contract: " + problem);
+    }
+  }
+
   const auto cont =
       core::engine::ValidateContinuationContract(decl->continuation);
   for (const auto& problem : cont.problems) {

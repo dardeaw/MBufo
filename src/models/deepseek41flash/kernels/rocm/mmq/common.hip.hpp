@@ -1,5 +1,6 @@
 #pragma once
 
+#include "src/core/hip/gpu_arch.hpp"
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-hip.h"
@@ -252,7 +253,7 @@ static __device__ void no_device_code(
 
 }
 
-#if defined(__gfx1150__)
+#if MBUFO_GFX115X()
 #define NO_DEVICE_CODE no_device_code(__FILE__, __LINE__, __FUNCTION__, 1150, "gfx1150")
 #else
 #define NO_DEVICE_CODE no_device_code(__FILE__, __LINE__, __FUNCTION__, 1151, "gfx1151")

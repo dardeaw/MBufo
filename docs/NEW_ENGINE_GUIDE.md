@@ -16,6 +16,10 @@ them. A port that "works" through private plumbing is rejected.
 
 ## 0. Ground rules
 
+- Code runs on every RDNA 3.5 APU: gfx1150, gfx1151, gfx1152 and gfx1153. Use
+  `MBUFO_GFX115X()` in kernels and `IsSupportedGpuArch` in host checks
+  (`src/core/hip/gpu_arch.hpp`); never test for one chip. A real hardware
+  difference needs an entry in `SINGLE_CHIP_ALLOWED` (`tools/ci/contract_audit.py`).
 - Production target is Linux x86-64, AMD Strix Halo `gfx1151`, HIP. A GPU
   engine must run its production path on the GPU; a host fallback exists only
   as a CPU reference/oracle (`EXCLUDE_FROM_ALL`).
@@ -445,6 +449,7 @@ Features that are not interfaces (still need a row): MoE geometry and routed GEM
 | `MoeCapable` | `src/core/engine/moe_contract.hpp` | MoE contract (routing, shared experts, expert formats); validated at load. |
 | `ContinuationDeclaration` | `src/core/engine/continuation_contract.hpp` | Snapshot, runner prefix reuse, and component-cache contract (`ValidateContinuationContract`). |
 | `BatchExecStatus` / `SnapshotCapable` / `VisionCapable` | `src/core/engine/engine_batch.hpp` | Exception-free batch status plus engine-level state snapshot / restore and image input interfaces. |
+| `IFusionPrefillBackend` / `IFusionExpertOffload` | `src/core/engine/fusion_contract.hpp`, `src/core/engine/fusion_spec.hpp` | Fusion mode only: NPU projection groups and expert offload for GPU prefill (section 2.12). |
 | `IWeightSource` | `src/core/compute/npu/engine/npu_engine.hpp` | NPU engines only: weight loading source. |
 | `IDraftBackend` | `src/core/speculative/draft_backend.hpp`, `src/models/glimmer/engine.hpp`, `src/models/glimmer/engine_adapter.hpp` | Draft model for speculative decoding. |
 | `IDraftBackendSnapshot` | `src/core/speculative/draft_backend.hpp` | Draft backend state snapshot for rollback. |
@@ -677,6 +682,7 @@ build, registration, smoke on an isolated port, docs, known gaps) and add:
 - [ ] Section 2.10 table filled in for every row (`native` + proof, or `not supported` + reason).
 - [ ] Section 2 answers written in the model card (attention groups, split-K origin, MoE geometry, formats, continuation, speculation, KV modes, batching).
 - [ ] `ContractDeclarations()` and `AttentionDeclaration()` implemented on `HipTextModelRunner`, `Describe*KvSupport()` + `tests/contracts/attention_golden.json` updated, GGUF arch registered in `kArchLoaders[]`, load wired via `ResolveArchKv(...)` + `PublishLoadedTextRunner(...)`, and registered in `tools/ci/contract_audit.py`.
+- [ ] Fusion mode, when offered, follows section 2.12: load fails without its kernel files, repeated requests match, and its memory is in the estimate.
 - [ ] Optional batch paths use has-a B interfaces (`*Ops()`) and `BatchExecStatus` without runner-local `Serial*` calls, `MBUFO_RUNNER_*` macros, `MixedBatchRefused`, or `bool* refused`.
 - [ ] KV 4-bit options pass explicitly via `ModelOptions::kv_key_4bit` / `kv_value_4bit` (no `MBUFO_KV_Q4` / `MBUFO_KV_V4` env mutations in `inference_backend.cpp`); `attention_golden.json` reports `unexempt_gap=0`.
 - [ ] Registry / runner contract validation passes at load (no contract problems), and negative KV rejection is verified before weight allocation.
@@ -755,6 +761,71 @@ parity and concurrent throughput.
   `docs/models/mistral-5-nano/BENCHMARKS.md` for the table format). Update the
   current-state numbers in `README.md` and `docs/models/<model>/BENCHMARKS.md`
   only; record historical evolution in `CHANGELOG.md`.
+
+### 2.12 Fusion: GPU and NPU in one engine (`src/core/engine/fusion_contract.hpp`)
+
+Fusion (`--device fusion`) is a mode of the model's existing engine, not a second
+engine. Weights file, KV cache, decode and speculation stay the same; only wide
+prefill batches are shared with the NPU. The `inkling` engine with Neutrino-2
+packed is the reference (`src/models/inkling/engine.cpp`).
+
+| Part | GPU | Fusion |
+| --- | --- | --- |
+| Decode, verification, short batches | GPU | GPU |
+| Prefill attention | GPU | GPU; the NPU takes projection groups (q/k/v/gate, output) |
+| Prefill MoE experts | GPU | the NPU takes the experts with the most rows, the GPU the rest |
+| Prefill step | one chunk | two chunks, staggered |
+
+**Ownership**
+
+- The engine talks to `IFusionPrefillBackend` and `IFusionExpertOffload` only.
+  XRT code, NPU kernels and format conversion stay in `src/core/compute/npu/`.
+- The loaded `Model` owns the backend, so an eject frees every NPU buffer. No
+  process-wide singleton.
+- GPU mode allocates nothing for the NPU.
+
+**Adding fusion to an engine**
+
+1. Set `supports_fusion` for the architecture in `kArchLoaders[]`
+   (`inference_backend.cpp`) and `fusion_capable` in `model_admin_api.cpp`.
+2. At load, create the backend with `CreateXrt3BoFusionBackend` and pack each
+   layer with `PackGroup`. Use `ShareGroup` when one group is a part of another,
+   so its weights are stored once.
+3. For trellis experts, call `EnableExpertOffload`. Other expert formats need
+   their own `IFusionExpertOffload`.
+4. In prefill, call `SubmitGroupAsync`, queue the GPU work that does not need the
+   result, then call `DrainGroup` where the result is first read.
+5. Declare the groups in `Describe*FusionSpec` and set
+   `RunnerContractDeclarations::fusion` when the backend is active. The load
+   fails when the spec is invalid (`ValidateFusionSpec`), or when the requested
+   device and the declaration disagree.
+6. Add the bytes to `Model::ResidentBytes()` and to `EstimateFusion` in
+   `src/cli/serve/memory_estimate.cpp`, using committed memory measured on the
+   device.
+
+**Rules**
+
+- A missing kernel file, driver or NPU build fails the load with a clear message.
+  Never report fusion while running on the GPU alone.
+- Give each chunk in flight its own lane and its own scratch. A chunk reads KV
+  rows and convolution state only after the chunk before it wrote them.
+- Overlap the NPU's experts for one chunk with the GPU's attention for the other.
+  Pass that GPU time to `Plan` as `gpu_ms`, so the split accounts for it.
+- The split may depend on the routing and on fixed constants, never on measured
+  time. The same request must give the same tokens every time.
+- A submission uses at most 6 buffer objects on Windows.
+- All groups of a backend share one `xclbin`. Each matrix shape (rows, input,
+  output) needs its own instruction file. MBufo distributes neither these files
+  nor a tool to make them; list the needed files in the model README.
+
+**Proof**
+
+- The same seeded request twice in separate server runs gives the same tokens.
+- The live gate passes in fusion mode with and without the draft.
+- Prefill is measured at several lengths up to the served context, together with
+  committed memory. Record the machine; do not mix results of different chips in
+  one table.
+- GPU mode is measured again when a shared kernel changed.
 
 ## 7. Model notes
 

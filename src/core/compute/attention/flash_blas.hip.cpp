@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 // rocBLAS strided-batched flash attention (head_dim == 64).
 // QK^T and P*V ride tensor-core strided-batched GEMMs (F32, proven working);
 // a fused online-softmax kernel handles causal masking, sliding windows,
@@ -21,7 +22,7 @@ namespace {
 
 // Wave32-native lane xor (same DPP transport as blocked_splitk).
 __device__ __forceinline__ float XorLaneF(float v, int offset) {
-#if defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#if MBUFO_GFX115X()
   const int vi = __builtin_bit_cast(int, v);
   int r = vi;
   switch (offset) {

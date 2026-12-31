@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/models/flint/kernels/kernels.hpp"
 
 #include <cmath>
@@ -19,9 +20,8 @@ struct Q81Blk {
 static_assert(sizeof(Q81Blk) == 36, "Q81Blk must be 36 bytes");
 
 __device__ __forceinline__ int Dp4aS8(int a, int b, int c) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
-    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || \
-    defined(__gfx1152__) || defined(__gfx1153__) || defined(__gfx1200__) || \
+#if MBUFO_GFX115X() || defined(__gfx1100__) || defined(__gfx1101__) || \
+    defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1200__) || \
     defined(__gfx1201__)
   return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 #else

@@ -7,7 +7,7 @@ project(mbufo LANGUAGES C CXX)
 # and in the NPU backend's CMake link rules below.
 if (NOT (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Windows")
     OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
-  message(FATAL_ERROR "MBufo requires Linux or Windows on x86-64 (production: Linux with an AMD gfx1151 GPU; Windows: NPU-only, -DENGINE_ENABLE_HIP=OFF)")
+  message(FATAL_ERROR "MBufo requires Linux or Windows on x86-64 (production: Linux with an AMD gfx1150 to gfx1153 GPU; Windows: NPU-only, -DENGINE_ENABLE_HIP=OFF)")
 endif()
 if (WIN32)
   # Declared before any subdirectory: windows.h must never define the
@@ -197,7 +197,7 @@ endif()
 message(STATUS "mbufo: target chip ${MBUFO_TARGET_CHIP_RESOLVED} on ${CMAKE_SYSTEM_NAME} (HIP default ${_mbufo_default_hip}, arch ${_mbufo_default_hip_arch})")
 
 # CPU-only builds exist for host checks; production targets gfx1151 only.
-option(ENGINE_ENABLE_HIP "Build the gfx1151 HIP backend" ${_mbufo_default_hip})
+option(ENGINE_ENABLE_HIP "Build the HIP backend (gfx1150 to gfx1153)" ${_mbufo_default_hip})
 # Experimental Windows HIP (gfx1152 Kraken / gfx1150 Strix Point / gfx1151
 # Halo via a TheRock dist in HIP_PATH): the kernels target the gfx1150/
 # gfx1151 RDNA3.5 code paths, so gfx1152 is validation-in-progress, not
@@ -246,7 +246,7 @@ set(CMAKE_HIP_ARCHITECTURES ${_mbufo_default_hip_arch} CACHE STRING "HIP archite
 # RDNA3.5 code paths behind __gfx115x__ guards; a fat binary may carry any
 # combination of these targets.
 if (ENGINE_ENABLE_HIP AND NOT CMAKE_HIP_ARCHITECTURES MATCHES "^gfx115[0-3](;gfx115[0-3])*$")
-  message(FATAL_ERROR "MBufo kernels require CMAKE_HIP_ARCHITECTURES=gfx1151 (gfx1150/gfx1152/gfx1153 also accepted)")
+  message(FATAL_ERROR "CMAKE_HIP_ARCHITECTURES must list only gfx1150, gfx1151, gfx1152 and gfx1153, separated by semicolons")
 endif()
 # Standard ROCm installations; custom prefixes use CMAKE_PREFIX_PATH.
 if (EXISTS /opt/rocm)
@@ -1503,6 +1503,10 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   target_link_libraries(kv_defaults_test PRIVATE mbufo_core)
   add_test(NAME kv_defaults_test COMMAND kv_defaults_test)
   set_tests_properties(kv_defaults_test PROPERTIES LABELS "cpu;server;golden")
+  add_executable(gpu_arch_test tests/core/gpu_arch_test.cpp)
+  target_include_directories(gpu_arch_test PRIVATE ${CMAKE_SOURCE_DIR})
+  add_test(NAME gpu_arch_test COMMAND gpu_arch_test)
+  set_tests_properties(gpu_arch_test PROPERTIES LABELS "cpu;core")
   add_executable(memory_estimate_test
     tests/server/memory_estimate_test.cpp
     src/cli/serve/memory_estimate.cpp)

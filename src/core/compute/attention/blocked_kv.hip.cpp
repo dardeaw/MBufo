@@ -12,6 +12,7 @@
 
 #include "src/core/compute/attention/blocked_kv_codec.hpp"
 #include "src/core/compute/attention/rope_types.hpp"
+#include "src/core/hip/gpu_arch.hpp"
 
 // Shared blocked-KV codecs and kernels, extracted verbatim from the
 // flash-next ROCm backend (src/models/qwen38_flash_next/kernels/rocm/
@@ -29,8 +30,7 @@ constexpr unsigned kThreads = 256;
 /// (ds_bpermute). Only the transport differs, so reductions stay bitwise;
 /// every lane must be active, as the shuffle's callers already require.
 __device__ __forceinline__ int XorLane(int v, int offset) {
-#if defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1152__) || \
-    defined(__gfx1153__)
+#if MBUFO_GFX115X()
   switch (offset) {
     case 1:
       return __builtin_amdgcn_update_dpp(0, v, 0x161, 0xF, 0xF, false);

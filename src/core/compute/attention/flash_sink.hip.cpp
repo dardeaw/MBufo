@@ -1,3 +1,4 @@
+#include "src/core/hip/gpu_arch.hpp"
 // F16-KV flash attention with per-head sinks (head_dim == 64).
 //
 // FlashSinkPrefillKernel: Q-blocked tiled prefill. One block serves QB=8
@@ -31,7 +32,7 @@ constexpr unsigned kThreadsMerge = 64;  // 2 waves, one dim each
 // Wave32-native lane xor (same DPP transport as blocked_splitk's XorLane):
 // __shfl_* without an explicit width is unreliable in multi-wave blocks.
 __device__ __forceinline__ float XorLaneF(float v, int offset) {
-#if defined(__gfx1151__) || defined(__gfx1152__) || defined(__gfx1153__)
+#if MBUFO_GFX115X()
   const int vi = __builtin_bit_cast(int, v);
   int r = vi;
   switch (offset) {
