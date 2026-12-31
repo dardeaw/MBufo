@@ -276,7 +276,17 @@ ReasoningParts IChatDialect::SplitWithEnvelope(
     quotes.Reset(body);
     marker_pos = chat_internal::EarliestMarker(body, tool_markers, quotes);
   }
-  if (marker_pos != std::string_view::npos &&
+  QuoteTracker after_closer;
+  if (closer_pos != std::string_view::npos) after_closer.Reset(body.substr(closer_pos + env.closer.size()));
+  // A call written inside the envelope is a draft when the envelope still
+  // closes and the model then issues a call after it: running both would
+  // execute the same tool twice.
+  const bool drafted =
+      marker_pos != std::string_view::npos && closer_pos != std::string_view::npos &&
+      marker_pos < closer_pos &&
+      chat_internal::EarliestMarker(body.substr(closer_pos + env.closer.size()), tool_markers,
+                                    after_closer) != std::string_view::npos;
+  if (marker_pos != std::string_view::npos && !drafted &&
       (closer_pos == std::string_view::npos || marker_pos < closer_pos)) {
     out.tool_inside = true;
     out.reasoning = std::string(TrimLocal(body.substr(0, marker_pos)));

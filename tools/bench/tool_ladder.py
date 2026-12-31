@@ -187,7 +187,7 @@ def main():
                     ok = name == expected and args_ok and json_ok
                     detail = "ok" if ok else f"{name} {note} {str(args)[:70]}"
                 else:
-                    kind = "text-json" if re.search(
+                    kind = f"multi-call({len(calls)})" if calls else "text-json" if re.search(
                         r"get_weather|send_email|search_docs", content) else "no-call"
                     if finish == "length" and not calls and not content.strip():
                         kind = "budget"
