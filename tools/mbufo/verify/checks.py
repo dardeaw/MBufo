@@ -245,6 +245,11 @@ def make_split_png_b64(width: int = 128, height: int = 128) -> str:
     return base64.b64encode(png).decode("ascii")
 
 
+# The cache checks need long prompts, not hard ones. Without this line a thinking
+# model spends thousands of tokens looking for meaning in the random words.
+FILLER_NOTE = "The words below are random filler with no meaning. Do not analyse them.\n"
+
+
 def _words(count: int, seed: int) -> str:
     rng = random.Random(seed)
     vocab = (
@@ -696,8 +701,9 @@ class _Runner:
             salt = str(int(time.time()))
             prefix = (
                 f"Reference notes {salt}.\n"
+                + FILLER_NOTE
                 + _words(self.cache_words, 17)
-                + "\nEnd of notes."
+                + "\nEnd of filler."
             )
             q_a = prefix + "\nQuestion: reply with OK and the reference number."
             q_b = prefix + "\nQuestion: what reference number appeared at the top? Reply briefly."
@@ -705,6 +711,9 @@ class _Runner:
 
             # Only C has to finish its answer. A, its repeat and B measure prefix
             # reuse; letting a thinking model finish them took most of the gate.
+            # Low effort for all four: at the default effort some models copy the
+            # whole filler into their reasoning before answering C. It must match
+            # across requests because templates render it ahead of the prefix.
             probe_tokens = min(256, self.max_tokens)
 
             def _text(reply: dict[str, Any]) -> tuple[str, str]:
@@ -718,6 +727,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
+                    "reasoning_effort": "low",
                     "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
@@ -732,6 +742,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
+                    "reasoning_effort": "low",
                     "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
@@ -747,6 +758,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
+                    "reasoning_effort": "low",
                     "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_b}],
                 }
@@ -761,6 +773,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
+                    "reasoning_effort": "low",
                     "max_tokens": self.max_tokens,
                     "messages": [{"role": "user", "content": q_c}],
                 }
@@ -816,6 +829,7 @@ class _Runner:
                     "content": (
                         "You are a coding agent. Call read_file once per turn for "
                         "parts/a.txt, parts/b.txt, then answer how many files you read.\n"
+                        + FILLER_NOTE
                         + big
                     ),
                 },
@@ -858,7 +872,7 @@ class _Runner:
                     {
                         "role": "tool",
                         "tool_call_id": call["id"],
-                        "content": big + "\n" + _words(40, turn),
+                        "content": FILLER_NOTE + big + "\n" + _words(40, turn),
                     }
                 )
             if len(prompts) < 2:
