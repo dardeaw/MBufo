@@ -26,6 +26,7 @@
 #include "src/core/engine/continuation_contract.hpp"
 #include "src/core/engine/device_memory_owner.hpp"
 #include "src/core/engine/engine_batch.hpp"
+#include "src/core/engine/fusion_spec.hpp"
 #include "src/core/engine/moe_contract.hpp"
 #include "src/core/engine/runtime_config.hpp"
 #include "src/core/reasoning.hpp"
@@ -56,6 +57,8 @@ struct RunnerContractDeclarations {
   std::optional<core::engine::MoeGeometry> moe_geometry;
   std::optional<core::engine::MoeKernelInfo> moe_kernels;
   core::engine::ContinuationDeclaration continuation;
+  // Set exactly when the model was loaded in Fusion mode.
+  std::optional<core::engine::FusionSpec> fusion;
 };
 
 struct RunnerValidationReport {

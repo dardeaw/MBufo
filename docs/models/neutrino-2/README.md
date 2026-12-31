@@ -79,7 +79,7 @@ back to another draft kind. Unknown `draft_kind` values are refused at load.
 ## Measured performance
 
 See [BENCHMARKS.md](BENCHMARKS.md). The numbers there come from a Windows
-laptop APU (Krackan Point), not from Strix Halo.
+laptop APU (Krackan Point). Strix Halo results are welcome as an issue.
 
 ## Limitations
 

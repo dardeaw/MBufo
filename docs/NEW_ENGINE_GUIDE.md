@@ -445,7 +445,7 @@ Features that are not interfaces (still need a row): MoE geometry and routed GEM
 | `MoeCapable` | `src/core/engine/moe_contract.hpp` | MoE contract (routing, shared experts, expert formats); validated at load. |
 | `ContinuationDeclaration` | `src/core/engine/continuation_contract.hpp` | Snapshot, runner prefix reuse, and component-cache contract (`ValidateContinuationContract`). |
 | `BatchExecStatus` / `SnapshotCapable` / `VisionCapable` | `src/core/engine/engine_batch.hpp` | Exception-free batch status plus engine-level state snapshot / restore and image input interfaces. |
-| `IFusionPrefillBackend` / `IFusionExpertOffload` | `src/core/engine/fusion_contract.hpp` | Fusion mode only: NPU projection groups and expert offload for GPU prefill (section 2.12). |
+| `IFusionPrefillBackend` / `IFusionExpertOffload` | `src/core/engine/fusion_contract.hpp`, `src/core/engine/fusion_spec.hpp` | Fusion mode only: NPU projection groups and expert offload for GPU prefill (section 2.12). |
 | `IWeightSource` | `src/core/compute/npu/engine/npu_engine.hpp` | NPU engines only: weight loading source. |
 | `IDraftBackend` | `src/core/speculative/draft_backend.hpp`, `src/models/glimmer/engine.hpp`, `src/models/glimmer/engine_adapter.hpp` | Draft model for speculative decoding. |
 | `IDraftBackendSnapshot` | `src/core/speculative/draft_backend.hpp` | Draft backend state snapshot for rollback. |
@@ -791,8 +791,10 @@ packed is the reference (`src/models/inkling/engine.cpp`).
    their own `IFusionExpertOffload`.
 4. In prefill, call `SubmitGroupAsync`, queue the GPU work that does not need the
    result, then call `DrainGroup` where the result is first read.
-5. Declare the groups in `Describe*FusionSpec`. The loader does not call
-   `ValidateFusionSpec`, so check the spec in a test.
+5. Declare the groups in `Describe*FusionSpec` and set
+   `RunnerContractDeclarations::fusion` when the backend is active. The load
+   fails when the spec is invalid (`ValidateFusionSpec`), or when the requested
+   device and the declaration disagree.
 6. Add the bytes to `Model::ResidentBytes()` and to `EstimateFusion` in
    `src/cli/serve/memory_estimate.cpp`, using committed memory measured on the
    device.

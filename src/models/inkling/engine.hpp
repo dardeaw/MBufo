@@ -119,6 +119,9 @@ class Model final : public std::enable_shared_from_this<Model>,
     return reader_->GetMetadataString("tokenizer.chat_template");
   }
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
+  [[nodiscard]] bool fusion_active() const noexcept {
+    return fusion_ != nullptr;
+  }
   [[nodiscard]] std::uint32_t fusion_min_tokens() const noexcept {
     return fusion_min_tokens_;
   }

@@ -758,6 +758,8 @@ public:
     d.continuation = {
         ContinuationFeature::Yes(), ContinuationFeature::Yes(),
         ContinuationFeature::No("runner-level snapshot only; no cache::Adapter")};
+    if (model_->fusion_active())
+      d.fusion = models::inkling::DescribeFusionSpec(*model_);
     return d;
   }
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
