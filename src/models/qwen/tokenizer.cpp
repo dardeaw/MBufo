@@ -641,6 +641,7 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   if (reader.GetMetadataString("tokenizer.ggml.pre") ==
       std::optional<std::string_view>{"inkling2"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kInkling;
+    tokenizer->ignore_merges_ = true;
   }
   if (reader.GetMetadataString("tokenizer.ggml.pre") ==
       std::optional<std::string_view>{"gpt-4o"}) {
