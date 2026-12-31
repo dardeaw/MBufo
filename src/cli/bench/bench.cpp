@@ -105,7 +105,7 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
 
   parser.AddCustomOption(
       "-n", "--n-gen", "n,n,...",
-      "Number of text generation tokens to benchmark (default: 128)",
+      "Number of text generation tokens to benchmark (default: 256)",
       "Workload",
       [&opt, &explicit_n](std::string_view flag, std::string_view val,
                           std::string* error) -> bool {

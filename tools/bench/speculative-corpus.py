@@ -359,7 +359,7 @@ def main() -> int:
         "--suite",
         default="docs/models/qwen3.8-27b/artifacts/speculative-corpus.json",
     )
-    parser.add_argument("--max-tokens", type=int, default=32)
+    parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument(
         "--prompt-mode",
         choices=("auto", "raw", "chat"),

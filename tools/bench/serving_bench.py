@@ -34,7 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-# The copied function fills about half of a 128-token reply, the article the rest.
+# The reply copies the code first; the article fills the rest of it.
 MIXED_PROMPT = """First repeat this code exactly, with no comments and no code fence:
 
 def order_total(prices, tax_rate, discount):
