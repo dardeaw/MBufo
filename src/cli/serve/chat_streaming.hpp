@@ -99,7 +99,16 @@ public:
           (close_pos == std::string::npos || msg_pos < close_pos))
         harmony_stream_ = true;
       else if (!final && msg_pos == std::string::npos &&
-               close_pos == std::string::npos && raw_.size() < 64)
+               close_pos == std::string::npos &&
+               raw_.size() < (harmony_dialect_ ? 256U : 64U))
+        return true;
+    }
+    // A Harmony call may name its recipient before the channel.
+    constexpr std::string_view kRecipient = " to=functions.";
+    if (harmony_dialect_ && !harmony_stream_) {
+      if (raw_.starts_with(kRecipient))
+        harmony_stream_ = true;
+      else if (!final && kRecipient.starts_with(raw_))
         return true;
     }
     if (harmony_stream_)
@@ -373,9 +382,12 @@ private:
           return true;
         const std::size_t ch = pending_.find(kChan);
         if (ch == std::string_view::npos) {
-          if (!final && pending_.size() < 32)
-            return true;
-          pending_.clear();
+          // Keep a possible partial tag: the text before it (a recipient) can
+          // be any length.
+          if (final)
+            pending_.clear();
+          else if (pending_.size() >= kChan.size())
+            pending_.erase(0, pending_.size() - kChan.size() + 1);
           return true;
         }
         if (ch > 0)

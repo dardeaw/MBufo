@@ -2046,6 +2046,12 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     grammar->rules_.push_back({std::move(bytes)});
     return id;
   };
+  auto add_literal = [&](std::uint32_t rule, std::string_view text) {
+    Sequence bytes;
+    for (unsigned char byte : text)
+      bytes.push_back(kTerminal | byte);
+    grammar->rules_[rule].push_back(std::move(bytes));
+  };
   // Mistral calls are free text the parser reads; a required call falls back
   // to the JSON envelope grammar.
   const bool harmony = format == ToolFormat::kHarmony && !answer;
@@ -2256,6 +2262,9 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
       grammar->rules_[tail].push_back({calls});
     after = tail;
   }
+  // Harmony puts a call's recipient after the role, as the chat template
+  // replays it, or after the channel name.
+  std::uint32_t role_calls = UINT32_MAX;
   if (harmony && plain_answer) {
     // Harmony channel grammar: analysis -> reply, where a reply is a
     // final message, a commentary pre-tool message, or a commentary
@@ -2284,10 +2293,14 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto commentary_msg = literal("<|channel|>commentary<|message|>");
     const auto final_msg = literal("<|channel|>final<|message|>");
     const auto tool_head = literal("<|channel|>commentary to=functions.");
+    const auto role_head = literal(" to=functions.");
+    role_calls = static_cast<std::uint32_t>(grammar->rules_.size());
+    grammar->rules_.push_back({});
     if (!required)
       grammar->rules_[reply].push_back({final_msg, final_text_end});
     grammar->rules_[reply].push_back({commentary_msg, commentary_text});
     grammar->rules_[reply].push_back({tool_head, calls});
+    grammar->rules_[reply].push_back({role_head, role_calls});
     // Analysis span stays lenient (stop allowed mid-thought): a
     // strict span loops to the token cap when the model rambles in
     // analysis. Once <|end|> is consumed, loop_head has no empty
@@ -2301,6 +2314,7 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
       grammar->rules_[first].push_back({final_msg, final_text_end});
     grammar->rules_[first].push_back({commentary_msg, commentary_text});
     grammar->rules_[first].push_back({tool_head, calls});
+    grammar->rules_[first].push_back({role_head, role_calls});
     prose = first;
   }
   std::map<const JsonConstraint*, std::uint32_t> imported;
@@ -2359,6 +2373,15 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
         : flint ? name
         : deepseek ? "\n<｜DSML｜invoke name=\"" + name + "\">\n"
                    : "\n<function=" + name + ">\n");
+    std::uint32_t role_begin = UINT32_MAX;
+    if (harmony) {
+      add_literal(begin, name + " json<|message|>");
+      if (role_calls != UINT32_MAX) {
+        const std::string head = name + "<|channel|>commentary";
+        role_begin = literal(head + " <|constrain|>json<|message|>");
+        add_literal(role_begin, head + " json<|message|>");
+      }
+    }
     if (gemma) {
       grammar->rules_[calls].push_back({begin, gemma_args, after});
       continue;
@@ -2370,6 +2393,9 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     if (const auto found = imported.find(arguments.get());
         found != imported.end()) {
       grammar->rules_[calls].push_back({begin, found->second, end, after});
+      if (role_begin != UINT32_MAX)
+        grammar->rules_[role_calls].push_back(
+            {role_begin, found->second, end, after});
       if (format == ToolFormat::kQwen || format == ToolFormat::kDeepSeek) {
         const auto named = literal(name + (deepseek ? "\">\n" : ">\n"));
         grammar->rules_[grammar->reasoning_tool_root_].push_back(
@@ -2410,6 +2436,8 @@ std::shared_ptr<const JsonConstraint> JsonConstraint::WithTools(
     const auto root = static_cast<std::uint32_t>(arguments->root_ + rules);
     imported.emplace(arguments.get(), root);
     grammar->rules_[calls].push_back({begin, root, end, after});
+    if (role_begin != UINT32_MAX)
+      grammar->rules_[role_calls].push_back({role_begin, root, end, after});
     if (format == ToolFormat::kQwen || format == ToolFormat::kDeepSeek) {
       const auto named = literal(name + (deepseek ? "\">\n" : ">\n"));
       grammar->rules_[grammar->reasoning_tool_root_].push_back(

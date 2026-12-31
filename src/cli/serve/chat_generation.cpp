@@ -2438,10 +2438,15 @@ ParsedGeneration ParseHarmonyGeneration(
         parsed.reasoning_content += "\n";
       parsed.reasoning_content += std::string(Trim(body));
     } else if (header.starts_with("commentary")) {
-      const std::size_t fn_pos = header.find("to=functions.");
+      // The recipient follows either the role or the channel name.
+      const std::string_view route =
+          header.find("to=functions.") != std::string_view::npos
+              ? header
+              : raw.substr(cursor, ch - cursor);
+      const std::size_t fn_pos = route.find("to=functions.");
       if (fn_pos != std::string_view::npos &&
           (!tools.empty() && choice != ChatRequest::ToolChoice::kNone)) {
-        std::string_view name_view = header.substr(fn_pos + 13);
+        std::string_view name_view = route.substr(fn_pos + 13);
         const std::size_t name_end = name_view.find_first_of(" <\t\r\n");
         if (name_end != std::string_view::npos)
           name_view = name_view.substr(0, name_end);

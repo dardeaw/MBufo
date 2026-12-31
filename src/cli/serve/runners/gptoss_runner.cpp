@@ -5,6 +5,7 @@
 
 #include "src/cli/serve/inference_backend.hpp"
 #include "src/cli/serve/runners.hpp"
+#include "src/cli/serve/runners/gptoss_chat.hpp"
 #include "src/cli/serve/runners/runner_common.hpp"
 #if defined(__GLIBC__)
 #include <malloc.h>
@@ -144,134 +145,14 @@ std::string GptOssCurrentDate() {
   return out;
 }
 
-// Compact JSON tool listing for the developer message. The call form is
-// the model's native harmony envelope (commentary channel addressed to
-// functions.<name>, JSON arguments only); telling the model to emit a
-// <tool_call> JSON envelope instead makes it stop after analysis without
-// emitting any call when many tools are listed.
-std::string GptOssToolDefs(std::span<const tokenization::ChatTool> tools) {
-  std::string out =
-      "# Tools\n\nWhen you need a tool, send a message on the commentary channel addressed to that function (recipient functions.<tool_name>), constrained to JSON containing only the arguments object, and end the message with the call token.\n"
-      "Available functions:\n";
-  for (const auto& tool : tools) {
-    out += "- " + tool.name + ": " + tool.description + "\n  Parameters: ";
-    const json::Value params = tool.parameters_json.empty()
-                                   ? json::Value::object()
-                                   : json::parse(tool.parameters_json);
-    out += params.dump() + "\n";
-  }
-  return out;
-}
-
-std::string GptOssArgsJson(
-    std::span<const tokenization::ChatMessage::ToolArgument> args) {
-  json::Value object = json::Value::object();
-  for (const auto& arg : args) {
-    if (arg.is_string) {
-      object[arg.name] = arg.value;
-    } else {
-      try {
-        object[arg.name] = json::parse(arg.value);
-      } catch (const std::exception&) {
-        object[arg.name] = arg.value;
-      }
-    }
-  }
-  return object.dump();
-}
-
 std::string GptOssRenderPrompt(const ChatRequest& request) {
   const auto tools =
       request.tool_choice == ChatRequest::ToolChoice::kNone
           ? std::span<const tokenization::ChatTool>{}
           : std::span<const tokenization::ChatTool>{request.tools};
-  const auto& messages = request.messages;
-  std::string developer_text;
-  std::size_t body_begin = 0;
-  if (!messages.empty() &&
-      (messages.front().role == tokenization::ChatRole::kSystem ||
-       messages.front().role == tokenization::ChatRole::kDeveloper)) {
-    developer_text = messages.front().content + messages.front().framing_suffix;
-    body_begin = 1;
-  }
-  std::string out = "<|start|>system<|message|>";
-  out += "You are ChatGPT, a large language model trained by OpenAI.\n";
-  out += "Knowledge cutoff: 2024-06\n";
-  out += "Current date: ";
-  out += GptOssCurrentDate();
-  out += "\n\nReasoning: ";
-  out += GptOssReasoningEffort(request);
-  out +=
-      "\n\n# Valid channels: analysis, commentary, final. "
-      "Channel must be included for every message.<|end|>";
-  if (!developer_text.empty() || !tools.empty()) {
-    out += "<|start|>developer<|message|>";
-    if (!developer_text.empty()) {
-      out += "# Instructions\n\n";
-      out += developer_text;
-    }
-    if (!tools.empty()) {
-      if (!developer_text.empty())
-        out += "\n\n";
-      out += GptOssToolDefs(tools);
-    }
-    out += "<|end|>";
-  }
-  for (std::size_t i = body_begin; i < messages.size(); ++i) {
-    const auto& message = messages[i];
-    if (message.role == tokenization::ChatRole::kTool) {
-      std::string tool_name = message.name;
-      if (tool_name.empty() && !message.tool_call_id.empty()) {
-        for (std::size_t j = i; j-- > 0;) {
-          if (messages[j].role != tokenization::ChatRole::kAssistant)
-            continue;
-          for (const auto& call : messages[j].tool_calls) {
-            if (call.id == message.tool_call_id)
-              tool_name = call.name;
-          }
-        }
-        if (tool_name.empty())
-          tool_name = message.tool_call_id;
-      }
-      if (tool_name.empty())
-        tool_name = "unknown";
-      out += "<|start|>functions." + tool_name +
-             " to=assistant<|channel|>commentary<|message|>" + message.content +
-             "<|end|>";
-      continue;
-    }
-    if (message.role == tokenization::ChatRole::kAssistant) {
-      // Render each channel as its own native harmony message, exactly
-      // as the model generated it: analysis ends <|end|>, tool calls end
-      // <|call|> (no trailing <|end|>), final answers end <|return|>.
-      // Concatenating channels into one assistant block (the previous
-      // form) corrupts multi-turn state and degenerates into repetition
-      // loops after the first tool result.
-      bool emitted = false;
-      if (!message.thought.empty()) {
-        out += "<|start|>assistant<|channel|>analysis<|message|>" +
-               message.thought + "<|end|>";
-        emitted = true;
-      }
-      for (const auto& call : message.tool_calls) {
-        out += "<|start|>assistant<|channel|>commentary to=functions." +
-               call.name + "<|constrain|>json<|message|>" +
-               GptOssArgsJson(call.arguments) + "<|call|>";
-        emitted = true;
-      }
-      if (!message.content.empty()) {
-        out += "<|start|>assistant<|channel|>final<|message|>" +
-               message.content + "<|return|>";
-        emitted = true;
-      }
-      if (!emitted)
-        out += "<|start|>assistant<|end|>";
-      continue;
-    }
-    out += "<|start|>user<|message|>" + message.content + "<|end|>";
-  }
-  out += "<|start|>assistant";
-  return out;
+  return gptoss_chat::RenderPrompt(request.messages, tools,
+                                   GptOssReasoningEffort(request),
+                                   GptOssCurrentDate());
 }
 
 class GptOssTextRunnerState final : public TextRunnerState {
