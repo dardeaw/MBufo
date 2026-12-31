@@ -2350,6 +2350,9 @@ std::size_t DsparkSession::SnapshotBytes(std::uint32_t pos) const noexcept {
   if (impl_->d_markov_ctx != nullptr) {
     total += static_cast<std::size_t>(clamped) * mi.hidden * sizeof(float);
   }
+  if (impl_->eagle_mk_slab != nullptr)
+    total += static_cast<std::size_t>(impl_->eagle_mk_count) * mi.hidden *
+             sizeof(float);
   return total;
 }
 
@@ -2477,6 +2480,21 @@ bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
   } else {
     out->markov_ctx.clear();
   }
+  out->ctx_first = std::min(im.ctx_first, pos);
+  out->ctx_valid = std::min(im.ctx_valid, pos);
+  out->eagle_base = im.eagle_mk_base;
+  out->eagle_count = im.eagle_mk_slab != nullptr ? im.eagle_mk_count : 0U;
+  out->eagle_states.resize(static_cast<std::size_t>(out->eagle_count) *
+                           mi.hidden);
+  if (out->eagle_count != 0) {
+    const std::size_t bytes = out->eagle_states.size() * sizeof(float);
+    if (im.snap_copier == nullptr)
+      im.snap_copier =
+          std::make_unique<mbufo::hip::PinnedCopier>(im.stream, bytes);
+    if (!copy_d2h(out->eagle_states.data(), im.eagle_mk_slab, bytes,
+                  "dspark snap eagle states"))
+      return false;
+  }
   return true;
 }
 
@@ -2540,6 +2558,25 @@ bool DsparkSession::RestoreSnapshot(const Snapshot& snap,
       return false;
     }
   }
+  if (im.eagle_mk_slab != nullptr) {
+    if (snap.eagle_count > 8U ||
+        snap.eagle_states.size() !=
+            static_cast<std::size_t>(snap.eagle_count) * mi.hidden) {
+      if (error_msg)
+        *error_msg = "dspark: eagle state snapshot size mismatch";
+      return false;
+    }
+    if (snap.eagle_count != 0 &&
+        !CheckHip(hipMemcpyAsync(im.eagle_mk_slab, snap.eagle_states.data(),
+                                 snap.eagle_states.size() * sizeof(float),
+                                 hipMemcpyHostToDevice, im.stream),
+                  error_msg, "dspark restore eagle states"))
+      return false;
+    im.eagle_mk_base = snap.eagle_base;
+    im.eagle_mk_count = snap.eagle_count;
+  }
+  im.ctx_first = snap.ctx_first;
+  im.ctx_valid = snap.ctx_valid;
   if (snap.pos > 0 && !CheckHip(hipStreamSynchronize(im.stream), error_msg,
                                 "dspark restore sync")) {
     return false;
