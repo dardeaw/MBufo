@@ -11,7 +11,8 @@
 // window == 0 is dense causal; otherwise key kc is visible to a query at position qp iff kc <= qp and
 // kc + window > qp. `sinks` (nullable) holds one RAW (unscaled) logit per query head: it joins the softmax
 // denominator as an extra key whose value is zero (gpt-oss). Callers with blocked-Q8 KV dequantize the visible
-// range into F16 planes first.
+// range into F16 planes first, starting at a multiple of 64 keys: whole key tiles are loaded, and a masked
+// non-finite value still poisons the output.
 //
 // Host-safe header: launcher declaration only.
 #include <hip/hip_fp16.h>
