@@ -450,9 +450,8 @@ void DequantizeQ8_0(const void* src, float* dst, std::size_t k) {
   }
 }
 
-namespace {
 // Round-to-nearest-even float -> f16 bits (normals, subnormals, Inf clamp).
-std::uint16_t FloatToFp16Bits(float v) noexcept {
+std::uint16_t FloatToFp16(float v) noexcept {
   std::uint32_t b = 0;
   std::memcpy(&b, &v, sizeof(b));
   const std::uint32_t sign = (b >> 16) & 0x8000U;
@@ -494,7 +493,6 @@ std::uint16_t FloatToFp16Bits(float v) noexcept {
   }
   return static_cast<std::uint16_t>(h);
 }
-}  // namespace
 
 void QuantizeQ8_0(const float* src, void* dst, std::size_t k) {
   auto* blocks = static_cast<block_q8_0*>(dst);
@@ -514,7 +512,7 @@ void QuantizeQ8_0(const float* src, void* dst, std::size_t k) {
     }
     const float d = amax / 127.0F;
     const float id = 1.0F / d;
-    blocks[b].d = FloatToFp16Bits(d);
+    blocks[b].d = FloatToFp16(d);
     for (std::size_t i = 0; i < 32; ++i) {
       int q = static_cast<int>(std::lround(src[b * 32 + i] * id));
       if (q > 127) q = 127;
@@ -1045,7 +1043,7 @@ void QuantizeQ4_0(const float* src, void* dst, std::size_t k) {
     const float d = vmax / -8.0F;
     const float id = (d != 0.0F) ? (1.0F / d) : 0.0F;
     std::uint8_t* blk = out + b * 18;
-    const std::uint16_t d16 = FloatToFp16Bits(d);
+    const std::uint16_t d16 = FloatToFp16(d);
     std::memcpy(blk, &d16, 2);
     for (int j = 0; j < 16; ++j) {
       int q0 = static_cast<int>(std::lround(x[j] * id)) + 8;
@@ -1088,9 +1086,9 @@ bool DequantizeNvfp4ToF16(const void* nvfp4, const float* expert_scales_or_null,
         for (std::size_t j = 0; j < kNvfp4SubElems / 2; ++j) {
           const std::uint8_t byte = q[j];
           dst[s * kNvfp4SubElems + j] =
-              FloatToFp16Bits(d * kNvfp4E2M1Doubled[byte & 0xFU]);
+              FloatToFp16(d * kNvfp4E2M1Doubled[byte & 0xFU]);
           dst[s * kNvfp4SubElems + j + kNvfp4SubElems / 2] =
-              FloatToFp16Bits(d * kNvfp4E2M1Doubled[byte >> 4U]);
+              FloatToFp16(d * kNvfp4E2M1Doubled[byte >> 4U]);
         }
       }
     }
@@ -1251,12 +1249,12 @@ bool ConvertKQuantToF16(KQuantKind kind, const void* src,
         break;
     }
     for (std::size_t i = 0; i < n; ++i) {
-      dst_f16[done + i] = FloatToFp16Bits(tmp[i]);
+      dst_f16[done + i] = FloatToFp16(tmp[i]);
     }
     done += n;
   }
   for (; done < n_elems; ++done) {
-    dst_f16[done] = FloatToFp16Bits(0.0F);
+    dst_f16[done] = FloatToFp16(0.0F);
   }
   return true;
 }

@@ -155,7 +155,10 @@ per check and attach it with `tools/ci/quality.py ledger --limitations FILE`:
 
 `cause` is `model` or `quantization`; use `quantization` only when a higher
 precision file of the same model passes. Crashes, load failures, `ERROR` and
-`SKIP` results cannot be excused.
+`SKIP` results cannot be excused, with one exception: `concurrent_draft_execution`
+may be `SKIP` for a model that has no draft model. Declare that in the ledger
+entry with `--environment '{"draft_model":"none"}'`; the report must also show
+`speculative_mode` `off`. Do not declare it when a draft exists but was not loaded.
 
 ## Matched-token and layer comparisons
 

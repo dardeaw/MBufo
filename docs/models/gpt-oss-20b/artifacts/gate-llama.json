@@ -1,0 +1,196 @@
+{
+  "url": "http://127.0.0.1:8752",
+  "model": "gpt-oss-20b-Q4_K_M.gguf",
+  "status": "failed",
+  "verdict": "failed",
+  "passed": false,
+  "budget": {
+    "max_tokens": 4096,
+    "timeout_s": 900
+  },
+  "speculative_mode": "unknown",
+  "supports_images": false,
+  "draft_tokens": 0,
+  "draft_tokens_accepted": 0,
+  "results": [
+    {
+      "suite": "discovery",
+      "name": "health_and_metadata",
+      "status": "PASS",
+      "elapsed_s": 0.002,
+      "detail": "ctx=None kv=unknown spec=unknown modalities=['text']",
+      "metrics": {
+        "context_length": null,
+        "kv_cache_quant": "unknown",
+        "speculative_mode": "unknown",
+        "input_modalities": [
+          "text"
+        ]
+      }
+    },
+    {
+      "suite": "text",
+      "name": "chat_nonstream_greedy",
+      "status": "PASS",
+      "elapsed_s": 1.219,
+      "detail": "finish=stop",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_zh_fact",
+      "status": "PASS",
+      "elapsed_s": 3.066,
+      "detail": "finish=stop matched=4/4 rep=0.00 (n=8)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_trace",
+      "status": "PASS",
+      "elapsed_s": 2.654,
+      "detail": "finish=stop matched=1/1 rep=0.00 (n=0)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_write",
+      "status": "PASS",
+      "elapsed_s": 3.117,
+      "detail": "finish=stop matched=2/2 rep=0.00 (n=5)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_greedy",
+      "status": "FAIL",
+      "elapsed_s": 97.19,
+      "detail": "stream_greedy reasoning: high 4-gram repetition ratio=0.97 (total_4grams=2607)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 2.442,
+      "detail": "finish=stop tokens=89",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "stop_sequence",
+      "status": "PASS",
+      "elapsed_s": 1.064,
+      "detail": "stop sequence honoured",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "max_tokens",
+      "status": "PASS",
+      "elapsed_s": 0.267,
+      "detail": "finish=length completion_tokens=8",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tools_noop",
+      "status": "FAIL",
+      "elapsed_s": 110.055,
+      "detail": "tools_noop reasoning: high 4-gram repetition ratio=0.97 (total_4grams=2065)",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_stream_greedy",
+      "status": "PASS",
+      "elapsed_s": 3.136,
+      "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 1.45,
+      "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_roundtrip",
+      "status": "PASS",
+      "elapsed_s": 1.679,
+      "detail": "tool result round-trip ok",
+      "metrics": {}
+    },
+    {
+      "suite": "cache",
+      "name": "prefix_reuse",
+      "status": "FAIL",
+      "elapsed_s": 17.971,
+      "detail": "greedy repeat diverged: cold=('We have a user message: \"Reference notes 1798696692. ... End of notes. Question: reply with OK and the reference number.\"\\n\\nSo we need to reply with \"OK 1798696692\". The user says: \"reply with OK and the reference number.\" So we should output \"OK 1798696692\". No other text. Ensure no extra commentary.', 'OK 1798696692') warm=('We have a user message: \"Reference notes 1798696692. ... End of notes. Question: reply with OK and the reference number.\"\\n\\nSo we need to reply with \"OK 1798696692\". The user says: \"reply with OK and the reference number.\" So we should output \"OK 1798696692\". No extra text. Just that.', 'OK 1798696692')",
+      "metrics": {}
+    },
+    {
+      "suite": "cache",
+      "name": "tool_loop_cache",
+      "status": "PASS",
+      "elapsed_s": 20.539,
+      "detail": "turns=3 prompts=[3562, 7074, 10594] cached=[57, 3562, 7074] max_recompute=0.0%",
+      "metrics": {
+        "prompts": [
+          3562,
+          7074,
+          10594
+        ],
+        "cached": [
+          57,
+          3562,
+          7074
+        ],
+        "recomputed": [
+          0,
+          0
+        ],
+        "max_recompute_ratio": 0.0
+      }
+    },
+    {
+      "suite": "vision",
+      "name": "image_color_split",
+      "status": "FAIL",
+      "elapsed_s": 0.002,
+      "detail": "expected 4xx for text-only image request, got HTTP 500",
+      "metrics": {}
+    },
+    {
+      "suite": "draft",
+      "name": "speculative_execution",
+      "status": "PASS",
+      "elapsed_s": 0.0,
+      "detail": "speculative=off verified (0 draft_tokens)",
+      "metrics": {
+        "speculative_mode": "unknown",
+        "draft_tokens": 0,
+        "draft_tokens_accepted": 0
+      }
+    },
+    {
+      "suite": "draft",
+      "name": "concurrent_draft_execution",
+      "status": "SKIP",
+      "elapsed_s": 0.0,
+      "detail": "speculative_mode='unknown' (not active)",
+      "metrics": {}
+    },
+    {
+      "suite": "admin",
+      "name": "memory_and_state",
+      "status": "SKIP",
+      "elapsed_s": 0.001,
+      "detail": "/admin/models not exposed (404)",
+      "metrics": {}
+    }
+  ]
+}

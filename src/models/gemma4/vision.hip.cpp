@@ -626,17 +626,6 @@ std::vector<float> ResizeToPatches16(const core::Image& image,
   return out;
 }
 
-std::uint16_t FloatToHalfBits(float f) {
-  unsigned u;
-  std::memcpy(&u, &f, sizeof u);
-  const int sign = static_cast<int>((u >> 16) & 0x8000u);
-  int exp = static_cast<int>((u >> 23) & 0xFFu) - 127 + 15;
-  const unsigned mant = u & 0x7FFFFFu;
-  if (exp <= 0) return static_cast<std::uint16_t>(sign);
-  if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7C00u);
-  return static_cast<std::uint16_t>(sign | (exp << 10) | (mant >> 13));
-}
-
 }  // namespace
 
 struct Gemma4Vision::Impl {

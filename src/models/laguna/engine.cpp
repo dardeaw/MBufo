@@ -62,27 +62,6 @@ bool Check(hipError_t err, std::string* error_msg, const char* what) {
   return false;
 }
 
-std::uint16_t F32ToF16Bits(float value) noexcept {
-  std::uint32_t bits = 0;
-  std::memcpy(&bits, &value, sizeof(bits));
-  const std::uint32_t sign = (bits >> 16U) & 0x8000U;
-  const std::int32_t exp =
-      static_cast<std::int32_t>((bits >> 23U) & 0xFFU) - 112;
-  const std::uint32_t mantissa = bits & 0x7FFFFFU;
-  if ((bits & 0x7FFFFFFFU) == 0) return static_cast<std::uint16_t>(sign);
-  if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFU);
-  if (exp <= 0) return static_cast<std::uint16_t>(sign);
-  const std::uint32_t half =
-      sign | (static_cast<std::uint32_t>(exp) << 10U) | (mantissa >> 13U);
-  const std::uint32_t round_bit = (mantissa >> 12U) & 1U;
-  const std::uint32_t sticky = mantissa & 0xFFFU;
-  if (round_bit != 0 && (sticky != 0 || (half & 1U) != 0)) {
-    return static_cast<std::uint16_t>(half + 1U);
-  }
-  return static_cast<std::uint16_t>(half);
-}
-
-
 static void DropMappedPages(const void* data, std::size_t bytes) noexcept {
   if (data == nullptr || bytes < 4096) return;
   const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(data);

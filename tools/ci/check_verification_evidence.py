@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from mbufo.quality.verdict import uncovered_failures  # noqa: E402
+from mbufo.quality.verdict import has_no_draft_model, uncovered_failures  # noqa: E402
 
 FIELD_LABELS = (
     "Binary SHA-256",
@@ -109,7 +109,7 @@ def accepted_row(row: dict[str, Any], raw_path: str | None) -> bool:
         and isinstance(results, list) and bool(results)
         and all(isinstance(result, dict) for result in results)
         and bool(row.get("limitations"))
-        and not uncovered_failures(results, row["limitations"])
+        and not uncovered_failures(results, row["limitations"], has_no_draft_model(row))
     )
 
 
@@ -228,7 +228,8 @@ def validate_new_model(
 
     required_suites = entry["suites"]
     # Suites whose only failures are accepted limitations still count as run.
-    open_failures = set(uncovered_failures(results, row.get("limitations")))
+    open_failures = set(uncovered_failures(
+        results, row.get("limitations"), has_no_draft_model(row)))
     passed_suites = {
         result.get("suite") for result in results
         if result.get("status") == "PASS" or not any(

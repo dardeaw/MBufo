@@ -53,25 +53,20 @@ float Fp16ToFloat(std::uint16_t h) {
   return f;
 }
 
-void DequantQ50Row(const BlockQ50* x, float* y, std::size_t k) {
-  const std::size_t nb = k / 32;
-  for (std::size_t i = 0; i < nb; ++i) {
-    const float d = Fp16ToFloat(x[i].d);
+// Q5_0 levels (-16..15) and the block scale both fit a Q8_0 block unchanged, so
+// widening is exact. Requantizing to amax/127 would only add rounding error.
+void WidenQ50Row(const BlockQ50* x, BlockQ80* y, std::size_t k) {
+  for (std::size_t i = 0; i < k / 32; ++i) {
     std::uint32_t qh = 0;
     std::memcpy(&qh, x[i].qh, sizeof(qh));
+    y[i].d = x[i].d;
     for (std::size_t j = 0; j < 16; ++j) {
-      // Bit placement matches llama.cpp inference (qh bit j+12 for the
-      // high half; see dequantize_row_q5_0 / CUDA vecdot).
-      const std::uint8_t xh_0 =
-          static_cast<std::uint8_t>(((qh >> (j + 0)) << 4) & 0x10);
-      const std::uint8_t xh_1 =
-          static_cast<std::uint8_t>(((qh >> (j + 12))) & 0x10);
-      const std::int32_t x0 =
-          (static_cast<std::int32_t>(x[i].qs[j] & 0x0F) | xh_0) - 16;
-      const std::int32_t x1 =
-          (static_cast<std::int32_t>(x[i].qs[j] >> 4) | xh_1) - 16;
-      y[i * 32 + j] = static_cast<float>(x0) * d;
-      y[i * 32 + j + 16] = static_cast<float>(x1) * d;
+      // Bit placement matches dequantize_row_q5_0 (qh bit j, then bit j+16).
+      const std::uint32_t lo = (x[i].qs[j] & 0x0FU) | (((qh >> j) & 1U) << 4);
+      const std::uint32_t hi =
+          (x[i].qs[j] >> 4) | (((qh >> (j + 16)) & 1U) << 4);
+      y[i].qs[j] = static_cast<std::int8_t>(static_cast<int>(lo) - 16);
+      y[i].qs[j + 16] = static_cast<std::int8_t>(static_cast<int>(hi) - 16);
     }
   }
 }
@@ -106,35 +101,6 @@ void DequantQ4KRow(const BlockQ4K* x, float* y, std::size_t k) {
       for (std::size_t l = 0; l < 32; ++l) *out++ = d1 * (q[l] & 0xF) - m1;
       for (std::size_t l = 0; l < 32; ++l) *out++ = d2 * (q[l] >> 4) - m2;
       q += 32;
-    }
-  }
-}
-
-std::uint16_t FloatToFp16(float f) {
-  std::uint32_t bits;
-  std::memcpy(&bits, &f, 4);
-  const std::uint32_t sign = (bits >> 16) & 0x8000;
-  const int exp = static_cast<int>((bits >> 23) & 0xFF) - 112;
-  const std::uint32_t mant = bits & 0x7FFFFF;
-  if (exp <= 0) return static_cast<std::uint16_t>(sign);
-  if (exp >= 31)
-    return static_cast<std::uint16_t>(sign | 0x7BFF);
-  return static_cast<std::uint16_t>(sign | (exp << 10) | (mant >> 13));
-}
-
-void QuantizeQ80Row(const float* x, BlockQ80* y, std::size_t k) {
-  for (std::size_t i = 0; i < k / 32; ++i) {
-    float amax = 0.0F;
-    for (std::size_t j = 0; j < 32; ++j) {
-      const float v = std::fabs(x[i * 32 + j]);
-      if (v > amax) amax = v;
-    }
-    const float d = amax / 127.0F;
-    const float id = d != 0.0F ? 1.0F / d : 0.0F;
-    y[i].d = FloatToFp16(d);
-    for (std::size_t j = 0; j < 32; ++j) {
-      y[i].qs[j] =
-          static_cast<std::int8_t>(std::round(x[i * 32 + j] * id));
     }
   }
 }
@@ -269,20 +235,20 @@ struct Binder {
     for (std::uint64_t r = 0; r < rows; ++r) {
       switch (info->type) {
         case core::GgmlType::kQ5_0:
-          DequantQ50Row(
+          WidenQ50Row(
               reinterpret_cast<const BlockQ50*>(src) + r * (cols / 32),
-              tmp.data(), cols);
+              &dst[r * (cols / 32)], cols);
           break;
         case core::GgmlType::kQ4_K:
           DequantQ4KRow(
               reinterpret_cast<const BlockQ4K*>(src) + r * (cols / 256),
               tmp.data(), cols);
+          mbufo::quant::QuantizeQ8_0(tmp.data(), &dst[r * (cols / 32)], cols);
           break;
         default:
           Fail("unsupported source type for Q8 conversion: " + name);
           return ref;
       }
-      QuantizeQ80Row(tmp.data(), &dst[r * (cols / 32)], cols);
     }
     ref.data = arena->data();
     ref.size_bytes = arena->size();

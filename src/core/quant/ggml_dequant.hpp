@@ -195,6 +195,12 @@ inline constexpr std::int8_t kValuesIq4Nl[16] = {
 // Standard 16-bit float helper
 float Fp16ToFloat(std::uint16_t h) noexcept;
 
+// Float -> f16 bits, round to nearest even, subnormals kept, overflow clamped
+// to the largest finite value. Block scales below 2^-14 are common in real
+// artifacts, so a converter that flushes subnormals zeroes whole blocks: use
+// this one instead of a local copy.
+std::uint16_t FloatToFp16(float v) noexcept;
+
 // Dequantize row of Q4_K to float
 void DequantizeQ4_K(const void* src, float* dst, std::size_t k);
 

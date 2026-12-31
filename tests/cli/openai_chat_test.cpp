@@ -19,6 +19,7 @@
 #include "src/cli/serve/chat_dialect.hpp"
 #include "src/cli/serve/chat_streaming.hpp"
 #include "src/cli/serve/gemma_channels.hpp"
+#include "src/cli/serve/runners/gptoss_chat.hpp"
 #include "src/core/json.hpp"
 #include "src/core/json_constraint.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
@@ -759,6 +760,116 @@ void TestGemmaEmptyThoughtGuard() {
   for (const auto* piece : {"<|channel>", "thought", "\n", "plan", "<channel|>"})
     guard.Observe(piece);
   Expect(!guard.WithholdOpener(), "A used thought is not a loop");
+}
+
+void TestHarmonyToolFraming() {
+  using mbufo::sampling::JsonConstraint;
+  using mbufo::server::HarmonyDialectInstance;
+  using mbufo::server::chat_internal::StreamingTextFilter;
+  using mbufo::tokenization::ChatMessage;
+  using mbufo::tokenization::ChatRole;
+  constexpr auto kFormat = JsonConstraint::ToolFormat::kHarmony;
+  const std::string schema =
+      R"({"type":"object","properties":{"city":{"type":"string"},)"
+      R"("unit":{"type":"string","enum":["C","F"]}},"required":["city","unit"]})";
+  const std::vector<mbufo::tokenization::ChatTool> tools{
+      {"get_weather", "Get the weather for a city", schema, {}}};
+
+  // Byte-for-byte output of the reference chat template.
+  ChatMessage call(ChatRole::kAssistant, "", "", "Look it up.");
+  call.tool_calls.push_back(
+      {"c1", "get_weather", {{"city", "Taipei", true}, {"unit", "C", true}}});
+  ChatMessage result(ChatRole::kTool, "sunny");
+  result.tool_call_id = "c1";
+  std::vector<ChatMessage> messages{
+      {ChatRole::kSystem, "Be brief."}, {ChatRole::kUser, "Hi"}, call, result};
+  const auto render = [&] {
+    return mbufo::server::gptoss_chat::RenderPrompt(messages, tools, "medium",
+                                                    "2026-01-02");
+  };
+  const std::string head =
+      "<|start|>system<|message|>You are ChatGPT, a large language model "
+      "trained by OpenAI.\nKnowledge cutoff: 2024-06\nCurrent date: "
+      "2026-01-02\n\nReasoning: medium\n\n# Valid channels: analysis, "
+      "commentary, final. Channel must be included for every message.\nCalls "
+      "to these tools must go to the commentary channel: "
+      "'functions'.<|end|><|start|>developer<|message|># Instructions\n\nBe "
+      "brief.\n\n# Tools\n\n## functions\n\nnamespace functions {\n\n// Get "
+      "the weather for a city\ntype get_weather = (_: {\ncity: string,\nunit: "
+      "\"C\" | \"F\",\n}) => any;\n\n} // namespace "
+      "functions<|end|><|start|>user<|message|>Hi<|end|>";
+  const std::string thought =
+      "<|start|>assistant<|channel|>analysis<|message|>Look it up.<|end|>";
+  const std::string replay =
+      "<|start|>assistant to=functions.get_weather<|channel|>commentary "
+      "json<|message|>{\"city\":\"Taipei\",\"unit\":\"C\"}<|call|>"
+      "<|start|>functions.get_weather to=assistant<|channel|>commentary"
+      "<|message|>sunny<|end|>";
+  Expect(render() == head + thought + replay + "<|start|>assistant",
+         "Harmony tool prompt matches the reference template");
+  messages.push_back({ChatRole::kAssistant, "Sunny.", "", "Done."});
+  Expect(render() == head + replay +
+                         "<|start|>assistant<|channel|>final<|message|>Sunny."
+                         "<|end|><|start|>assistant",
+         "A final answer retires Harmony reasoning");
+
+  // Every header spelling is allowed by the grammar and read by both parsers.
+  const auto grammar = JsonConstraint::WithTools(
+      nullptr,
+      {{"get_weather", JsonConstraint::ToolParameters(
+                           mbufo::json::parse(schema), false, kFormat)}},
+      false, true, kFormat);
+  const auto& dialect = HarmonyDialectInstance();
+  const auto envelope = dialect.GetReasoningEnvelope();
+  for (const std::string analysis :
+       {"", "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant"}) {
+    for (const std::string header :
+         {"<|channel|>commentary to=functions.get_weather <|constrain|>json",
+          "<|channel|>commentary to=functions.get_weather json",
+          " to=functions.get_weather<|channel|>commentary json",
+          " to=functions.get_weather<|channel|>commentary "
+          "<|constrain|>json"}) {
+      const std::string raw = analysis + header +
+                              "<|message|>{\"city\":\"Taipei\",\"unit\":"
+                              "\"C\"}<|call|>";
+      Expect(Accepts(*grammar, raw), "Harmony call header is allowed: " + raw);
+      mbufo::server::chat_internal::ParsedGeneration parsed;
+      dialect.ParseSpecialGeneration(raw, tools, true, false, false, &parsed);
+      Expect(parsed.tool_calls.size() == 1 &&
+                 parsed.tool_calls[0].name == "get_weather" &&
+                 parsed.tool_calls[0].arguments.size() == 2 &&
+                 parsed.text.empty(),
+             "Harmony call header is parsed: " + raw);
+      std::string text, reasoning;
+      StreamingTextFilter filter(
+          mbufo::server::TextGenerationBackend::InitialOutputState::kAuto,
+          [&](std::string_view piece, bool is_reasoning) {
+            (is_reasoning ? reasoning : text) += piece;
+            return true;
+          },
+          false, false, true, dialect.Markers().openers,
+          dialect.Markers().closers, tools, envelope.opener, envelope.closer);
+      for (const char byte : raw)
+        filter.Push(std::string_view(&byte, 1));
+      filter.Push({}, true);
+      Expect(text.empty() && reasoning == (analysis.empty() ? "" : "Plan."),
+             "Harmony framing never streams as content: " + text);
+    }
+  }
+  // <|return|> is a stop token, admitted only where the grammar is complete.
+  const auto may_stop = [&](std::string_view text) {
+    auto state = grammar->Start();
+    for (const char byte : text)
+      state = grammar->Advance(state, static_cast<unsigned char>(byte));
+    return grammar->Complete(state);
+  };
+  Expect(may_stop("<|channel|>final<|message|>Sunny."),
+         "A Harmony final answer may end the turn");
+  Expect(!may_stop("<|channel|>final") &&
+             !may_stop("<|channel|>commentary<|message|>Checking."),
+         "A Harmony turn cannot stop before its reply");
+  Expect(!Accepts(*grammar, " to=functions.other"),
+         "Undeclared Harmony recipient is masked");
 }
 
 void TestToolParameterCompatibility() {
@@ -7231,6 +7342,7 @@ int main() {
   TestReasoningAnswerSeparator();
   TestConflictingReasoningControlsAreRejected();
   TestToolCallsAreStructured();
+  TestHarmonyToolFraming();
   TestToolParameterCompatibility();
   TestInvalidToolsFailBeforeGeneration();
   TestResponsesToolStrictness();

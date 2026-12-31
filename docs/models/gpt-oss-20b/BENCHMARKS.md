@@ -19,12 +19,11 @@ on the dedicated harmony GPT-OSS engine.
 | Tool matrix T1 auto / T2 forced / T3 multiturn / T4 stream | PASS |
 | CLI multiturn (opencode run, real shell tool) | PASS — `whoami` + `hostname` as two sequential shell calls |
 | Post-tool repetition loop (looptest3 STEP2/STEP3) | PASS |
-| Cold single-shot long-history/table prompt at temp 0 | **Known gap**: can still degenerate inside the final channel (WITHGREET2 shape loops to cap with no terminator emitted). |
+| Live gate and tool ladder | Pass, except greedy repetition that llama.cpp shows too ([details](QUALITY.md)) |
 
 ## Notes
 
-- Grammar: final span accepts `<|end|>` then strictly requires `<|return|>`.
+- Grammar: a final message may end with `<|return|>`, or with `<|end|>` followed by `<|return|>`.
 - Runner stops on final-channel `<|end|>` or a new `<|channel|>` header.
 - Snapshot continuation is not bit-identical to cold sync; mitigated by
   unconditional `RollbackTo(0)` recompute when continuing a restored session.
-- Residual temp-0 degenerate shape above remains open.

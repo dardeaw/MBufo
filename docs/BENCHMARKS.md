@@ -36,7 +36,7 @@ Latest results only. Details of each model are in its card,
 | DeepSeek V4 Flash | `IQ2XXS` | 485 @2K, 280 @128K | 16.3 plain, 18–27 with DSpark | antirez/ds4 `0aaea5a2` | Pass | [Card](models/deepseek-v4-flash/BENCHMARKS.md) |
 | Gemma 4 26B-A4B | `Q4_0`, MTP | — | — | llama.cpp | Pass | [Card](models/gemma-4-26b/BENCHMARKS.md) |
 | Gemma 4 12B | `Q4_K_M`, MTP | — | — | — | Pass | [Card](models/gemma-4-12b/BENCHMARKS.md) |
-| GPT-OSS 20B | — | — | — | — | Tools pass; one greedy case still loops | [Card](models/gpt-oss-20b/BENCHMARKS.md) |
+| GPT-OSS 20B | — | — | — | — | Pass; greedy repetition is a [model limitation](models/gpt-oss-20b/QUALITY.md) | [Card](models/gpt-oss-20b/BENCHMARKS.md) |
 | Laguna XS 2.1 | — | — | — | — | Pass | [Card](models/laguna-xs-2.1/BENCHMARKS.md) |
 | Llama 3.1 8B | — | — | — | — | Pass | [Card](models/llama-3.1-8b/BENCHMARKS.md) |
 | Qwen-Image-2.1 | Image generation | — | — | — | Full run not measured yet | [Card](models/qwen-image-2.1/BENCHMARKS.md) |

@@ -110,6 +110,7 @@ private:
     kLlama4,
     kLaguna,
     kInkling,
+    kO200k,
   };
 
   struct PairHash {

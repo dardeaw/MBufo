@@ -128,7 +128,8 @@ class EvidenceGateTest(unittest.TestCase):
         )
         self.assertTrue(any("needs a reason" in error for error in errors))
 
-    def limited(self, status: str = "FAIL", **override) -> list[str]:
+    def limited(self, status: str = "FAIL", extra=None, environment=None,
+                mode: str = "off", **override) -> list[str]:
         limitation = {
             "suite": "text", "check": "chat", "cause": "model",
             "reference": "llama.cpp 4066b9d40",
@@ -141,7 +142,8 @@ class EvidenceGateTest(unittest.TestCase):
         row["report"] = {"verdict": "failed", "results": [
             {"suite": "text", "name": "chat", "status": status},
             {"suite": "cache", "name": "reuse", "status": "PASS"},
-        ]}
+        ] + ([extra] if extra else []), "speculative_mode": mode}
+        row["environment"] = environment or {}
         row["limitations"] = [limitation]
         entry = new_model_entry()
         files = {
@@ -156,6 +158,35 @@ class EvidenceGateTest(unittest.TestCase):
 
     def test_model_limitation_with_reference_passes(self) -> None:
         self.assertEqual(self.limited(), [])
+
+    def test_missing_draft_model_excuses_only_the_draft_skip(self) -> None:
+        skip = {"suite": "draft", "name": "concurrent_draft_execution", "status": "SKIP"}
+        none = {"draft_model": "none"}
+        change = ["docs/models/new-model/quality.jsonl"]
+        self.assertEqual(self.limited(extra=skip, environment=none), [])
+        self.assertTrue(gate.has_no_draft_model(
+            {"environment": none, "report": {"speculative_mode": "off"}}))
+        row = ledger_row()
+        row.update(verdict="failed", limitations=[{
+            "suite": "text", "check": "chat", "cause": "model",
+            "reference": "llama.cpp 4066b9d40",
+            "evidence": {"path": "evidence/llama.json", "sha256": "c" * 64},
+            "note": "same repetition"}])
+
+        def accepted(extra, environment, mode) -> bool:
+            row["environment"] = environment
+            row["report"] = {"speculative_mode": mode, "results": [
+                {"suite": "text", "name": "chat", "status": "FAIL"}, extra]}
+            return not gate.evaluate_pr(
+                body(verdict="model-limited"), change, {"models": []}, set(),
+                lambda _: json.dumps(row) + "\n")
+
+        self.assertTrue(accepted(skip, none, "off"))
+        self.assertFalse(accepted(skip, {}, "off"))
+        self.assertFalse(accepted(skip, none, "mtp"))
+        self.assertFalse(accepted({**skip, "status": "ERROR"}, none, "off"))
+        self.assertFalse(accepted({**skip, "status": "FAIL"}, none, "off"))
+        self.assertFalse(accepted({**skip, "suite": "vision", "name": "image"}, none, "off"))
 
     def test_error_cannot_be_excused(self) -> None:
         self.assertTrue(self.limited(status="ERROR"))

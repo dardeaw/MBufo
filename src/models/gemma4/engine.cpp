@@ -372,44 +372,6 @@ struct DeviceBuffers {
   return true;
 }
 
-[[nodiscard]] std::uint16_t F32ToF16Bits(float value) noexcept {
-  std::uint32_t bits = 0;
-  static_assert(sizeof(float) == sizeof(bits));
-  std::memcpy(&bits, &value, sizeof(bits));
-  const std::uint32_t sign = (bits >> 16U) & 0x8000U;
-  const std::int32_t exp = static_cast<std::int32_t>((bits >> 23U) & 0xFFU) - 112;
-  const std::uint32_t mantissa = bits & 0x7FFFFFU;
-  if ((bits & 0x7FFFFFFFU) == 0)
-    return static_cast<std::uint16_t>(sign);
-  if (exp >= 31)
-    return static_cast<std::uint16_t>(sign | 0x7BFFU);
-  if (exp <= 0)
-    return static_cast<std::uint16_t>(sign);
-  const std::uint32_t half =
-      sign | (static_cast<std::uint32_t>(exp) << 10U) | (mantissa >> 13U);
-  const std::uint32_t round_bit = (mantissa >> 12U) & 1U;
-  const std::uint32_t sticky = mantissa & 0xFFFU;
-  if (round_bit != 0 && (sticky != 0 || (half & 1U) != 0))
-    return static_cast<std::uint16_t>(half + 1U);
-  return static_cast<std::uint16_t>(half);
-}
-
-[[nodiscard]] float F16BitsToF32(std::uint16_t bits) noexcept {
-  const std::uint32_t sign = (static_cast<std::uint32_t>(bits) >> 15U) & 1U;
-  const std::uint32_t exp = (static_cast<std::uint32_t>(bits) >> 10U) & 0x1FU;
-  const std::uint32_t mantissa = bits & 0x3FFU;
-  if (exp == 0U) {
-    float v = static_cast<float>(mantissa) / 1024.0F * 5.96046448e-08F;
-    return sign != 0U ? -v : v;
-  }
-  std::uint32_t fbits =
-      (sign << 31U) | ((exp + 112U) << 23U) | (mantissa << 13U);
-  float value = 0.0F;
-  static_assert(sizeof(float) == sizeof(fbits));
-  std::memcpy(&value, &fbits, sizeof(value));
-  return value;
-}
-
 // Quantize 32 floats to one GGUF Q8_0 block ({fp16 d, int8 qs[32]}), the
 // same contract as the device DequantQ40ToQ8Kernel output: value = d * qs.
 inline void QuantizeQ80Block(const float* x, std::uint8_t* out) {
@@ -422,8 +384,8 @@ inline void QuantizeQ80Block(const float* x, std::uint8_t* out) {
   std::uint16_t dbits = 0;
   float inv = 0.0F;
   if (amax > 0.0F) {
-    dbits = F32ToF16Bits(amax / 127.0F);
-    const float d = F16BitsToF32(dbits);
+    dbits = mbufo::quant::FloatToFp16(amax / 127.0F);
+    const float d = mbufo::quant::Fp16ToFloat(dbits);
     if (d > 0.0F)
       inv = 1.0F / d;
   }
@@ -614,7 +576,7 @@ inline void QuantizeQ80Block(const float* x, std::uint8_t* out) {
         }
 #pragma omp parallel for schedule(static) if (chunk_elems > 4096)
         for (std::size_t i = 0; i < chunk_elems; ++i)
-          host_f16[i] = F32ToF16Bits(host_f32[i]);
+          host_f16[i] = mbufo::quant::FloatToFp16(host_f32[i]);
         auto* chunk_d = d + done_rows * row_elems;
         if (!Check(hipMemcpy(chunk_d, host_f16,
                              chunk_elems * sizeof(__half),

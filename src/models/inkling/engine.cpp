@@ -388,31 +388,11 @@ inline void DbgRouterDump(std::uint32_t layer, const std::int32_t* dev_ids,
   fflush(stderr);
 }
 
-std::uint16_t F32ToF16Bits(float value) noexcept {
-  std::uint32_t bits = 0;
-  std::memcpy(&bits, &value, sizeof(bits));
-  const std::uint32_t sign = (bits >> 16U) & 0x8000U;
-  const std::int32_t exp =
-      static_cast<std::int32_t>((bits >> 23U) & 0xFFU) - 112;
-  const std::uint32_t mantissa = bits & 0x7FFFFFU;
-  if ((bits & 0x7FFFFFFFU) == 0) return static_cast<std::uint16_t>(sign);
-  if (exp >= 31) return static_cast<std::uint16_t>(sign | 0x7BFFU);
-  if (exp <= 0) return static_cast<std::uint16_t>(sign);
-  const std::uint32_t half =
-      sign | (static_cast<std::uint32_t>(exp) << 10U) | (mantissa >> 13U);
-  const std::uint32_t round_bit = (mantissa >> 12U) & 1U;
-  const std::uint32_t sticky = mantissa & 0xFFFU;
-  if (round_bit != 0 && (sticky != 0 || (half & 1U) != 0)) {
-    return static_cast<std::uint16_t>(half + 1U);
-  }
-  return static_cast<std::uint16_t>(half);
-}
-
 std::uint16_t Bf16ToF16Bits(std::uint16_t b) noexcept {
   std::uint32_t f32 = static_cast<std::uint32_t>(b) << 16U;
   float f = 0.0F;
   std::memcpy(&f, &f32, sizeof(f));
-  return F32ToF16Bits(f);
+  return ::mbufo::quant::FloatToFp16(f);
 }
 
 void DropMappedPages(const void* data, std::size_t bytes) noexcept {
@@ -503,7 +483,7 @@ bool ConvertTensorToF16(TensorRef& t, const TensorRef* scale_or_null,
     }
   } else if (t.type == core::GgmlType::kF32) {
     const auto* src = static_cast<const float*>(t.data);
-    for (std::size_t i = 0; i < elems; ++i) buf[i] = F32ToF16Bits(src[i]);
+    for (std::size_t i = 0; i < elems; ++i) buf[i] = ::mbufo::quant::FloatToFp16(src[i]);
   } else if (t.type == core::GgmlType::kBF16) {
     const auto* src = static_cast<const std::uint16_t*>(t.data);
     for (std::size_t i = 0; i < elems; ++i) buf[i] = Bf16ToF16Bits(src[i]);
@@ -533,10 +513,10 @@ bool ConvertTensorToF16(TensorRef& t, const TensorRef* scale_or_null,
       const auto* blk = static_cast<const std::uint8_t*>(t.data) +
                         (done / 32) * kQ8BlockBytes;
       ::mbufo::quant::DequantizeQ8_0(blk, tmp.data(), n);
-      for (std::size_t i = 0; i < n; ++i) buf[done + i] = F32ToF16Bits(tmp[i]);
+      for (std::size_t i = 0; i < n; ++i) buf[done + i] = ::mbufo::quant::FloatToFp16(tmp[i]);
       done += n;
     }
-    for (; done < elems; ++done) buf[done] = F32ToF16Bits(0.0F);
+    for (; done < elems; ++done) buf[done] = ::mbufo::quant::FloatToFp16(0.0F);
   } else if (t.type == core::GgmlType::kQ4_K ||
              t.type == core::GgmlType::kQ5_K ||
              t.type == core::GgmlType::kQ6_K) {
