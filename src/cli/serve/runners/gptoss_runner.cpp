@@ -151,7 +151,7 @@ std::string GptOssCurrentDate() {
 // emitting any call when many tools are listed.
 std::string GptOssToolDefs(std::span<const tokenization::ChatTool> tools) {
   std::string out =
-      "# Tools\n\nWhen you need a tool, send a message on the commentary channel addressed to that function (recipient functions.<tool_name>), constrained to JSON containing only the arguments object, and end the message with the call token. You must call the tool now; do not merely describe it.\n"
+      "# Tools\n\nWhen you need a tool, send a message on the commentary channel addressed to that function (recipient functions.<tool_name>), constrained to JSON containing only the arguments object, and end the message with the call token.\n"
       "Available functions:\n";
   for (const auto& tool : tools) {
     out += "- " + tool.name + ": " + tool.description + "\n  Parameters: ";

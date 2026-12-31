@@ -682,8 +682,11 @@ if (MBUFO_ENABLE_NPU)
     set(MBUFO_ENABLE_NPU OFF)
   endif()
   if (MBUFO_ENABLE_NPU)
-  add_library(mbufo_npu STATIC src/core/compute/npu/npu_device_hrx.cpp
-    src/core/compute/npu/npu_slice_prefill.cpp)
+  add_library(mbufo_npu STATIC src/core/compute/npu/npu_device_hrx.cpp)
+  # npu_slice_prefill.cpp needs the HIP headers; only HIP engines call it.
+  if (ENGINE_ENABLE_HIP)
+    target_sources(mbufo_npu PRIVATE src/core/compute/npu/npu_slice_prefill.cpp)
+  endif()
   target_include_directories(mbufo_npu PUBLIC
     ${MBUFO_NPU_INCLUDE_DIR} ${MBUFO_NPU_HRX_INCLUDE_DIR}
     ${MBUFO_NPU_HRX_INCLUDE_DIR}/hrx ${CMAKE_SOURCE_DIR})
@@ -750,7 +753,8 @@ int main() {
   # there). Enabled only when the XRT SDK headers+lib are present.
   set(MBUFO_XRT_DIR "C:/xrt/xrt_sdk/xrt" CACHE PATH
     "XRT SDK root holding include/xrt and lib/xrt_coreutil.lib")
-  if (WIN32 AND EXISTS "${MBUFO_XRT_DIR}/include/xrt/xrt_bo.h"
+  # The XRT SDK headers do not compile with MinGW.
+  if (WIN32 AND NOT MINGW AND EXISTS "${MBUFO_XRT_DIR}/include/xrt/xrt_bo.h"
       AND EXISTS "${MBUFO_XRT_DIR}/lib/xrt_coreutil.lib")
     set(MBUFO_NPU_MIKE_XRT ON)
   else()
@@ -819,6 +823,9 @@ int main() {
     src/core/compute/npu/npu_device_gemm.cpp
     src/core/compute/npu/npu_graph_models.cpp)
   endif()  # MBUFO_ENABLE_NPU after SDK-missing fallback
+  if (NOT MBUFO_ENABLE_NPU AND TARGET mbufo_core_gemm)
+    target_sources(mbufo_core_gemm PRIVATE src/core/compute/npu/npu_slice_stub.cpp)
+  endif()
 endif()
 
 add_library(mbufo_llm_cli STATIC
@@ -1025,10 +1032,13 @@ add_custom_command(TARGET mbufo POST_BUILD
     "${CMAKE_CURRENT_SOURCE_DIR}/model_mapping.json" $<TARGET_FILE_DIR:mbufo>
   COMMENT "mbufo: staging model_mapping.json beside exe")
 
-add_custom_target(mbufo-server ALL
-  COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:mbufo> ${CMAKE_CURRENT_BINARY_DIR}/mbufo-server
-  DEPENDS mbufo
-)
+# Symlinks need Developer Mode or elevation on Windows.
+if (NOT WIN32)
+  add_custom_target(mbufo-server ALL
+    COMMAND ${CMAKE_COMMAND} -E create_symlink $<TARGET_FILE_NAME:mbufo> ${CMAKE_CURRENT_BINARY_DIR}/mbufo-server
+    DEPENDS mbufo
+  )
+endif()
 if (BUILD_TESTING OR MBUFO_BUILD_TOOLS)
   add_library(mbufo_kernel_bench_support STATIC
     src/cli/bench/kernel_bench.cpp)

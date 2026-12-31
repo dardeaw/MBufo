@@ -651,7 +651,9 @@ bool Session::Init(std::string* error_msg) {
       !alloc(&d_exp_weights_, slots, "d_exp_weights") ||
       !alloc(&d_act_scratch_, routed_compact_rows_ * cfg.expert_ffn_size, "d_act_scratch") ||
       !alloc(&d_down_e_, slots * h, "d_down_e") ||
-      !alloc(&d_x16_, kMaxChunk * std::max(h, q_dim), "d_x16") ||
+      // Also holds the F16 copy of each GEMM input, up to the FFN width
+      // (ffn_down of the dense layers).
+      !alloc(&d_x16_, kMaxChunk * std::max({h, q_dim, max_ff}), "d_x16") ||
       !alloc(&d_routed_act16_, routed_compact_rows_ * cfg.expert_ffn_size, "d_routed_act16") ||
       !alloc(&d_exp_counts_, cfg.expert_count, "d_exp_counts") ||
       !alloc(&d_pad_bounds_, cfg.expert_count + 1, "d_pad_bounds") ||

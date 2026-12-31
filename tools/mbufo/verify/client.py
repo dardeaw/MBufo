@@ -147,7 +147,7 @@ def assemble_stream(frames: list[Any]) -> StreamResult:
 class LiveClient:
     """Thin urllib client for a running MBufo server."""
 
-    def __init__(self, base_url: str, timeout: int = 180) -> None:
+    def __init__(self, base_url: str, timeout: int = 900) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 

@@ -60,6 +60,16 @@ struct Format {
   }
 }
 
+/// Some converters pad matrices to rank 4; trailing unit dimensions carry no
+/// layout information, so rank checks ignore them.
+std::size_t Rank(const std::vector<std::uint64_t>& dimensions) {
+  std::size_t rank = dimensions.size();
+  while (rank > 2 && dimensions[rank - 1] == 1) {
+    --rank;
+  }
+  return rank;
+}
+
 struct Binder {
   const core::GgufReader& reader;
   std::string* error;
@@ -89,7 +99,7 @@ struct Binder {
     const std::uint64_t got_rows = d.size() > 1 ? d[1] : 1;
     const std::uint64_t got_experts = d.size() > 2 ? d[2] : 1;
     if (got_cols != cols || got_rows != rows || got_experts != experts ||
-        d.size() > 3) {
+        Rank(d) > 3) {
       Fail("tensor " + name + " has shape [" + std::to_string(got_cols) + ", " +
            std::to_string(got_rows) + ", " + std::to_string(got_experts) +
            "], expected [" + std::to_string(cols) + ", " +
@@ -351,7 +361,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   {
     // The vocabulary is the embedding row count; no metadata key carries it.
     const auto* info = reader.FindTensor("token_embd.weight");
-    if (info == nullptr || info->dimensions.size() != 2) {
+    if (info == nullptr || Rank(info->dimensions) != 2) {
       b.Fail("missing token_embd.weight");
       return std::nullopt;
     }
@@ -369,7 +379,7 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
     // The converter may pad the table beyond the hashed range, so take the
     // row count from the file and only check that it covers every head.
     const auto* info = reader.FindTensor("per_layer_token_embd.weight");
-    const std::uint64_t rows = info != nullptr && info->dimensions.size() == 2
+    const std::uint64_t rows = info != nullptr && Rank(info->dimensions) == 2
                                    ? info->dimensions[1]
                                    : 0;
     if (rows < c.ple_rows) {

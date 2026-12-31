@@ -3,6 +3,48 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.8 (2026-12-31) - Windows presets build and start again
+
+Patch release since v1.9.7. v1.9.7 does not build with the `windows-npu` preset, and the MinGW build aborts at startup under a non-ASCII profile directory (#38).
+
+- **Build**: `npu_slice_prefill.cpp` is compiled only with HIP; the XRT backend is off under MinGW; `main.cpp` declares the Windows version that `SetProcessInformation` needs; the `mbufo-server` symlink is no longer created on Windows.
+- **Startup**: MinGW builds use a UTF-8 process code page, so a profile path such as a Chinese user name no longer fails with `Illegal byte sequence`.
+
+## v1.9.7 (2026-12-31) - Neutrino-2 GPU+NPU fusion, model gate fixes, and self-update from a plain clone
+
+Patch release since v1.9.6. Adds GPU and NPU fusion prefill for Neutrino-2
+(#36), fixes model gate failures found while filling in the quality cards
+(#35), and makes the admin "Update" button work from a plain clone (#34).
+
+### Neutrino-2 fusion (#36)
+
+- **Fusion prefill** on the `inkling` engine: a prefill group is two chunks, and the NPU computes one chunk's experts while the GPU computes the other chunk's attention. The load dialog offers GPU, NPU or fusion with an itemised memory estimate.
+- **Draft KV ring**: the Eagle3 draft KV holds the rows it reads instead of the full context; a contract rule and audit check cover draft KV storage.
+- **Attention**: the biased flash-attention path fetches the next KV tile while computing the current one.
+- Fusion needs XRT and NPU kernel files that are not in this repository. Its performance numbers come from a Krackan Point laptop, not Strix Halo.
+
+### Model gate fixes and quality cards (#35)
+
+- **Loading and serving**: Gemma 4 honours `tokenizer.ggml.suppress_tokens`; Laguna sizes its prefill scratch for the largest feed-forward width; Qwen4 loading ignores trailing unit dimensions in tensor shapes.
+- **Tool prompts**: the appended "call the tool now" instructions are removed from the Harmony and Atem paths, and Glimmer v1.5 tool schemas use spaced JSON.
+- **Verification**: budget exhaustion is judged separately (default 4096 tokens, 900 s), the quality contract can record a model limitation, and a reference parity tool and method document (`docs/QUALITY_METHOD.md`) are added.
+- **Qwen4 35B**: the model card moves to the Unsloth Dynamic v3.5 weights, with a llama.cpp comparison. UD-Q4_K_XL repeats itself in the concurrent-draft check; llama.cpp loops from the same text.
+- **Build**: the `release` preset (no NPU backend) links again after #36.
+
+### Self-update (#34)
+
+- The update script fetches by URL, takes the newest `vX.Y.Z` tag on `main`, never replaces a diverged checkout with an older or equal release, and leaves a server that systemd does not run alive. Existing installs need one manual update (`git pull origin main`, rebuild, restart).
+
+### Verification
+
+- On the final build: Qwen4 35B full live gate PASS and tool ladder 12/12; Inkling 2 Mini (two weight files) live gate PASS, tool ladder 8/12. The four failing cases call a different tool than asked, and the pre-merge binary does the same.
+- Flash-Next and the other GPU models were not re-run after #36 was merged.
+
+### Known issues
+
+- Muse Glimmer 1.5 can return HTTP 500 (`logit distribution contains no finite values`) in the tool ladder.
+- GPT-OSS 20B fails three live gate cases (repetition and cached-prefix number formatting).
+
 ## v1.9.6 (2026-12-29) - Shared Q1 speculative planning, GPU DFlash2 Top16 selection, and Inkling Q6_K fixes
 
 Patch release since v1.9.5. Adds shared Q1 draft planning with measured

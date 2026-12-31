@@ -105,6 +105,9 @@ private:
   std::shared_ptr<core::GgufReader> reader_;
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
+  // tokenizer.ggml.suppress_tokens: never sampled (12B lists <image|> and
+  // <audio|>, which otherwise appear mid-reply).
+  std::vector<std::uint32_t> suppressed_tokens_;
   // Caller-owned arena for Session::DecodeBatch unified launches (§4.2:
   // allocated on first use, freed in ~Model).
   mutable void* mixed_scratch_{nullptr};

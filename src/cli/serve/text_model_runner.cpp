@@ -246,12 +246,6 @@ std::optional<ChatRequest> ConstrainChatRequest(
           "<tool_call>{\"name\":\"function_name\",\"arguments\":{...}}</"
           "tool_call>. "
           "Tool arguments must follow the chosen function's schema.";
-    // NOTE: describe the harmony form in prose only. Literal special
-    // tokens in the prompt example make GPT-OSS loop on the channel
-    // header instead of emitting the call.
-    if (format == sampling::JsonConstraint::ToolFormat::kHarmony)
-      instruction +=
-          "\nIf a tool is needed, send a message on the commentary channel addressed to that function (recipient functions.<tool_name>), constrained to JSON containing only the arguments object, and end the message with the call token. You must call the tool now; do not merely describe it.";
     if (format == sampling::JsonConstraint::ToolFormat::kGemma)
       instruction +=
           "\nIf a tool is needed, respond using the Gemma tool-call form "
@@ -259,14 +253,8 @@ std::optional<ChatRequest> ConstrainChatRequest(
           "call|>. "
           "Tool arguments must follow the chosen function's schema; do not "
           "wrap the call in anything else.";
-    if (format == sampling::JsonConstraint::ToolFormat::kAtem)
-      instruction +=
-          "\nIf a tool is needed, respond using the ATEM tool-call form "
-          "<atem:function_calls><atem:invoke name=\"function_name\">"
-          "<atem:parameter name=\"arg1\">value1</atem:parameter>..."
-          "</atem:invoke></atem:function_calls>. "
-          "Tool arguments must follow the chosen function's schema; do not "
-          "wrap the call in anything else.";
+    // ATEM and harmony add nothing: their prompts already declare the call
+    // form, and a second instruction made Muse emit each call twice.
     // kLlama elicitation lives in the renderer (canonical tool block
     // in the first user message); no extra system instruction.
     if (request.response_format)

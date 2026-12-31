@@ -1,0 +1,43 @@
+{
+  "method": "MBufo's output up to the point where it repeats 'NT', plus k repetitions, fed as token ids to llama.cpp, then 300 greedy tokens. Loop: the last 200 characters are only the repetition.",
+  "reference": "llama.cpp 4066b9d40",
+  "revision": "e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda",
+  "loops_after_repetitions": {
+    "UD-Q4_K_XL": {
+      "tested": [
+        0,
+        2,
+        4,
+        6,
+        10,
+        15,
+        25,
+        50,
+        200
+      ],
+      "looped": [
+        25,
+        50
+      ]
+    },
+    "UD-Q4_K_M": {
+      "tested": [
+        0,
+        2,
+        4,
+        6,
+        10,
+        15,
+        25,
+        50,
+        200
+      ],
+      "looped": [
+        10,
+        25,
+        50,
+        200
+      ]
+    }
+  }
+}
