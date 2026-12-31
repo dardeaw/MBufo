@@ -99,9 +99,17 @@ public:
     std::array<std::vector<std::uint16_t>, 5> k_ctx;
     std::array<std::vector<std::uint16_t>, 5> v_ctx;
     std::vector<float> markov_ctx;
+    // Eagle3: recurrent states of the last captured rows and their positions.
+    std::vector<float> eagle_states;
+    std::uint32_t eagle_base{0};
+    std::uint32_t eagle_count{0};
+    // Range of positions with valid context.
+    std::uint32_t ctx_first{0};
+    std::uint32_t ctx_valid{0};
 
     [[nodiscard]] std::size_t PayloadBytes() const noexcept {
-      std::size_t total = markov_ctx.size() * sizeof(float);
+      std::size_t total =
+          (markov_ctx.size() + eagle_states.size()) * sizeof(float);
       for (std::size_t i = 0; i < k_ctx.size(); ++i) {
         total += (k_ctx[i].size() + v_ctx[i].size()) * sizeof(std::uint16_t);
       }

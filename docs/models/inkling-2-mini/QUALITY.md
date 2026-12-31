@@ -54,11 +54,22 @@ gates, MoE, router ids/weights/logits, post-convs).
    continued from a cached prompt, the last two layers still held an earlier
    prompt, so drafts, round sizes and sometimes the greedy text changed.
    Snapshots now keep every layer.
+10. **Eagle3 recurrent state missing from cache snapshots** (`dspark.hip`):
+    a session continuing from a cached prompt drafted its first round from
+    another prompt's state. Seen with raw completions, where the first round
+    drafts at once: acceptance fell from 8/34 to 0/8 and the greedy text
+    changed. Snapshots now carry the state; four prompts repeated three times
+    return the same text.
+11. **Eagle3 planned with DFlash2's costs** (`engine.cpp`): fix 8 fitted its
+    fixed costs with DFlash2, but an Eagle3 drafting step takes about twice as
+    long. With several sessions Eagle3 then drafted too little (gate
+    `concurrent_draft_execution`: 150 drafts, 161 needed). It now has its own
+    fixed costs.
 
-With both fixes, repeats of a greedy request return the same tokens and the
-same token log-probabilities: five repeats while a second server competed for
-the GPU, and three repeats (one cold, two cached) of five prompts across two
-sessions.
+With fixes 8 and 9 and the DFlash2 draft, repeats of a greedy request return
+the same tokens and the same token log-probabilities: five repeats while a
+second server competed for the GPU, and three repeats (one cold, two cached)
+of five prompts across two sessions.
 
 ## KV cache modes
 

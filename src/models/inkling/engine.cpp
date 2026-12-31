@@ -5352,6 +5352,14 @@ double JointPassMs(std::size_t rows) {
 double JointDraftMs(std::size_t lanes) {
   return lanes == 0 ? 0.0 : 3.9 + 1.5 * static_cast<double>(lanes);
 }
+// Eagle3 pays more per drafting step, so it needs longer drafts to break even.
+// Chosen by decode speed with 1, 2 and 4 sessions.
+double EaglePassMs(std::size_t rows) {
+  return 30.0 + 4.0 * static_cast<double>(rows);
+}
+double EagleDraftMs(std::size_t lanes) {
+  return lanes == 0 ? 0.0 : 15.0 + 0.5 * static_cast<double>(lanes);
+}
 // Acceptance measured against the selector's confidence.
 double ExpectedAccept(float confidence) {
   const double c = confidence;
@@ -5363,15 +5371,15 @@ double ExpectedAccept(float confidence) {
 }
 }  // namespace
 
-void Session::PlanJointDrafts(std::span<const DraftChain> chains,
+void Session::PlanJointDrafts(bool eagle, std::span<const DraftChain> chains,
                               std::span<const std::uint32_t> limits,
                               std::size_t drafted,
                               std::span<std::uint32_t> drafts) {
   const std::size_t n = chains.size();
   std::ranges::fill(drafts, 0U);
   const auto keep = speculative::PlanDraftsWithDraftCost(
-      chains, limits, drafted, DsparkBatch::kMaxRows, JointPassMs,
-      JointDraftMs);
+      chains, limits, drafted, DsparkBatch::kMaxRows,
+      eagle ? EaglePassMs : JointPassMs, eagle ? EagleDraftMs : JointDraftMs);
   for (std::size_t i = 0; i < n; ++i)
     drafts[i] = static_cast<std::uint32_t>(keep[i]);
 }
@@ -5451,8 +5459,9 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
   std::array<DraftChain, kMaxJointRounds> predicted{};
   for (std::size_t i = 0; i < n; ++i)
     rounds[i].session->joint_accept_.FillReach(chains[i]);
-  PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n), 0,
-                  std::span(lengths).first(n));
+  const bool eagle = model.dspark_->kind() == DsparkModel::Kind::kEagle3;
+  PlanJointDrafts(eagle, std::span(chains).first(n), std::span(limits).first(n),
+                  0, std::span(lengths).first(n));
   std::array<bool, kMaxJointRounds> probed{};
   for (std::size_t i = 0; i < n; ++i) {
     Session& s = *rounds[i].session;
@@ -5523,8 +5532,9 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
         rounds[i].session->joint_accept_.FillReach(chains[i]);
       }
     }
-    PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n),
-                    drafting, std::span(lengths).first(n));
+    PlanJointDrafts(eagle, std::span(chains).first(n),
+                    std::span(limits).first(n), drafting,
+                    std::span(lengths).first(n));
     for (std::size_t i = 0; i < n; ++i) {
       if (limits[i] == 0)
         continue;

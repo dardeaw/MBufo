@@ -642,8 +642,8 @@ private:
   void UpdateDraftStats(std::uint32_t n_draft, std::uint32_t accepted);
   // Verify lengths with the most expected tokens per unit of time. `limits`
   // holds each lane's cap. `drafted` lanes already paid for their proposals;
-  // 0 charges each chosen lane for drafting.
-  static void PlanJointDrafts(std::span<const DraftChain> chains,
+  // 0 charges each chosen lane for drafting. `eagle` selects Eagle3's costs.
+  static void PlanJointDrafts(bool eagle, std::span<const DraftChain> chains,
                               std::span<const std::uint32_t> limits,
                               std::size_t drafted,
                               std::span<std::uint32_t> drafts);

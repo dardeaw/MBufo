@@ -48,7 +48,8 @@ server automatically prefers the Eagle3 draft beside the model
 high concurrency), then falls back to `Inkling-2-Mini-DFlash2-Q4_K_M.gguf`
 (DFlash2, served through the dspark backend by draft kind, default 7 draft
 tokens), and finally to `dspark-*.gguf`. Target
-verifies every token, so output is unaffected either way. Measured
+verifies every token. Greedy output is repeatable with a draft, but can differ
+from output without one (see [Quality](QUALITY.md)). Measured
 acceptance/speed is in [Benchmarks](BENCHMARKS.md).
 
 Pass a draft explicitly when it lives elsewhere:
