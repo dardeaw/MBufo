@@ -28,6 +28,7 @@ Non-Nix builds must retain the notices of the versions they actually distribute.
 | libwebp | Linked; WebP decoding | `BSD-3-Clause` | 1.6.0; flake.lock | [webmproject/libwebp](https://chromium.googlesource.com/webm/libwebp) |
 | FFmpeg | Separate ffmpeg/ffprobe executables for media | `GPL-3.0-or-later` (Nix build with GPL/version3 components) | 8.1.2; flake.lock | [FFmpeg](https://github.com/FFmpeg/FFmpeg) |
 | GNU C/C++/OpenMP runtimes | System runtime libraries; no Gufo source import | `LGPL-2.1-or-later AND (GPL-3.0-or-later WITH GCC-exception-3.1)` | glibc/GCC packages in flake.lock | [GNU](https://www.gnu.org/software/) |
+| LLVM OpenMP runtime | `libomp.dll` in the Windows GPU zip | `Apache-2.0 WITH LLVM-exception` | 23.1.7 (conda-forge) | [llvm-project](https://github.com/llvm/llvm-project) |
 | llama.cpp / ggml | Adapted quantization, attention and model-private HIP kernels | `MIT` | `5c0e9468378eba6bf3cc1989ff5d62fbbe4d9e3a`; attention `e9fa0781f1c25fc4fe8c86be1edc6970661ad6f0` | [llama.cpp](https://github.com/ggml-org/llama.cpp) |
 | mikealanni/gufo | Adapted Flash-Next GDN row reuse and SSM stride optimization | `MIT` | `f450218743bcaf77e3e1f8fab78f4cd4e4aafae3` | [gufo fork](https://github.com/mikealanni/gufo/tree/f450218743bcaf77e3e1f8fab78f4cd4e4aafae3) |
 | mikealanni/gufo | Adapted XRT backend (`src/core/compute/npu/mike`) | `MIT` | `7dc7d314c91853601ac8e8d6eeca005232d5c82e` | [gufo fork](https://github.com/mikealanni/gufo/tree/7dc7d314c91853601ac8e8d6eeca005232d5c82e) |

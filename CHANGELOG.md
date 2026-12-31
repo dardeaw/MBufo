@@ -9,6 +9,10 @@ Patch release since v1.9.7. v1.9.7 does not build with the `windows-npu` preset,
 
 - **Build**: `npu_slice_prefill.cpp` is compiled only with HIP; the XRT backend is off under MinGW; `main.cpp` declares the Windows version that `SetProcessInformation` needs; the `mbufo-server` symlink is no longer created on Windows.
 - **Startup**: MinGW builds use a UTF-8 process code page, so a profile path such as a Chinese user name no longer fails with `Illegal byte sequence`.
+- **GPUs**: gfx1150, gfx1151, gfx1152 and gfx1153 take the same code path. Kernel guards, load checks and `diagnose` no longer accept gfx1151 only; MiniMax H3 uses its recorded rocBLAS solutions on gfx1151 and rocBLAS's own choice elsewhere. An audit rule rejects new single-chip checks.
+- **Windows GPU zip**: one package for all four GPUs, with their rocBLAS and hipBLASLt files and the OpenMP runtime. Only gfx1152 has been run on Windows.
+- **Diagnostics**: `mbufo diagnose` shows the GPU on Windows.
+- **Fusion**: a model's fusion spec is checked when it loads; the contract is in `docs/NEW_ENGINE_GUIDE.md`.
 
 ## v1.9.7 (2026-12-31) - Neutrino-2 GPU+NPU fusion, model gate fixes, and self-update from a plain clone
 
