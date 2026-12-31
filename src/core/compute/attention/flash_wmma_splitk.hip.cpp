@@ -10,6 +10,10 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
+
+#include "src/core/hip/managed_alloc.hpp"
 
 namespace mbufo::core::compute::flash_wmma_gqa {
 namespace {
@@ -275,8 +279,37 @@ __global__ __launch_bounds__(128) void FlashWmmaMergeKernel(const float* __restr
   }
 }
 
-}  // namespace
+// Partial results of the split kernel, one arena per stream. Launches on a
+// stream run in order, so consecutive layers can share it. hipMallocAsync is
+// not used: on this ROCm a block reused right after hipFreeAsync can race with
+// kernels in flight (qfn_ggml_stubs.hip.cpp has the same rule).
+struct PartialsArena {
+  float* data = nullptr;
+  std::size_t bytes = 0;
+};
+std::mutex g_partials_mutex;
 
+// Requires g_partials_mutex, held until both kernels are launched.
+float* ReservePartials(hipStream_t stream, std::size_t bytes) {
+  static auto& arenas = *new std::unordered_map<hipStream_t, PartialsArena>();
+  PartialsArena& arena = arenas[stream];
+  if (bytes <= arena.bytes)
+    return arena.data;
+  if (arena.data != nullptr) {
+    if (hipStreamSynchronize(stream) != hipSuccess)
+      return nullptr;
+    (void)hipFree(arena.data);
+    arena = {};
+  }
+  if (mbufo::hip::AllocateDevice(&arena.data, bytes) != hipSuccess) {
+    arena = {};
+    return nullptr;
+  }
+  arena.bytes = bytes;
+  return arena.data;
+}
+
+}  // namespace
 
 bool LaunchFlashWmmaSplitKV(const float* q, const __half* k, const __half* v,
                             const float* sinks, float* out,
@@ -286,14 +319,14 @@ bool LaunchFlashWmmaSplitKV(const float* q, const __half* k, const __half* v,
                             float scale, hipStream_t stream, std::uint32_t qb,
                             std::uint32_t splits) {
   if (splits <= 1 || q == nullptr || k == nullptr || v == nullptr ||
-      out == nullptr || n_tokens == 0 || qb == 0)
+      out == nullptr || n_tokens == 0 || qb == 0 ||
+      (head_dim != 128 && head_dim != 64) || stream == hipStreamPerThread)
     return false;
   const std::size_t per_split =
       static_cast<std::size_t>(n_tokens) * heads * (head_dim + 2u) * sizeof(float);
-  float* partials = nullptr;
-  if (hipMallocAsync(reinterpret_cast<void**>(&partials), per_split * splits,
-                     stream) != hipSuccess)
-    return false;
+  const std::lock_guard lock(g_partials_mutex);
+  float* partials = ReservePartials(stream, per_split * splits);
+  if (partials == nullptr) return false;
   const std::uint32_t kv_len = start_pos + n_tokens;
   const std::uint32_t tiles_total = (kv_len + kKeys - 1u) / kKeys;
   const std::uint32_t tiles_per_split = (tiles_total + splits - 1u) / splits;
@@ -316,7 +349,7 @@ bool LaunchFlashWmmaSplitKV(const float* q, const __half* k, const __half* v,
         hipLaunchKernelGGL((FlashWmmaSplitKKernel<128u, 2u, 2u>), grid, dim3(32 * 2 * 2), 0, stream, q, k, v, sinks, out,
                            start_pos, n_tokens, heads, kv_heads, window, scale, partials, tiles_per_split);
     }
-  } else if (head_dim == 64) {
+  } else {
     if (qpg % 4 == 0) {
       const dim3 grid((n_tokens + kRows * qb - 1) / (kRows * qb), heads / 4, splits);
       if (qb == 4)
@@ -334,9 +367,6 @@ bool LaunchFlashWmmaSplitKV(const float* q, const __half* k, const __half* v,
         hipLaunchKernelGGL((FlashWmmaSplitKKernel<64u, 2u, 2u>), grid, dim3(32 * 2 * 2), 0, stream, q, k, v, sinks, out,
                            start_pos, n_tokens, heads, kv_heads, window, scale, partials, tiles_per_split);
     }
-  } else {
-    (void)hipFreeAsync(partials, stream);
-    return false;
   }
   if (head_dim == 128)
     hipLaunchKernelGGL((FlashWmmaMergeKernel<128u>), dim3(n_tokens * heads),
@@ -344,7 +374,6 @@ bool LaunchFlashWmmaSplitKV(const float* q, const __half* k, const __half* v,
   else
     hipLaunchKernelGGL((FlashWmmaMergeKernel<64u>), dim3(n_tokens * heads),
                        dim3(128), 0, stream, partials, out, n_tokens * heads, splits);
-  (void)hipFreeAsync(partials, stream);
   return true;
 }
 

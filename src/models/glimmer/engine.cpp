@@ -967,8 +967,10 @@ void Session::ForwardLayerAttn(Session& s, std::uint32_t il, std::uint32_t n,
         core::compute::flash_wmma_gqa::IsFlashWmmaSupported(c.num_heads, c.num_kv_heads, d)) {
       const std::uint32_t kvd = c.num_kv_heads * d;
       const std::uint32_t kv_len = start_pos + n;
+      // The kernel loads whole 64-key tiles, so fill the first one completely:
+      // a masked stale NaN still turns the row into NaN (0 * NaN).
       std::uint32_t lo = 0;
-      if (window != 0 && start_pos + 1 > window) lo = (start_pos + 1 - window) & ~3u;
+      if (window != 0 && start_pos + 1 > window) lo = (start_pos + 1 - window) & ~63u;
       if (core::compute::blocked_kv::DequantizeKvRows(
               impl.buffers.kv_bk[il] + static_cast<std::size_t>(lo) * impl.buffers.kv_row_bytes_k[il],
               impl.buffers.stage_k + static_cast<std::size_t>(lo) * kvd,
