@@ -1,0 +1,229 @@
+{
+  "url": "http://127.0.0.1:8749",
+  "model": "glimmer",
+  "status": "passed",
+  "verdict": "passed",
+  "passed": true,
+  "budget": {
+    "max_tokens": 4096,
+    "timeout_s": 900
+  },
+  "speculative_mode": "dflash2",
+  "supports_images": true,
+  "draft_tokens": 19670,
+  "draft_tokens_accepted": 5540,
+  "results": [
+    {
+      "suite": "discovery",
+      "name": "health_and_metadata",
+      "status": "PASS",
+      "elapsed_s": 0.451,
+      "detail": "ctx=32768 kv=q8 spec=dflash2 modalities=['text', 'image']",
+      "metrics": {
+        "context_length": 32768,
+        "kv_cache_quant": "q8",
+        "speculative_mode": "dflash2",
+        "input_modalities": [
+          "text",
+          "image"
+        ]
+      }
+    },
+    {
+      "suite": "text",
+      "name": "chat_nonstream_greedy",
+      "status": "PASS",
+      "elapsed_s": 2.457,
+      "detail": "finish=stop",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_zh_fact",
+      "status": "PASS",
+      "elapsed_s": 10.1,
+      "detail": "finish=stop matched=4/4 rep=0.00 (n=8)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_trace",
+      "status": "PASS",
+      "elapsed_s": 5.487,
+      "detail": "finish=stop matched=1/1 rep=0.00 (n=0)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_write",
+      "status": "PASS",
+      "elapsed_s": 9.821,
+      "detail": "finish=stop matched=2/2 rep=0.00 (n=5)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_greedy",
+      "status": "PASS",
+      "elapsed_s": 12.802,
+      "detail": "finish=stop tokens=438",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 10.315,
+      "detail": "finish=stop tokens=328",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "stop_sequence",
+      "status": "PASS",
+      "elapsed_s": 0.678,
+      "detail": "stop sequence honoured",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "max_tokens",
+      "status": "PASS",
+      "elapsed_s": 0.29,
+      "detail": "finish=length completion_tokens=8",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tools_noop",
+      "status": "PASS",
+      "elapsed_s": 25.929,
+      "detail": "tool_choice=none suppressed calls",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_stream_greedy",
+      "status": "PASS",
+      "elapsed_s": 6.803,
+      "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 7.23,
+      "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
+      "metrics": {}
+    },
+    {
+      "suite": "tools",
+      "name": "tool_roundtrip",
+      "status": "PASS",
+      "elapsed_s": 4.387,
+      "detail": "tool result round-trip ok",
+      "metrics": {}
+    },
+    {
+      "suite": "cache",
+      "name": "prefix_reuse",
+      "status": "PASS",
+      "elapsed_s": 18.326,
+      "detail": "prompt=3735 recomputed_repeat=0/3735 (0.0%) recomputed_extend=11/3735 (0.3%)",
+      "metrics": {
+        "prompt_tokens": 3735,
+        "cached_repeat": 3735,
+        "recomputed_repeat": 0,
+        "recompute_repeat_ratio": 0.0,
+        "cached_extend": 3724,
+        "cached_extend_b": 2048,
+        "cached_extend_c": 3724,
+        "recomputed_extend": 11,
+        "recompute_extend_ratio": 0.0029451137884872825
+      }
+    },
+    {
+      "suite": "cache",
+      "name": "tool_loop_cache",
+      "status": "PASS",
+      "elapsed_s": 31.579,
+      "detail": "turns=3 prompts=[4335, 8145, 11961] cached=[0, 4335, 8145] max_recompute=0.0%",
+      "metrics": {
+        "prompts": [
+          4335,
+          8145,
+          11961
+        ],
+        "cached": [
+          0,
+          4335,
+          8145
+        ],
+        "recomputed": [
+          0,
+          0
+        ],
+        "max_recompute_ratio": 0.0
+      }
+    },
+    {
+      "suite": "cache",
+      "name": "server_log_cache_audit",
+      "status": "PASS",
+      "elapsed_s": 0.001,
+      "detail": "no reservation_mismatch; kv-contract effective=q8",
+      "metrics": {}
+    },
+    {
+      "suite": "vision",
+      "name": "image_color_split",
+      "status": "PASS",
+      "elapsed_s": 35.894,
+      "detail": "recognized red+blue ('Left: red, Right: blue')",
+      "metrics": {}
+    },
+    {
+      "suite": "draft",
+      "name": "speculative_execution",
+      "status": "PASS",
+      "elapsed_s": 0.0,
+      "detail": "mode=dflash2 draft_tokens=13476 accepted=3487",
+      "metrics": {
+        "speculative_mode": "dflash2",
+        "draft_tokens": 13476,
+        "draft_tokens_accepted": 3487
+      }
+    },
+    {
+      "suite": "draft",
+      "name": "concurrent_draft_execution",
+      "status": "PASS",
+      "elapsed_s": 78.788,
+      "detail": "C2 draft_tokens=(3160,3034) accepted=(943,1110)",
+      "metrics": {
+        "lane0": {
+          "draft_tokens": 3160,
+          "draft_accepted": 943,
+          "completion_tokens": 1411
+        },
+        "lane1": {
+          "draft_tokens": 3034,
+          "draft_accepted": 1110,
+          "completion_tokens": 1559
+        }
+      }
+    },
+    {
+      "suite": "admin",
+      "name": "memory_and_state",
+      "status": "PASS",
+      "elapsed_s": 0.0,
+      "detail": "rss=17236MiB device_free=94161MiB loaded=1",
+      "metrics": {
+        "process_rss_mib": 17236,
+        "device_free_mib": 94161
+      }
+    }
+  ]
+}

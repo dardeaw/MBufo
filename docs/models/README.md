@@ -50,6 +50,24 @@ Model weights are downloaded separately and are not part of the runtime package.
 | MiniMax H3 FL2VA | Pinned safetensors; text to audiovisual output | [Usage](minimax-h3/README.md) | [BENCHMARKS](minimax-h3/BENCHMARKS.md) |
 | YuE2-3B | BF16 safetensors; text to music | `serve audio-generation` / `/v1/audio/generations` | — |
 
+## Quality status
+
+Method and thresholds: [QUALITY_METHOD.md](../QUALITY_METHOD.md). Each page also lists what was not measured.
+
+Models with a quality page: [bge-m3](bge-m3/QUALITY.md), [D3-Decide](d3-decide/QUALITY.md), [DeepSeek V4 Flash](deepseek-v4-flash/QUALITY.md), [EmbeddingGemma 2](embeddinggemma-2/QUALITY.md), [Flint v1.1](flint-v1.1/QUALITY.md), [FLUX.2 Klein 4B](flux2-klein-4b/QUALITY.md), [Gemma 4 12B](gemma-4-12b/QUALITY.md), [GOT-OCR2](got-ocr2/QUALITY.md), [GPT-OSS 20B](gpt-oss-20b/QUALITY.md), [Hy4-Flash](hy4-flash/QUALITY.md), [Hy4.1-Flash](hy4.1-flash/QUALITY.md), [Inkling-2-Mini](inkling-2-mini/QUALITY.md), [InternVL2.5 1B](internvl2.5-1b/QUALITY.md), [Laguna XS 2.1](laguna-xs-2.1/QUALITY.md), [LFM3-VL 2B](lfm3-vl-2b/QUALITY.md), [MiniMax H3](minimax-h3/QUALITY.md), [Mistral 5 Nano 95B-A7B](mistral-5-nano/QUALITY.md), [MOSS-Image-SFT](moss-image/QUALITY.md), [Muse Glimmer 1.5 30B](muse-glimmer-1.5/QUALITY.md), [Neutrino-2](neutrino-2/QUALITY.md), [PP-OCRv5](ppocrv5/QUALITY.md), [Qwen-Image-2.1](qwen-image-2.1/QUALITY.md), [Qwen3-ASR](qwen3-asr/QUALITY.md), [Qwen3-Embedding](qwen3-embedding/QUALITY.md), [Qwen3-Reranker](qwen3-reranker/QUALITY.md), [Qwen3-TTS](qwen3-tts/QUALITY.md), [Qwen3-VL 2B](qwen3-vl-2b/QUALITY.md), [Qwen3.8 27B](qwen3.8-27b/QUALITY.md), [Qwen3.8 Flash-Next](qwen3.8-flash-next/QUALITY.md), [Qwen4-35B-A3B](qwen4-35b-a3b/QUALITY.md), [SigLIP](siglip/QUALITY.md), [Swift Qwen4-35B-A3B](swift-qwen4-35b-a3b/QUALITY.md), [Agent-Venus-35BA3B](venus-35b-a3b/QUALITY.md), [Z-Image Turbo](z-image-turbo/QUALITY.md).
+
+Models without one:
+
+| Model | What is known |
+| --- | --- |
+| Agent-Venus-125BA6B | Nothing run yet |
+| Gemma 4 26B-A4B | Tool calls up to 24K tokens pass ([card](gemma-4-26b/BENCHMARKS.md)); no gate run or reference |
+| Llama 3.1 8B | Tool calls pass ([card](llama-3.1-8b/BENCHMARKS.md)); no gate run or reference |
+| Qwen3.5-2B / 4B | Reads an invoice number correctly in 17 of 18 and 18 of 18 replies ([card](qwen3.5-4b/BENCHMARKS.md)); no reference |
+| BGE-Reranker-v2-M3 | Same ranking alone and batched ([card](bge-reranker-v2-m3/BENCHMARKS.md)); no reference |
+| Whisper-V3-Turbo | Transcript of one clip is verbatim ([card](whisper-v3-turbo/BENCHMARKS.md)); no error rate |
+| YuE2-3B | Nothing recorded |
+
 ## Directory layout
 
 Each model folder may contain:
