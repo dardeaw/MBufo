@@ -669,7 +669,8 @@ public:
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
       std::string_view text) const override {
     std::vector<TextRunnerToken> tokens;
-    for (const std::int32_t id : model_->Tokenize(text, /*add_bos=*/true)) {
+    // Harmony prompts start at <|start|>; the model was not trained with a BOS.
+    for (const std::int32_t id : model_->Tokenize(text, /*add_bos=*/false)) {
       tokens.push_back(static_cast<TextRunnerToken>(id));
     }
     return tokens;
