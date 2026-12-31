@@ -1,10 +1,15 @@
 // Gptoss session snapshot round trip (needs weights + GPU; explicit-only).
-// Usage: gptoss_gptoss_snapshot_roundtrip_test MODEL.gguf [kv=f16|q8] [prompt_tokens=1600]
-//  T1 restore at a prefill-grid boundary (1024) then Extend == cold Sync(full prompt), logits bytes + greedy decode
-//  T2 restore at a non-grid boundary (1000): continuation pieces differ from the cold grid, so only argmax must agree
-//  T3 the snapshot is immutable: mutating the source session afterwards does not change a later restore
-//  T4 payload API: size agrees with SnapshotPayloadBytes, truncated/oversized payloads are rejected, empty session has none
-//  T5 restoring into a session that already holds a longer state replaces it completely
+// Usage: gptoss_gptoss_snapshot_roundtrip_test MODEL.gguf [kv=f16|q8]
+// [prompt_tokens=1600]
+//  T1 restore at a prefill-grid boundary (1024) then Extend == cold Sync(full
+//  prompt), logits bytes + greedy decode T2 restore at a non-grid boundary
+//  (1000): continuation pieces differ from the cold grid, so only argmax must
+//  agree T3 the snapshot is immutable: mutating the source session afterwards
+//  does not change a later restore T4 payload API: size agrees with
+//  SnapshotPayloadBytes, truncated/oversized payloads are rejected, empty
+//  session has none T5 restoring into a session that already holds a longer
+//  state replaces it completely T6 RollbackToGrid after a restore drops
+//  partial-block and decoded rows, so the continuation == cold
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -160,6 +165,23 @@ int main(int argc, char** argv) {
     auto dst = Prefix(*model, prompt, static_cast<std::size_t>(N));
     Check(snap && dst->RestoreSnapshot(*snap, &err) && dst->Length() == 1024, "T5 restore over a longer state shortens it");
     Check(Cont(*dst, prompt, 1024, &err) && Same(Snap(*dst), ref_logits), "T5 continuation == cold (bitwise)");
+  }
+
+  // ---- T6: continue a prompt that ended inside a block and decoded tokens
+  // ----
+  {
+    auto src = Prefix(*model, prompt, 1000);
+    (void)Decode3(*src);
+    auto snap = src->SaveSnapshot(&err);
+    auto dst = model->CreateSession(&err);
+    Check(snap && dst && dst->RestoreSnapshot(*snap, &err) &&
+              dst->Length() == 1003,
+          "T6 restore after decoding");
+    dst->RollbackToGrid();
+    const std::size_t from = dst->Length();
+    Check(from > 0 && from < 1000, "T6 rollback keeps the whole blocks");
+    Check(Cont(*dst, prompt, from, &err) && Same(Snap(*dst), ref_logits),
+          "T6 continuation == cold (bitwise)");
   }
 
   std::printf("%s (%d failure(s))\n", failures == 0 ? "ALL PASS" : "FAILED", failures);

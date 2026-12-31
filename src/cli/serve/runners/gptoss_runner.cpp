@@ -322,6 +322,8 @@ public:
         lanes.push_back(&lane.session());
         tokens.push_back(static_cast<std::int32_t>(advance.token));
       }
+      if (offset != 0)
+        chunk.session().RollbackToGrid();
       const auto prefix = GptOssEngineTokens(prompt.first(next_position));
       std::string error;
       if (!GptOssSession::EvaluateBatchWithChunk(lanes, tokens, &chunk.session(),
@@ -372,6 +374,8 @@ public:
             std::min(lane.max_input_tokens, lane.prompt.size() - lane.offset);
         const std::size_t next = lane.offset + consumed;
         if (next > owner->max_context_) continue;
+        if (lane.offset != 0)
+          st.session().RollbackToGrid();
         const std::size_t from = lane.offset == 0 ? 0 : st.session().Length();
         std::size_t to = std::max(
             from, GptOssSession::PrefillTarget(next, lane.prompt.size()));
@@ -615,17 +619,8 @@ public:
     if (offset == 0) {
       gptoss.set_harmony_channel(0);
       gptoss.set_harmony_after_channel(false);
-    } else if (gptoss.session().Length() > 0) {
-      // Continuation from a restored snapshot is not bit-identical to a
-      // cold Sync for this engine: incremental forwards after a restore
-      // diverge from fresh prefill (KV rows differ from layer 2 onward
-      // despite identical restored prefix rows), observed as repetition
-      // loops after tool calls. Roll back to 0 and recompute the prompt
-      // until the divergence cause is isolated.
-      std::string rollback_error;
-      if (!gptoss.session().RollbackTo(0, &rollback_error))
-        throw std::runtime_error("GPT-OSS KV rollback failed: " +
-                                 rollback_error);
+    } else {
+      gptoss.session().RollbackToGrid();
       gptoss.set_harmony_channel(0);
       gptoss.set_harmony_after_channel(false);
     }

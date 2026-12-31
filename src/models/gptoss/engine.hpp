@@ -167,6 +167,10 @@ class Session final {
   /// previous generation's divergent continuation stay live and corrupt
   /// the reused prefix (observed as repetition loops after tool calls).
   bool RollbackTo(std::size_t length, std::string* error_msg = nullptr);
+  /// Drops the rows a cold Sync would compute differently: a partial last block
+  /// and rows decoded one token at a time. Logits differ slightly with the
+  /// block size, so prefill continues from here to match a cold prompt.
+  void RollbackToGrid() noexcept;
   [[nodiscard]] std::int32_t SampleGreedy();
 
   /// Forwards prompt[offset, prompt.size()) on top of the retained prefix (`offset` must equal Length(), or be 0 for a

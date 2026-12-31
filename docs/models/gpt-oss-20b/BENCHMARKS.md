@@ -25,5 +25,6 @@ on the dedicated harmony GPT-OSS engine.
 
 - Grammar: a final message may end with `<|return|>`, or with `<|end|>` followed by `<|return|>`.
 - Runner stops on final-channel `<|end|>` or a new `<|channel|>` header.
-- Snapshot continuation is not bit-identical to cold sync; mitigated by
-  unconditional `RollbackTo(0)` recompute when continuing a restored session.
+- A continued prompt restarts at the last whole prefill block the cache holds, so
+  it matches a cold prompt bit for bit (see [Quality](QUALITY.md)). It recomputes
+  at most one partial block plus any reused generated tokens.
