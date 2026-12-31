@@ -547,6 +547,8 @@ struct Session::Impl {
   std::int32_t* argmax_out{nullptr};
   std::uint32_t capacity{0};
   std::uint32_t length{0};
+  // Rows [0, grid_length) came from whole prefill blocks, as in a cold Sync.
+  std::uint32_t grid_length{0};
   std::vector<float> host_logits;
 
   [[nodiscard]] bool Ensure(const ModelWeights& w, std::uint32_t capacity,
@@ -1366,6 +1368,11 @@ void Session::ForwardFinish(Session& s, std::uint32_t n,
                        impl.host_logits.size() * sizeof(float),
                        hipMemcpyDeviceToHost, stream);
   impl.length = start_pos + n;
+  const auto block = static_cast<std::uint32_t>(kMaxChunk);
+  if (start_pos < impl.grid_length)
+    impl.grid_length = start_pos / block * block;
+  if (start_pos == impl.grid_length && n == block)
+    impl.grid_length += block;
   TimingMark(LayerSection::kRopeKv);  // finish delta = ev[0] -> ev[1]
   TimingEndFinish(n);
 }
@@ -1605,7 +1612,9 @@ std::span<const float> Session::Logits() const noexcept {
 
 std::uint32_t Session::Length() const noexcept { return impl_->length; }
 
-
+void Session::RollbackToGrid() noexcept {
+  impl_->length = std::min(impl_->length, impl_->grid_length);
+}
 
 bool Session::RollbackTo(std::size_t length, std::string* error_msg) {
   if (length > impl_->length) {
@@ -1614,6 +1623,9 @@ bool Session::RollbackTo(std::size_t length, std::string* error_msg) {
     return false;
   }
   impl_->length = static_cast<std::uint32_t>(length);
+  impl_->grid_length =
+      std::min(impl_->grid_length,
+               static_cast<std::uint32_t>(length / kMaxChunk * kMaxChunk));
   return true;
 }
 
@@ -1644,11 +1656,12 @@ std::size_t Session::PrefillTarget(std::size_t reported, std::size_t prompt_size
 namespace {
 
 constexpr std::uint32_t kSnapshotMagic = 0x4E53534Fu;  // "OSSN"
-constexpr std::uint32_t kSnapshotVersion = 1;
+constexpr std::uint32_t kSnapshotVersion = 2;
 struct SnapshotHeader {
-  std::uint32_t magic, version, length, blocked, layers, row_bytes, vocab, reserved;
+  std::uint32_t magic, version, length, blocked, layers, row_bytes, vocab,
+      reserved, grid_length;
 };
-static_assert(sizeof(SnapshotHeader) == 32);
+static_assert(sizeof(SnapshotHeader) == 36);
 
 std::uint32_t SnapKvTag(const ModelOptions& opts) {
   if (opts.kv_cache_quant != "q8") return 0u;
@@ -1692,8 +1705,16 @@ bool Session::WriteSnapshot(std::span<std::uint8_t> destination, std::string* er
   const bool blocked = model_->options_.kv_cache_quant == "q8";
   const std::uint32_t rb_k = KvRowBytesSide(c, blocked, model_->options_.kv_key_4bit.value_or(false));
   const std::uint32_t rb_v = KvRowBytesSide(c, blocked, model_->options_.kv_value_4bit.value_or(false));
-  const SnapshotHeader header{kSnapshotMagic, kSnapshotVersion, impl.length, SnapKvTag(model_->options_),
-                              c.num_layers, rb_k, static_cast<std::uint32_t>(impl.host_logits.size()), rb_v};
+  const SnapshotHeader header{
+      kSnapshotMagic,
+      kSnapshotVersion,
+      impl.length,
+      SnapKvTag(model_->options_),
+      c.num_layers,
+      rb_k,
+      static_cast<std::uint32_t>(impl.host_logits.size()),
+      rb_v,
+      std::min(impl.grid_length, impl.length)};
   std::uint8_t* out = destination.data();
   std::memcpy(out, &header, sizeof(header));
   out += sizeof(header);
@@ -1729,7 +1750,9 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   if (h.blocked != tag || h.layers != c.num_layers || h.row_bytes != rb_k ||
       (h.reserved != 0 && h.reserved != rb_v))
     return SnapFail(error_msg, "snapshot does not match this model or KV format");
-  if (h.length == 0 || h.length > model_->options_.max_context || h.vocab != c.vocab_size)
+  if (h.length == 0 || h.length > model_->options_.max_context ||
+      h.vocab != c.vocab_size || h.grid_length > h.length ||
+      h.grid_length % kMaxChunk != 0)
     return SnapFail(error_msg, "snapshot length or vocabulary is out of range");
   const std::size_t bytes_k = static_cast<std::size_t>(h.length) * rb_k;
   const std::size_t bytes_v = static_cast<std::size_t>(h.length) * rb_v;
@@ -1740,6 +1763,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   std::vector<float> logits(h.vocab);
   std::memcpy(logits.data(), in, logits.size() * sizeof(float));
   in += logits.size() * sizeof(float);
+  impl.grid_length = 0;
   impl.length = 0;  // a failed copy must not leave a session that looks valid at its old length
   hip::PinnedCopier copier;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
@@ -1754,6 +1778,7 @@ bool Session::RestoreFromPayload(std::span<const std::uint8_t> payload, std::str
   }
   impl.host_logits = std::move(logits);
   impl.length = h.length;
+  impl.grid_length = h.grid_length;
   return true;
 }
 
