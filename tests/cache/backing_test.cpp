@@ -22,8 +22,8 @@
 #include <thread>
 #include <vector>
 
-#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/hip/committed_backing.hpp"
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/hip/transfer_pool.hpp"
 #include "tests/cache/fake_adapter.hpp"
 

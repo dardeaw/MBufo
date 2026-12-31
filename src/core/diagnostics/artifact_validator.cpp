@@ -1,4 +1,3 @@
-#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/diagnostics/artifact_validator.h"
 
 #include <algorithm>
@@ -7,6 +6,7 @@
 #include <sstream>
 
 #include "src/core/diagnostics/fingerprint.h"
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/json.hpp"
 
 namespace mbufo::diagnostics {

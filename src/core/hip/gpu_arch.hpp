@@ -3,8 +3,9 @@
 
 // The GPUs MBufo runs on: the RDNA 3.5 family gfx1150 (Strix Point), gfx1151
 // (Strix Halo), gfx1152 (Krackan Point) and gfx1153. They share one instruction
-// set. Kernels and host checks use these helpers and never name one chip, except
-// where the hardware really differs (tools/ci/contract_audit.py enforces this).
+// set. Kernels and host checks use these helpers and never name one chip,
+// except where the hardware really differs (tools/ci/contract_audit.py enforces
+// this).
 
 #include <string_view>
 

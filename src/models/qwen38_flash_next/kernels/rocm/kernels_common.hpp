@@ -12,8 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/compute/device_math.cuh"
+#include "src/core/hip/gpu_arch.hpp"
 #include "src/models/qwen38_flash_next/rope_scaling.hpp"
 
 namespace mbufo::models::qwen38_flash_next::rocm {

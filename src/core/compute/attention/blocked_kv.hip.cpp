@@ -1,4 +1,3 @@
-#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/compute/attention/blocked_kv.hpp"
 
 #include <hip/hip_bfloat16.h>
@@ -13,6 +12,7 @@
 
 #include "src/core/compute/attention/blocked_kv_codec.hpp"
 #include "src/core/compute/attention/rope_types.hpp"
+#include "src/core/hip/gpu_arch.hpp"
 
 // Shared blocked-KV codecs and kernels, extracted verbatim from the
 // flash-next ROCm backend (src/models/qwen38_flash_next/kernels/rocm/

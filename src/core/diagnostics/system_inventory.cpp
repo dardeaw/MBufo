@@ -1,8 +1,9 @@
-#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/diagnostics/system_inventory.h"
 
 #include <iomanip>
 #include <sstream>
+
+#include "src/core/hip/gpu_arch.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -133,8 +134,8 @@ SystemInventory CollectSystemInventory(const LinuxSysfs& sysfs) {
   inv.gpu.pci_id.clear();
   inv.gpu.pci_slot.clear();
   inv.gpu.power_mode = "unknown";
-  inv.gpu.source = hip_found ? "Windows (HIP)"
-                             : "Windows (sysfs/HIP inventory unavailable)";
+  inv.gpu.source =
+      hip_found ? "Windows (HIP)" : "Windows (sysfs/HIP inventory unavailable)";
   inv.toolchain.kernel_release = "windows";
   inv.toolchain.amdgpu_status = "n/a (Windows)";
   inv.toolchain.rocm_version = "n/a (Windows NPU via HRX/MCDM)";

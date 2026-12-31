@@ -1,4 +1,3 @@
-#include "src/core/hip/gpu_arch.hpp"
 #include "src/cli/diagnose/diagnose.h"
 
 #include <cstdlib>
@@ -18,6 +17,7 @@
 #include "src/core/diagnostics/fingerprint.h"
 #include "src/core/diagnostics/linux_sysfs.h"
 #include "src/core/diagnostics/system_inventory.h"
+#include "src/core/hip/gpu_arch.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -166,14 +166,13 @@ diagnostics::DiagnosticReport CollectDiagnostics(
 
     if (hip::IsSupportedGpuArch(inventory.gpu.architecture)) {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = "Detected supported AMD GPU (" +
-                      inventory.gpu.architecture + ")";
+      check.message =
+          "Detected supported AMD GPU (" + inventory.gpu.architecture + ")";
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
-      check.message =
-          "Unsupported GPU architecture: expected " +
-          std::string(hip::kSupportedGpuArchs) + ", detected " +
-          inventory.gpu.architecture;
+      check.message = "Unsupported GPU architecture: expected " +
+                      std::string(hip::kSupportedGpuArchs) + ", detected " +
+                      inventory.gpu.architecture;
       report.AddError("Unsupported GPU architecture: " +
                       inventory.gpu.architecture);
     }

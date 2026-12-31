@@ -16,6 +16,10 @@ them. A port that "works" through private plumbing is rejected.
 
 ## 0. Ground rules
 
+- Code runs on every RDNA 3.5 APU: gfx1150, gfx1151, gfx1152 and gfx1153. Use
+  `MBUFO_GFX115X()` in kernels and `IsSupportedGpuArch` in host checks
+  (`src/core/hip/gpu_arch.hpp`); never test for one chip. A real hardware
+  difference needs an entry in `SINGLE_CHIP_ALLOWED` (`tools/ci/contract_audit.py`).
 - Production target is Linux x86-64, AMD Strix Halo `gfx1151`, HIP. A GPU
   engine must run its production path on the GPU; a host fallback exists only
   as a CPU reference/oracle (`EXCLUDE_FROM_ALL`).

@@ -1,7 +1,8 @@
-#include "src/core/hip/gpu_arch.hpp"
 #include "src/core/diagnostics/compatibility.h"
 
 #include <sstream>
+
+#include "src/core/hip/gpu_arch.hpp"
 
 namespace mbufo::diagnostics {
 
@@ -72,10 +73,9 @@ CompatibilityReport EvaluateCompatibility(const SystemInventory& inventory,
       gpu_item.remediation_hint = "None";
     } else {
       gpu_item.verdict = CompatibilityVerdict::kUnsupported;
-      gpu_item.remediation_hint =
-          "mbufo needs an RDNA 3.5 GPU (" +
-          std::string(hip::kSupportedGpuArchs) + "). Detected: " +
-          inventory.gpu.architecture;
+      gpu_item.remediation_hint = "mbufo needs an RDNA 3.5 GPU (" +
+                                  std::string(hip::kSupportedGpuArchs) +
+                                  "). Detected: " + inventory.gpu.architecture;
       overall = CompatibilityVerdict::kUnsupported;
     }
     report.items.push_back(std::move(gpu_item));

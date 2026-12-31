@@ -1,8 +1,9 @@
-#include "src/core/hip/gpu_arch.hpp"
 #include "src/models/qwen3_tts/hip/speech_decoder_runtime.hpp"
 
 #include <unordered_map>
 #include <utility>
+
+#include "src/core/hip/gpu_arch.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 
@@ -454,7 +455,8 @@ struct SpeechDecoderHipRuntime::Impl {
     if (!mbufo::hip::IsSupportedGpuArch(properties.gcnArchName) ||
         properties.integrated == 0) {
       throw std::runtime_error(
-          "Qwen3-TTS speech decoder needs an integrated gfx1150 to gfx1153 GPU");
+          "Qwen3-TTS speech decoder needs an integrated gfx1150 to gfx1153 "
+          "GPU");
     }
     const auto decoder_regions = model.RegionsFor("decoder.");
     if (decoder_regions.size() != 1) {
