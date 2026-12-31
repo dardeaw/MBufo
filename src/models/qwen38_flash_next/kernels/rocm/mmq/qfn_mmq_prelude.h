@@ -31,3 +31,4 @@
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+#include "src/core/hip/gpu_arch.hpp"
