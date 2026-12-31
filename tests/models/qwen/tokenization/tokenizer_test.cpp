@@ -294,6 +294,80 @@ void TestUnicodeContractionBoundary() {
          "Unicode contraction prevents a merge into the following word");
 }
 
+std::vector<std::string> EncodePieces(
+    std::string_view architecture, std::string_view pre,
+    const std::vector<std::string>& vocab,
+    const std::vector<std::string>& merges, std::string_view text) {
+  GgufTokenizerBuilder builder;
+  builder.AddMetadataString("general.architecture", architecture);
+  if (!pre.empty())
+    builder.AddMetadataString("tokenizer.ggml.pre", pre);
+  builder.AddMetadataStringArray("tokenizer.ggml.tokens", vocab);
+  builder.AddMetadataStringArray("tokenizer.ggml.merges", merges);
+  auto binary = builder.Build();
+  std::string error;
+  auto reader =
+      mbufo::core::GgufReader::OpenMemory(binary.data(), binary.size(), &error);
+  Expect(reader != nullptr, error);
+  auto tokenizer =
+      mbufo::tokenization::QwenTokenizer::CreateFromGguf(*reader, &error);
+  Expect(tokenizer != nullptr, error);
+  std::vector<std::string> pieces;
+  for (const auto id : tokenizer->Encode(text))
+    pieces.push_back(vocab.at(id));
+  return pieces;
+}
+
+// Digits group in threes from the left even when a merge across the group
+// boundary ranks first, and a contraction stays with its word.
+void TestO200kSplit() {
+  using Pieces = std::vector<std::string>;
+  const Pieces vocab{"1", "2", "3", "4",  "a",  "s",  "'",
+                     "B", "34", "12", "123", "'s", "a's"};
+  const Pieces merges{"3 4", "1 2", "12 3", "' s", "a 's"};
+  for (const std::string_view pre : {"gpt-4o", "llama4", "inkling2"}) {
+    Expect(EncodePieces("gpt-oss", pre, vocab, merges, "1234") ==
+               Pieces({"123", "4"}),
+           "o200k splits numbers into groups of three");
+    Expect(EncodePieces("gpt-oss", pre, vocab, merges, "a's") ==
+               Pieces({"a's"}),
+           "o200k keeps a contraction with its word");
+    Expect(EncodePieces("gpt-oss", pre, vocab, merges, "aB's") ==
+               Pieces({"a", "B", "'s"}),
+           "o200k starts a new word at an upper-case letter");
+  }
+}
+
+void TestGemma4Whitespace() {
+  using Pieces = std::vector<std::string>;
+  const std::string mark = "\xe2\x96\x81";
+  const Pieces vocab{"a",    " ",      mark,     mark + mark, mark + "a",
+                     "\n",  "\n\n", "\t",    "\xc4\x89", "<0xF0>",
+                     "<0xA0>", "<0xAE>", "<0xB7>"};
+  const Pieces merges{mark + " " + mark, mark + " a"};
+  const auto encode = [&](std::string_view text) {
+    return EncodePieces("gemma4", "", vocab, merges, text);
+  };
+  Expect(encode("a  a") == Pieces({"a", mark + mark, "a"}),
+         "a run of spaces merges into one token");
+  Expect(encode("a\n\na") == Pieces({"a", "\n\n", "a"}),
+         "a run of newlines is one token");
+  Expect(encode("\t") == Pieces({"\t"}),
+         "a tab is not spelled with its GPT-2 stand-in letter");
+  Expect(encode("\xf0\xa0\xae\xb7") ==
+             Pieces({"<0xF0>", "<0xA0>", "<0xAE>", "<0xB7>"}),
+         "characters outside the vocabulary fall back to byte tokens");
+}
+
+void TestLagunaSplitsCrLf() {
+  using Pieces = std::vector<std::string>;
+  // GPT-2 spellings of "\r" and "\n".
+  const Pieces vocab{"\xc4\x8d", "\xc4\x8a", "\xc4\x8d\xc4\x8a"};
+  Expect(EncodePieces("laguna", "laguna", vocab, {vocab[0] + " " + vocab[1]},
+                      "\r\n") == Pieces({vocab[0], vocab[1]}),
+         "no Laguna piece crosses into a newline run");
+}
+
 void TestEmptyAndSpecialEdgeCases() {
   std::vector<std::string> tokens = {std::string(kEndOfText), "a", "b", "c"};
   std::vector<std::string> merges = {};
@@ -369,6 +443,9 @@ int main() {
   TestGgufTokenizerLoading();
   TestStopTokensFollowVocabulary();
   TestUnicodeContractionBoundary();
+  TestO200kSplit();
+  TestGemma4Whitespace();
+  TestLagunaSplitsCrLf();
   TestEmptyAndSpecialEdgeCases();
   TestCorpusConformance();
   std::cout << "All QwenTokenizer tests passed successfully!\n";

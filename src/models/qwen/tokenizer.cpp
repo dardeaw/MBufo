@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <iostream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -431,22 +432,98 @@ std::size_t LlamaPieceEnd(std::string_view text, std::size_t offset) {
   return offset + first.length;
 }
 
+// o200k (GPT-4o / gpt-oss, also llama4 and inkling2) ordered
+// split:
+// X?U*W+(contraction)? | X?U+W*(contraction)? | \p{N}{1,3}
+// | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
+// with X = [^\r\n\p{L}\p{N}], U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and
+// W = [\p{Ll}\p{Lm}\p{Lo}\p{M}].
+std::size_t O200kPieceEnd(std::string_view text, std::size_t offset) {
+  constexpr std::uint32_t kUncased = U_GC_LM_MASK | U_GC_LO_MASK | U_GC_M_MASK;
+  constexpr std::uint32_t kUpper = U_GC_LU_MASK | U_GC_LT_MASK | kUncased;
+  constexpr std::uint32_t kLower = U_GC_LL_MASK | kUncased;
+  const Utf8CodePoint first = DecodeUtf8(text, offset);
+  const bool has_prefix = !IsNewline(first.value) &&
+                          !IsUnicodeLetter(first.value) &&
+                          !IsUnicodeNumber(first.value);
+
+  // Returns the end of the word at `start`, or `start` when none matches.
+  const auto word_end = [&](std::size_t start, bool needs_lower) {
+    std::size_t end = start;
+    std::size_t last_lower_end = start;  // U* backtracks to here for W+.
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      const std::uint32_t mask = U_GET_GC_MASK(next.value);
+      if ((mask & kUpper) == 0)
+        break;
+      end += next.length;
+      if ((mask & kLower) != 0)
+        last_lower_end = end;
+    }
+    const std::size_t upper_end = end;
+    while (end < text.size()) {
+      const Utf8CodePoint next = DecodeUtf8(text, end);
+      if ((U_GET_GC_MASK(next.value) & kLower) == 0)
+        break;
+      end += next.length;
+    }
+    if (needs_lower && end == upper_end)
+      return last_lower_end;
+    return end;
+  };
+  for (const bool needs_lower : {true, false}) {
+    for (const bool prefix : {true, false}) {
+      if (prefix && !has_prefix)
+        continue;
+      const std::size_t start = prefix ? offset + first.length : offset;
+      const std::size_t end = word_end(start, needs_lower);
+      if (end != start)
+        return end < text.size() ? Qwen35ContractionEnd(text, end) : end;
+    }
+  }
+
+  if (IsUnicodeNumber(first.value)) {
+    std::size_t end = offset + first.length;
+    for (int k = 1; k < 3 && end < text.size(); ++k) {
+      const Utf8CodePoint digit = DecodeUtf8(text, end);
+      if (!IsUnicodeNumber(digit.value))
+        break;
+      end += digit.length;
+    }
+    return end;
+  }
+
+  const std::size_t punctuation =
+      first.value == ' ' ? offset + first.length : offset;
+  std::size_t end = punctuation;
+  while (end < text.size()) {
+    const Utf8CodePoint next = DecodeUtf8(text, end);
+    if (IsUnicodeWhitespace(next.value) || IsUnicodeLetter(next.value) ||
+        IsUnicodeNumber(next.value))
+      break;
+    end += next.length;
+  }
+  if (end != punctuation) {
+    while (end < text.size() && (text[end] == '\r' || text[end] == '\n' ||
+                                 text[end] == '/'))
+      ++end;
+    return end;
+  }
+  // Only whitespace is left; the llama-bpe rules for it are identical.
+  return LlamaPieceEnd(text, offset);
+}
+
+// The reference normalizer maps every space to U+2581. Multi-space pieces are
+// spelled with repeated markers, so a run with literal spaces never merges.
 std::string Gemma4NormalizeSpaces(std::string_view text) {
-  // Sentencepiece word-start rule: every maximal space run carries one
-  // leading U+2581 marker (the word boundary), plus one per remaining space.
   static constexpr std::string_view kWordMarker = "\xe2\x96\x81";
   std::string out;
-  out.reserve(text.size() + text.size() / 8 + 3);
-  for (std::size_t i = 0; i < text.size(); ++i) {
-    if (text[i] == ' ') {
-      std::size_t run = 1;
-      while (i + run < text.size() && text[i + run] == ' ') ++run;
+  out.reserve(text.size() + text.size() / 2);
+  for (const char c : text) {
+    if (c == ' ')
       out += kWordMarker;
-      out.append(run - 1, ' ');
-      i += run - 1;
-      continue;
-    }
-    out.push_back(text[i]);
+    else
+      out.push_back(c);
   }
   return out;
 }
@@ -524,6 +601,7 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   }
   if (gemma4_vocab) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kGemma4;
+    tokenizer->InitializeByteTokens(load_options.eager_decoded_tokens);
     tokenizer->bos_token_id_ =
         reader.GetMetadataUint32("tokenizer.ggml.bos_token_id")
             .value_or(kInvalidTokenId);
@@ -563,6 +641,16 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   if (reader.GetMetadataString("tokenizer.ggml.pre") ==
       std::optional<std::string_view>{"inkling2"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kInkling;
+  }
+  if (reader.GetMetadataString("tokenizer.ggml.pre") ==
+      std::optional<std::string_view>{"gpt-4o"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kO200k;
+  }
+  if (const auto pre = reader.GetMetadataString("tokenizer.ggml.pre");
+      pre.has_value() && tokenizer->pre_tokenizer_ == PreTokenizer::kNone) {
+    std::cerr << "warning: unsupported tokenizer.ggml.pre '" << *pre
+              << "'; text is merged without pre-splitting and token IDs may "
+                 "differ from the reference\n";
   }
 
   if (auto eos = reader.GetMetadataUint32("tokenizer.ggml.eos_token_id")) {
@@ -685,11 +773,14 @@ void QwenTokenizer::InitializeByteTokens(bool eager_decoded_tokens) {
   }
 
   if (pre_tokenizer_ == PreTokenizer::kGemma4) {
-    // Sentencepiece vocabularies carry raw UTF-8 single bytes; the GPT-2
-    // byte-escape map would miss every one of them.
+    // Sentencepiece vocabularies spell a byte as itself or as <0xXX>. The GPT-2
+    // byte-escape map must not be used: its stand-ins (tab is U+0109) are
+    // ordinary letters here.
     for (std::size_t b = 0; b < 256; ++b) {
       const std::string direct_char(1, static_cast<char>(b));
-      const auto it = token_to_id_.find(direct_char);
+      auto it = token_to_id_.find(direct_char);
+      if (it == token_to_id_.end())
+        it = token_to_id_.find(FormatHexByteToken(static_cast<std::uint8_t>(b)));
       byte_tokens_[b] = it != token_to_id_.end() ? it->second
                                                  : kInvalidTokenId;
     }
@@ -865,10 +956,11 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
 }
 
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
-  // llama-bpe (tiktoken) and llama4 do not NFC-normalize; skip the Qwen
-  // conversion for both.
+  // llama-bpe, llama4 and o200k (tiktoken) do not NFC-normalize; skip the Qwen
+  // conversion for them.
   const bool normalize = pre_tokenizer_ != PreTokenizer::kLlama &&
-                         pre_tokenizer_ != PreTokenizer::kLlama4;
+                         pre_tokenizer_ != PreTokenizer::kLlama4 &&
+                         pre_tokenizer_ != PreTokenizer::kO200k;
   if (pre_tokenizer_ == PreTokenizer::kGemma4) {
     // Sentencepiece-style BPE: normalize spaces to U+2581, then merge whole
     // newline-delimited chunks without word splitting (newline-only chunks
@@ -883,9 +975,17 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
               ? normalized.find_first_not_of('\n', offset) - offset
               : normalized.find('\n', offset) - offset;
       const auto piece = normalized.substr(offset, run_len);
+      offset += piece.size();
+      // Newline runs are vocabulary entries without merges of their own.
+      if (c == '\n') {
+        if (const auto it = token_to_id_.find(piece);
+            it != token_to_id_.end()) {
+          tokens.push_back(it->second);
+          continue;
+        }
+      }
       auto piece_tokens = BpeMergeChunk(piece);
       tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
-      offset += run_len;
     }
     return tokens;
   }
@@ -893,7 +993,8 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
       pre_tokenizer_ != PreTokenizer::kLlama &&
       pre_tokenizer_ != PreTokenizer::kLlama4 &&
       pre_tokenizer_ != PreTokenizer::kLaguna &&
-      pre_tokenizer_ != PreTokenizer::kInkling) {
+      pre_tokenizer_ != PreTokenizer::kInkling &&
+      pre_tokenizer_ != PreTokenizer::kO200k) {
     return BpeMergeChunk(text);
   }
 
@@ -923,11 +1024,29 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
     pieces.reserve(128);
   std::size_t offset = 0;
   while (offset < text.size()) {
-    const std::size_t end = (pre_tokenizer_ == PreTokenizer::kLlama ||
-                               pre_tokenizer_ == PreTokenizer::kLlama4 ||
-                               pre_tokenizer_ == PreTokenizer::kInkling)
-                                  ? LlamaPieceEnd(text, offset)
-                                  : Qwen35PieceEnd(text, offset);
+    std::size_t end = 0;
+    switch (pre_tokenizer_) {
+      case PreTokenizer::kO200k:
+      case PreTokenizer::kInkling:
+      case PreTokenizer::kLlama4:
+        end = O200kPieceEnd(text, offset);
+        break;
+      case PreTokenizer::kLlama:
+        end = LlamaPieceEnd(text, offset);
+        break;
+      case PreTokenizer::kLaguna: {
+        // The reference first splits [^\n]+|[\n]+, so no piece crosses a
+        // boundary between newlines and other text ("\r\n" is two pieces).
+        const std::size_t limit = text[offset] == '\n'
+                                      ? text.find_first_not_of('\n', offset)
+                                      : text.find('\n', offset);
+        end = Qwen35PieceEnd(text.substr(0, limit), offset);
+        break;
+      }
+      default:
+        end = Qwen35PieceEnd(text, offset);
+        break;
+    }
     const auto piece = text.substr(offset, end - offset);
     if (text.size() >= 1024 && piece.size() > 1 && piece.size() <= 64) {
       if (const auto found = pieces.find(piece); found != pieces.end()) {
