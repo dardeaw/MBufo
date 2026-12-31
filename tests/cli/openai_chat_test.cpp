@@ -2725,8 +2725,8 @@ void TestDraftToolCallInReasoningRunsOnce() {
     for (auto at = events.find("\"name\":\"get_weather\""); at != std::string::npos;
          at = events.find("\"name\":\"get_weather\"", at + 1))
       ++named;
-    if (named != 1) std::fprintf(stderr, "DBGS %zu %s\n", named, events.c_str());
     Expect(named == 1, "a drafted tool call is not streamed twice");
+    Expect(events.find("atem:") == std::string::npos, "draft markup is not streamed as text");
     FakeBackend backend;
     backend.tool_format = mbufo::sampling::JsonConstraint::ToolFormat::kAtem;
     backend.initial_output_state_override = FakeBackend::InitialOutputState::kReasoning;
@@ -2743,6 +2743,7 @@ void TestDraftToolCallInReasoningRunsOnce() {
     const auto output = mbufo::json::parse(response.body);
     const auto* calls = output.find("choices")->items()[0].find("message")->find("tool_calls");
     Expect(calls != nullptr && calls->items().size() == 1, "a drafted tool call is not executed twice");
+    Expect(response.body.find("atem:") == std::string::npos, "draft markup is not returned as text");
   }
 }
 

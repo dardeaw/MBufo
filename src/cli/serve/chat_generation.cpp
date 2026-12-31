@@ -3667,7 +3667,8 @@ ParsedGeneration ParseStructuredGeneration(
       // TC_SEPARATOR); it belongs to the boundary, not to the content.
       raw = AfterReasoningSeparator(raw, markers);
     } else {
-      parsed.reasoning_content = std::string(raw.substr(0, end));
+      // The draft's markup must not surface as reasoning text.
+      parsed.reasoning_content = std::string(raw.substr(0, drafted ? call : end));
       if (end == std::string_view::npos)
         return parsed;
       raw.remove_prefix(end + env.closer.size());

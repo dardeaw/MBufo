@@ -302,7 +302,8 @@ ReasoningParts IChatDialect::SplitWithEnvelope(
     out.content = std::string(text.substr(0, prefix_len));
     return out;
   }
-  out.reasoning = std::string(TrimLocal(body.substr(0, closer_pos)));
+  // The draft's markup must not surface as reasoning text.
+  out.reasoning = std::string(TrimLocal(body.substr(0, drafted ? marker_pos : closer_pos)));
   out.content = std::string(text.substr(0, prefix_len)) +
                 std::string(SkipAfterEnvelope(
                     body.substr(closer_pos + env.closer.size()),
