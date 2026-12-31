@@ -3,11 +3,13 @@
 
 Launches MBufo or llama-server, sends unique natural-text prompts (a slice of
 $MBUFO_BENCH_CORPUS, never repeated, so no prompt cache can hit) of about N
-tokens followed by a continuation instruction, asks for exactly 128 tokens with
+tokens followed by a continuation instruction, asks for exactly 256 tokens with
 ignore_eos, and reads prompt/decode timings from the server's own `timings`.
 Reports median, min and max over repetitions for each size.
 """
 import argparse, json, os, random, statistics, subprocess, sys, time, urllib.request
+
+GEN_TOKENS = 256  # shorter replies let fixed per-request costs skew tg
 
 def post(url, body, timeout=1800):
     req = urllib.request.Request(url, json.dumps(body).encode(), {"Content-Type": "application/json"})
@@ -60,7 +62,7 @@ def main():
         else:
             raise SystemExit("server not ready")
         rng = random.Random(12345)
-        def ask(nwords, tokens=128, start=None):
+        def ask(nwords, tokens=GEN_TOKENS, start=None):
             if start is None: start = rng.randrange(len(words))
             # unique leading id defeats any prompt cache while keeping the length fixed
             text = f"Document {rng.randrange(10**9):09d}.\n" + " ".join(words[(start + i) % len(words)] for i in range(nwords)) 
@@ -83,11 +85,11 @@ def main():
                 nw = int(nw * size / got)
             pps, tgs, ns, acc = [], [], [], []
             for _ in range(o.reps):
-                d = ask(nw, 128, start); t = d["timings"]
+                d = ask(nw, GEN_TOKENS, start); t = d["timings"]
                 ns.append(t["prompt_n"])
                 pps.append(t["prompt_n"] / t["prompt_ms"] * 1000)
                 tgs.append(t["predicted_n"] / t["predicted_ms"] * 1000 if t.get("predicted_ms") else None)
-                if t.get("predicted_n") != 128: print("warn: predicted_n", t.get("predicted_n"))
+                if t.get("predicted_n") != GEN_TOKENS: print("warn: predicted_n", t.get("predicted_n"))
                 if t.get("draft_n"): acc.append(t["draft_n_accepted"] / t["draft_n"])
             r = {"prompt_n": ns, "pp": [round(x, 1) for x in pps], "tg": [round(x, 2) for x in tgs],
                  "pp_median": round(statistics.median(pps), 1), "tg_median": round(statistics.median(tgs), 2)}

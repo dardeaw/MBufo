@@ -163,6 +163,8 @@ void TestFlashNextYarnRule() {
   const std::array<const char*, 0> none{};
   auto defaults = mbufo::cli::ParseBenchOptions(none);
   Expect(defaults && !defaults->enable_yarn, "YaRN is off by default");
+  Expect(defaults->n_gens == std::vector<std::size_t>{256},
+         "decode speed is measured over at least 256 tokens by default");
   Expect(mbufo::cli::FlashNextBenchContext(*defaults) == 4096,
          "default workload reserves the 4096-token floor");
 

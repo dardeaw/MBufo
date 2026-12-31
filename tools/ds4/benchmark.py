@@ -54,8 +54,8 @@ def parse(path: Path, repetitions: int,
     for key, point in points.items():
         require(point.keys() == {"pp", "tg"} and
                 point["pp"]["tokens"] in (2048, 4096) and
-                point["tg"]["tokens"] == 128,
-                f"{path}: expected pp2048/4096 and tg128 at {key}")
+                point["tg"]["tokens"] >= 256,
+                f"{path}: expected pp2048/4096 and tg256 or longer at {key}")
     require(len({point["pp"]["tokens"] for point in points.values()}) == 1,
             f"{path}: inconsistent prefill sizes")
     for key, runs in histories.items():

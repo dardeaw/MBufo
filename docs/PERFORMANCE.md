@@ -132,7 +132,7 @@ MODEL=models/<model>/<artifact>.gguf
 ./result/bin/mbufo bench \
   --model "$MODEL" \
   --n-prompt 2048 \
-  --n-gen 128 \
+  --n-gen 256 \
   --n-depth 4096,8192,12288,16384 \
   --repetitions 1
 
@@ -172,7 +172,7 @@ tools/serving/mbufo-serving-bench.py \
   --concurrency 1,2,4 \
   --warmup 1 \
   --repetitions 3 \
-  --max-tokens 128 \
+  --max-tokens 256 \
   --output artifacts/serving/benchmark.json
 
 ./result/bin/mbufo diagnose \
@@ -189,7 +189,7 @@ tools/serving/mbufo-serving-bench.py \
   --suite docs/models/qwen3.8-27b/artifacts/speculative-corpus.json \
   --corpus-layout distinct \
   --concurrency 1,2,4,8 \
-  --max-tokens 128 \
+  --max-tokens 256 \
   --output artifacts/serving/speculative-distinct.json
 
 tools/serving/mbufo-serving-bench.py \
@@ -197,7 +197,7 @@ tools/serving/mbufo-serving-bench.py \
   --suite docs/models/qwen3.8-27b/artifacts/speculative-corpus.json \
   --corpus-layout homogeneous \
   --concurrency 2 \
-  --max-tokens 128 \
+  --max-tokens 256 \
   --output artifacts/serving/speculative-homogeneous-c2.json
 ```
 
@@ -207,7 +207,9 @@ The report keeps these metrics separate:
   prefill time.
 - TTFT: both scheduler-observed and client-observed time to first useful
   streamed output.
-- Decode `tg`: completion tokens divided by server decode time.
+- Decode `tg`: completion tokens divided by server decode time. Generate at
+  least 256 tokens per scenario; shorter replies let fixed per-request costs
+  skew the rate.
 - ITL: scheduler-observed token-to-token latency; client SSE event spacing is
   retained separately.
 - Whole-request throughput: actual prefill plus completion tokens divided by

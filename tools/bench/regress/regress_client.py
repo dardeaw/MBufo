@@ -13,7 +13,7 @@ def prompt(ntok, nonce):
     rnd = random.Random(nonce)
     return "NONCE%d " % nonce + " ".join(rnd.choice(W) for _ in range(int(ntok / 1.54)))
 
-def ask(p, mt=48):
+def ask(p, mt=256):
     body = json.dumps({"model": "bench", "temperature": 0, "max_tokens": mt, "reasoning_effort": "off",
                        "messages": [{"role": "user", "content": p}]}).encode()
     t0 = time.time()
