@@ -266,6 +266,30 @@ void TestQ8_0() {
              expected_dot, "Q8_0 dot product");
 }
 
+// A scale below the f16 normal range (2^-14) is ordinary for small weights;
+// flushing it to zero erases the whole block.
+void TestFp16Encode() {
+  using mbufo::quant::FloatToFp16;
+  using mbufo::quant::Fp16ToFloat;
+  for (std::uint32_t bits = 0; bits < 0x10000U; ++bits) {
+    if ((bits & 0x7C00U) == 0x7C00U) continue;  // Inf / NaN
+    const auto half = static_cast<std::uint16_t>(bits);
+    if (FloatToFp16(Fp16ToFloat(half)) != half) {
+      std::cerr << "Assertion failed: f16 round trip of bits " << bits << '\n';
+      std::exit(1);
+    }
+  }
+  float small[32];
+  for (int i = 0; i < 32; ++i) small[i] = static_cast<float>(i - 16) * 2.0e-4F;
+  mbufo::quant::block_q8_0 block{};
+  mbufo::quant::QuantizeQ8_0(small, &block, 32);
+  float back[32];
+  mbufo::quant::DequantizeQ8_0(&block, back, 32);
+  for (int i = 0; i < 32; ++i) {
+    ExpectNear(back[i], small[i], "q8_0 block with a subnormal scale", 2.0e-5F);
+  }
+}
+
 void TestQ5_K() {
   constexpr std::size_t kQ5Elements = 256;
   struct Q5Block {
@@ -913,6 +937,7 @@ int main() {
   TestQ3();
   TestQ8();
   TestQ8_0();
+  TestFp16Encode();
   TestQ5_K();
   TestRocmFP4Fast();
   if (const char* model = std::getenv("MBUFO_MTP_MODEL");

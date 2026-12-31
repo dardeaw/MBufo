@@ -195,33 +195,6 @@ namespace {
 // no Q6_K. Four qwen35moe layers carry Q6_K expert-down weights; converting
 // them to Q8_0 at load keeps every layer on the identical routed path.
 // Host-side data prep only (dequant + requant, no compute kernel).
-[[nodiscard]] std::uint16_t F32ToF16Bits(float value) noexcept {
-  std::uint32_t bits = 0;
-  static_assert(sizeof(float) == sizeof(bits));
-  std::memcpy(&bits, &value, sizeof(bits));
-  const std::uint32_t sign = (bits >> 16U) & 0x8000U;
-  const std::int32_t exp =
-      static_cast<std::int32_t>((bits >> 23U) & 0xFFU) - 112;
-  const std::uint32_t mantissa = bits & 0x7FFFFFU;
-  if ((bits & 0x7FFFFFFFU) == 0) {
-    return static_cast<std::uint16_t>(sign);
-  }
-  if (exp >= 31) {
-    return static_cast<std::uint16_t>(sign | 0x7BFFU);
-  }
-  if (exp <= 0) {
-    return static_cast<std::uint16_t>(sign);
-  }
-  const std::uint32_t half =
-      sign | (static_cast<std::uint32_t>(exp) << 10U) | (mantissa >> 13U);
-  const std::uint32_t round_bit = (mantissa >> 12U) & 1U;
-  const std::uint32_t sticky = mantissa & 0xFFFU;
-  if (round_bit != 0 && (sticky != 0 || (half & 1U) != 0)) {
-    return static_cast<std::uint16_t>(half + 1U);
-  }
-  return static_cast<std::uint16_t>(half);
-}
-
 [[nodiscard]] bool ConvertQ6KDownToQ80(models::QwenLayerWeights& layer,
                                        std::vector<void*>& owned,
                                        std::size_t& owned_bytes,
@@ -253,7 +226,7 @@ namespace {
     const float d = amax / 127.0F;
     const float id = d != 0.0F ? 1.0F / d : 0.0F;
     auto* block = q80.data() + b * 34;
-    std::uint16_t scale_bits = F32ToF16Bits(d);
+    std::uint16_t scale_bits = ::mbufo::quant::FloatToFp16(d);
     std::memcpy(block, &scale_bits, sizeof(scale_bits));
     for (std::size_t i = 0; i < 32; ++i) {
       long q = std::lround(host_f32[b * 32 + i] * id);
