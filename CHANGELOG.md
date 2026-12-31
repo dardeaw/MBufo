@@ -3,6 +3,24 @@
 Based on upstream `gufo-org/gufo`, focused on low-precision KV, decode bandwidth and MTP speculative decoding.
 Format: `version.txt` is the version; pushes go to the fork only, never upstream.
 
+## v1.9.9 (2026-12-31) - GPT-OSS fixes and fast follow-ups, long-context attention fix, repeatable Inkling drafts
+
+Patch release since v1.9.8. The v1.9.8 source tag does not contain #40 (gfx1150 to gfx1153 support), although its Windows downloads were built with it. This tag does.
+
+- **GPT-OSS answers (#44)**: tool replies can end instead of repeating; the tool prompt, tokenizer split and BOS follow the reference; small FP16 block scales are no longer flushed to zero at load. Numbers copied wrong fell from 15 of 40 to 0.
+- **GPT-OSS speed (#48)**: a follow-up question continues from the cache instead of recomputing the prompt. On a 16K conversation the first token took 7.21 s before and 0.28 s now; the cold prompt took 20.59 s before and 7.39 s now (Strix Halo, Q8 KV, single runs). Two sessions continuing at once now answer as a cold prompt does.
+- **Long context (#43)**: attention scratch memory could be reused while still in use when a cached context of 16K or more was extended. Muse Glimmer 1.5 returned HTTP 500 because of it.
+- **Tool calls (#42)**: a call drafted in the reasoning and then repeated for real runs once.
+- **Inkling-2-Mini with a draft (#46, #47)**: the same greedy request gives the same answer under load and after a cache restore, with DFlash2 and Eagle3 drafts.
+- **Tokenizers (#44)**: Gemma 4, Inkling-2, Llama 4 and Laguna splits are corrected; an unknown `tokenizer.ggml.pre` prints a warning.
+- **Benchmarks (#41)**: decode speed is measured over at least 256 tokens. Published numbers were not remeasured.
+- **Live gate (#45)**: the cache checks finish sooner on thinking models. What passes or fails is unchanged.
+
+Known issues:
+
+- GPT-OSS 20B can repeat a phrase in its reasoning at temperature 0 until the token cap. llama.cpp does the same with the same file.
+- Inkling-2-Mini calls `search_docs` before sending an email in the tool ladder. llama.cpp does so with the same weights.
+
 ## v1.9.8 (2026-12-31) - Windows presets build and start again
 
 Patch release since v1.9.7. v1.9.7 does not build with the `windows-npu` preset, and the MinGW build aborts at startup under a non-ASCII profile directory (#38).
