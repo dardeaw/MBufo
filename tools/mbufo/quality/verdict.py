@@ -101,10 +101,26 @@ def limitation_errors(limitation: Any) -> list[str]:
     return errors
 
 
-def uncovered_failures(results: list[dict[str, Any]], limitations: Any) -> list[str]:
+def has_no_draft_model(row: dict[str, Any]) -> bool:
+    """The ledger row declares that no draft model exists, and none was active.
+
+    Speculation being off is not enough: a draft may exist and not be loaded.
+    """
+    environment = row.get("environment")
+    report = row.get("report")
+    return (
+        isinstance(environment, dict) and environment.get("draft_model") == "none"
+        and isinstance(report, dict) and report.get("speculative_mode") == "off"
+    )
+
+
+def uncovered_failures(
+    results: list[dict[str, Any]], limitations: Any, no_draft_model: bool = False,
+) -> list[str]:
     """Non-passing results that no valid limitation accounts for.
 
-    Only FAIL can be covered: ERROR and SKIP mean nothing was measured.
+    Only FAIL can be covered: ERROR and SKIP mean nothing was measured. The one
+    exception is the concurrent draft check of a model that has no draft.
     """
     covered = {
         (item["suite"], item["check"])
@@ -116,4 +132,6 @@ def uncovered_failures(results: list[dict[str, Any]], limitations: Any) -> list[
         for row in results
         if row.get("status") != "PASS"
         and not (row.get("status") == "FAIL" and (row.get("suite"), row.get("name")) in covered)
+        and not (no_draft_model and row.get("status") == "SKIP"
+                 and (row.get("suite"), row.get("name")) == ("draft", "concurrent_draft_execution"))
     ]

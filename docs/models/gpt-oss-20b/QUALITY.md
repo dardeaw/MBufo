@@ -41,3 +41,14 @@ above; the tool ladder from 0 to 16K passes 12/12
 - Conclusion: **failed**; this entry is append-only and does not replace earlier observations.
 - Budget: 4096 output tokens, 900 s per request.
 - Limitation (model): `text/chat_stream_greedy`, same behaviour in llama.cpp 4066b9d40. The reasoning repeats until the token cap in llama.cpp too: same ratio (0.97) and same 2607 4-grams.
+
+## MBufo verification · GPT-OSS 20B Q4_K_M · failed
+
+- Entry: `655619d9bdca96e5442e17c01d5051a977df002c9a4a016a4db31b17f6f5f937`  
+- Recorded: 2026-12-31T06:44:11.369328+00:00  
+- Build: 09459f5a22b67c7f1b2285a0452288c8d6cd6b5b3da0931770c456302c71f747  
+- Environment: `{"draft_model":"none","gpu":"gfx1151"}`  
+- Evidence: docs/models/gpt-oss-20b/artifacts/gate-Q4_K_M.json (sha256 `c6bc929ca3c5d016271a90c0e6844f832034af313cd83ca4a0ac63e5e5b64a0e`)  
+- Conclusion: **failed**; this entry is append-only and does not replace earlier observations.
+- Budget: 4096 output tokens, 900 s per request.
+- Limitation (model): `text/chat_stream_greedy`, same behaviour in llama.cpp 4066b9d40. The reasoning repeats until the token cap in llama.cpp too: same ratio (0.97) and same 2607 4-grams.
