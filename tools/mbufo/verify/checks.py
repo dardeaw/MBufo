@@ -703,11 +703,22 @@ class _Runner:
             q_b = prefix + "\nQuestion: what reference number appeared at the top? Reply briefly."
             q_c = prefix + "\nQuestion: repeat only the reference number you read above."
 
+            # Only C has to finish its answer. A, its repeat and B measure prefix
+            # reuse; letting a thinking model finish them took most of the gate.
+            probe_tokens = min(256, self.max_tokens)
+
+            def _text(reply: dict[str, Any]) -> tuple[str, str]:
+                message = reply["choices"][0]["message"]
+                return (
+                    (message.get("reasoning_content") or "").strip(),
+                    (message.get("content") or "").strip(),
+                )
+
             r1 = self.client.chat(
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": self.max_tokens,
+                    "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
             )
@@ -721,7 +732,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": self.max_tokens,
+                    "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_a}],
                 }
             )
@@ -736,7 +747,7 @@ class _Runner:
                 {
                     "model": self.model,
                     "temperature": 0,
-                    "max_tokens": self.max_tokens,
+                    "max_tokens": probe_tokens,
                     "messages": [{"role": "user", "content": q_b}],
                 }
             )
@@ -744,7 +755,7 @@ class _Runner:
             u3 = r3.get("usage") or {}
             cached3 = extract_cached_tokens(u3)
             c3 = (r3["choices"][0]["message"].get("content") or "").strip()
-            assert_clean_text(c3, "cache B extend")
+            assert_clean_text(c3, "cache B extend", allow_empty=True)
 
             r4 = self.client.chat(
                 {
@@ -777,10 +788,10 @@ class _Runner:
                     f"extended prefix recompute ratio too high: recomputed={recomputed_extend}/{p1} "
                     f"({extend_ratio:.3f} >= {self.max_recompute_ratio:.3f}, cached3={cached3}, cached4={cached4})"
                 )
-            if c1 and c2 and c1 != c2:
-                raise GateFailure(f"greedy repeat diverged: cold={c1!r} warm={c2!r}")
-            if salt not in c3 or salt not in c4:
-                raise GateFailure(f"cache B/C lost reference number {salt}: c3={c3!r} c4={c4!r}")
+            if _text(r1) != _text(r2):
+                raise GateFailure(f"greedy repeat diverged: cold={_text(r1)!r} warm={_text(r2)!r}")
+            if salt not in c4:
+                raise GateFailure(f"cache C lost reference number {salt}: c4={c4!r}")
             return (
                 f"prompt={p1} recomputed_repeat={recomputed_repeat}/{p2} ({repeat_ratio:.1%}) "
                 f"recomputed_extend={recomputed_extend}/{p1} ({extend_ratio:.1%})",

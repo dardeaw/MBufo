@@ -3649,7 +3649,16 @@ ParsedGeneration ParseStructuredGeneration(
         !tools.empty() && choice != ChatRequest::ToolChoice::kNone
             ? ReasoningToolMarker(raw, ReasoningToolMarkers(markers), quotes)
             : std::string_view::npos;
-    if (call < end) {
+    // A call written inside the envelope is a draft when the envelope still
+    // closes and the model then issues a call after it.
+    bool drafted = false;
+    if (end != std::string_view::npos && call < end) {
+      const auto after = raw.substr(end + env.closer.size());
+      QuoteTracker after_quotes;
+      after_quotes.Reset(after);
+      drafted = EarliestMarker(after, markers, after_quotes) != std::string_view::npos;
+    }
+    if (call < end && !drafted) {
       if (partial && quotes.UnclosedAt(call))
         return parsed;
       parsed.reasoning_content = std::string(raw.substr(0, call));
@@ -3658,7 +3667,8 @@ ParsedGeneration ParseStructuredGeneration(
       // TC_SEPARATOR); it belongs to the boundary, not to the content.
       raw = AfterReasoningSeparator(raw, markers);
     } else {
-      parsed.reasoning_content = std::string(raw.substr(0, end));
+      // The draft's markup must not surface as reasoning text.
+      parsed.reasoning_content = std::string(raw.substr(0, drafted ? call : end));
       if (end == std::string_view::npos)
         return parsed;
       raw.remove_prefix(end + env.closer.size());

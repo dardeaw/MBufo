@@ -2696,6 +2696,57 @@ void TestInitialOutputPhases() {
   }
 }
 
+void TestDraftToolCallInReasoningRunsOnce() {
+  const std::string call =
+      "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n"
+      "<atem:parameter name=\"city\">Rome</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+  // A draft followed by the real call runs once; a model that only calls
+  // inside its reasoning still gets that call.
+  for (const std::string& text : {"Draft: " + call + "\nCheck it.\n</think>Checking.\n\n" + call,
+                                  "I will call.\n" + call + "\n</think>\n"}) {
+    FakeBackend streaming;
+    streaming.tool_format = mbufo::sampling::JsonConstraint::ToolFormat::kAtem;
+    streaming.initial_output_state_override = FakeBackend::InitialOutputState::kReasoning;
+    for (const char byte : text) streaming.pieces.emplace_back(1, byte);
+    const auto streamed = mbufo::server::HandleOpenAiChat(Request(R"({
+          "model":"test-model",
+          "messages":[{"role":"user","content":"weather in Rome"}],
+          "tools":[{"type":"function","function":{"name":"get_weather",
+            "parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],
+          "stream":true
+        })"),
+                                                         streaming);
+    std::string events;
+    streamed.streaming_body([&](std::string_view chunk) {
+      events += chunk;
+      return true;
+    });
+    std::size_t named = 0;
+    for (auto at = events.find("\"name\":\"get_weather\""); at != std::string::npos;
+         at = events.find("\"name\":\"get_weather\"", at + 1))
+      ++named;
+    Expect(named == 1, "a drafted tool call is not streamed twice");
+    Expect(events.find("atem:") == std::string::npos, "draft markup is not streamed as text");
+    FakeBackend backend;
+    backend.tool_format = mbufo::sampling::JsonConstraint::ToolFormat::kAtem;
+    backend.initial_output_state_override = FakeBackend::InitialOutputState::kReasoning;
+    backend.pieces = {text};
+    const auto response = mbufo::server::HandleOpenAiChat(Request(R"({
+          "model":"test-model",
+          "messages":[{"role":"user","content":"weather in Rome"}],
+          "tools":[{"type":"function","function":{"name":"get_weather",
+            "parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}],
+          "stream":false
+        })"),
+                                                         backend);
+    Expect(response.status == 200, "reasoning tool request succeeds");
+    const auto output = mbufo::json::parse(response.body);
+    const auto* calls = output.find("choices")->items()[0].find("message")->find("tool_calls");
+    Expect(calls != nullptr && calls->items().size() == 1, "a drafted tool call is not executed twice");
+    Expect(response.body.find("atem:") == std::string::npos, "draft markup is not returned as text");
+  }
+}
+
 void TestReasoningAnswerSeparator() {
   using mbufo::json::Value;
   for (const bool thinking : {false, true})
@@ -7176,6 +7227,7 @@ int main() {
   TestPiNativeDeepSeekThinkingObject();
   TestStreamingPromptOpenedReasoning();
   TestInitialOutputPhases();
+  TestDraftToolCallInReasoningRunsOnce();
   TestReasoningAnswerSeparator();
   TestConflictingReasoningControlsAreRejected();
   TestToolCallsAreStructured();
