@@ -5340,14 +5340,17 @@ bool Model::EnsureJointScratch(std::uint32_t vocab_rows,
 }
 
 namespace {
-// Measured costs of a joint round in milliseconds. Passes beyond 8 rows take
-// the wide kernels: a step up, then almost flat.
+// Costs of a joint round in milliseconds, fitted on Strix Halo with the Q4
+// targets. They stay constant on purpose: logits differ slightly with the
+// number of rows in a pass, so planning from live timings let the same greedy
+// request answer differently from run to run. Passes beyond 8 rows take the
+// wide kernels.
 double JointPassMs(std::size_t rows) {
   const auto r = static_cast<double>(rows);
-  return rows <= 8 ? 24.0 + 5.8 * r : 76.0 + 1.4 * r;
+  return rows <= 8 ? 22.0 + 5.3 * r : 60.0 + 3.6 * r;
 }
 double JointDraftMs(std::size_t lanes) {
-  return lanes == 0 ? 0.0 : 5.0 + 1.75 * static_cast<double>(lanes);
+  return lanes == 0 ? 0.0 : 3.9 + 1.5 * static_cast<double>(lanes);
 }
 // Acceptance measured against the selector's confidence.
 double ExpectedAccept(float confidence) {
@@ -5360,22 +5363,15 @@ double ExpectedAccept(float confidence) {
 }
 }  // namespace
 
-void Session::PlanJointDrafts(
-    std::span<const DraftChain> chains, std::span<const std::uint32_t> limits,
-    std::size_t drafted, std::span<std::uint32_t> drafts,
-    const speculative::PassCostCalibrator* costs) {
+void Session::PlanJointDrafts(std::span<const DraftChain> chains,
+                              std::span<const std::uint32_t> limits,
+                              std::size_t drafted,
+                              std::span<std::uint32_t> drafts) {
   const std::size_t n = chains.size();
   std::ranges::fill(drafts, 0U);
-  const auto verify_ms = [&](std::size_t rows) {
-    const double prior = JointPassMs(rows);
-    return costs != nullptr ? costs->EstimateVerifyMs(rows, prior) : prior;
-  };
-  const auto draft_ms = [&](std::size_t lanes) {
-    const double prior = JointDraftMs(lanes);
-    return costs != nullptr ? costs->EstimateDraftMs(lanes, prior) : prior;
-  };
   const auto keep = speculative::PlanDraftsWithDraftCost(
-      chains, limits, drafted, DsparkBatch::kMaxRows, verify_ms, draft_ms);
+      chains, limits, drafted, DsparkBatch::kMaxRows, JointPassMs,
+      JointDraftMs);
   for (std::size_t i = 0; i < n; ++i)
     drafts[i] = static_cast<std::uint32_t>(keep[i]);
 }
@@ -5456,7 +5452,7 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
   for (std::size_t i = 0; i < n; ++i)
     rounds[i].session->joint_accept_.FillReach(chains[i]);
   PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n), 0,
-                  std::span(lengths).first(n), &model.joint_.costs);
+                  std::span(lengths).first(n));
   std::array<bool, kMaxJointRounds> probed{};
   for (std::size_t i = 0; i < n; ++i) {
     Session& s = *rounds[i].session;
@@ -5483,16 +5479,10 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
   }
   const ModelWeights& w = *model.weights_;
   if (drafting != 0 && model.joint_.drafter != nullptr) {
-    const auto draft_t0 = std::chrono::steady_clock::now();
     if (!model.joint_.drafter->DraftBlocks(
             std::span(drafts).first(drafting), w.token_embd, w.output,
             w.token_embd_norm, lead.stream_, error_msg))
       return core::engine::BatchExecStatus::kError;
-    const double draft_ms =
-        std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - draft_t0)
-            .count();
-    model.joint_.costs.ObserveDraftMs(drafting, draft_ms, JointDraftMs(drafting));
   } else {
     for (std::size_t i = 0; i < n; ++i) {
       if (lengths[i] == 0)
@@ -5534,7 +5524,7 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
       }
     }
     PlanJointDrafts(std::span(chains).first(n), std::span(limits).first(n),
-                    drafting, std::span(lengths).first(n), &model.joint_.costs);
+                    drafting, std::span(lengths).first(n));
     for (std::size_t i = 0; i < n; ++i) {
       if (limits[i] == 0)
         continue;
@@ -5566,7 +5556,6 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
     }
   }
   const auto rows = static_cast<std::uint32_t>(tokens.size());
-  const auto verify_t0 = std::chrono::steady_clock::now();
   for (const Segment& seg : lead.segs_) {
     if (seg.n > 1U &&
         !seg.session->KeepRingRows(seg.pos, seg.n, lead.stream_, error_msg))
@@ -5593,11 +5582,6 @@ core::engine::BatchExecStatus Session::SpeculativeRoundBatch(
         joint.argmax, rows, lead.vocab_rows_, stream);
   }
   WaitStream(stream);
-  const double verify_ms =
-      std::chrono::duration<double, std::milli>(
-          std::chrono::steady_clock::now() - verify_t0)
-          .count();
-  model.joint_.costs.ObserveVerifyMs(rows, verify_ms, JointPassMs(rows));
   if (verifying && !Check(hipMemcpyAsync(argmax.data(), joint.argmax,
                                          rows * sizeof(std::int32_t),
                                          hipMemcpyDeviceToHost, stream),

@@ -2344,7 +2344,7 @@ std::size_t DsparkSession::SnapshotBytes(std::uint32_t pos) const noexcept {
   const std::size_t kv_dim =
       static_cast<std::size_t>(mi.kv_heads) * mi.head_dim;
   std::size_t total = 0;
-  for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i)
+  for (std::uint32_t i = 0; i < impl_->model->NumLayers(); ++i)
     total += 2ULL * (clamped - FirstContextRow(i, clamped)) * kv_dim *
              sizeof(std::uint16_t);
   if (impl_->d_markov_ctx != nullptr) {
@@ -2447,7 +2447,7 @@ bool DsparkSession::SaveSnapshot(std::uint32_t pos, Snapshot* out,
     return CheckHip(im.snap_copier->ToHost(dst_vec_data, src_dev, bytes),
                     error_msg, what);
   };
-  for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
+  for (std::uint32_t i = 0; i < impl_->model->NumLayers(); ++i) {
     const std::size_t skip =
         static_cast<std::size_t>(FirstContextRow(i, pos)) * out->kv_dim;
     out->k_ctx[i].resize(kv_elems - skip);
@@ -2496,7 +2496,7 @@ bool DsparkSession::RestoreSnapshot(const Snapshot& snap,
     return false;
   }
   const std::size_t kv_elems = static_cast<std::size_t>(snap.pos) * snap.kv_dim;
-  for (std::uint32_t i = 0; i < DsparkModel::kNumLayers; ++i) {
+  for (std::uint32_t i = 0; i < impl_->model->NumLayers(); ++i) {
     const std::size_t skip =
         static_cast<std::size_t>(FirstContextRow(i, snap.pos)) * snap.kv_dim;
     const std::size_t elems = kv_elems - skip;
