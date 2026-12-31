@@ -191,7 +191,6 @@ class Model final : public std::enable_shared_from_this<Model>,
     float* logits{nullptr};                // [DsparkBatch::kMaxRows, vocab]
     std::int32_t* argmax{nullptr};
     void* argmax_scratch{nullptr};
-    speculative::PassCostCalibrator costs;
   };
   JointScratch joint_;
   [[nodiscard]] bool EnsureJointScratch(std::uint32_t vocab_rows,
@@ -644,11 +643,10 @@ private:
   // Verify lengths with the most expected tokens per unit of time. `limits`
   // holds each lane's cap. `drafted` lanes already paid for their proposals;
   // 0 charges each chosen lane for drafting.
-  static void PlanJointDrafts(
-      std::span<const DraftChain> chains,
-      std::span<const std::uint32_t> limits, std::size_t drafted,
-      std::span<std::uint32_t> drafts,
-      const speculative::PassCostCalibrator* costs = nullptr);
+  static void PlanJointDrafts(std::span<const DraftChain> chains,
+                              std::span<const std::uint32_t> limits,
+                              std::size_t drafted,
+                              std::span<std::uint32_t> drafts);
   // Drops the padding rows at the end of the vocabulary from `rows` rows.
   [[nodiscard]] bool MaskPadding(float* logits, std::size_t rows,
                                  std::string* error_msg);

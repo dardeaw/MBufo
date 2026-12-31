@@ -44,6 +44,22 @@ gates, MoE, router ids/weights/logits, post-convs).
    block sum had a second race (its result reused the slot of the next sum),
    fixed at the same time.
 
+8. **Draft length planned from live timings** (`engine.cpp`): each speculative
+   round chose its number of verified rows from measured milliseconds. Logits
+   differ slightly with the row count, so with a draft loaded the same greedy
+   request could answer differently when the machine was busy. The planner now
+   uses fixed costs.
+9. **DFlash2 context missing from cache snapshots** (`dspark.hip`): snapshots
+   kept three drafter layers, but DFlash2 has five. When another session
+   continued from a cached prompt, the last two layers still held an earlier
+   prompt, so drafts, round sizes and sometimes the greedy text changed.
+   Snapshots now keep every layer.
+
+With both fixes, repeats of a greedy request return the same tokens and the
+same token log-probabilities: five repeats while a second server competed for
+the GPU, and three repeats (one cold, two cached) of five prompts across two
+sessions.
+
 ## KV cache modes
 
 `f16`, `q8` and `k8v4` were checked with prompts of 138, 255, 480,
@@ -82,6 +98,15 @@ long lookups matter most. Keys never go below 8-bit: `k4v8` runs as `q8` and
 - **Reference `hs48` is stale** in transformers `output_hidden_states`
   (equals L22 output, not L23 output; proven by hooking the forward, whose
   true output the engine matches to 5%). Do not compare against `hs48`.
+
+- **"Email ops@example.com ..." calls `search_docs` first**: the tool ladder's
+  email task fails at most prompt lengths. llama.cpp 4066b9d40 with the same weights (metadata and loop
+  tensor names converted to its `inkling2_loop` layout) builds the same prompt
+  length and picks `search_docs` in 11 of 12 requests, so this is the model's
+  choice. Weather and search tasks pass.
+- **Drafting is repeatable, not identical to plain decoding**: greedy output
+  with a draft can differ from output with `--speculative off`, because
+  multi-row passes round differently.
 
 ## Replay
 
