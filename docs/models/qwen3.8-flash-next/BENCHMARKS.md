@@ -46,3 +46,28 @@ default prompt (repeat code, then write an article), 256 output tokens, temp 0,
 | 2 | 4 | 83.3 | 47.0 | 21.5 / 21.8 ms | 6.13 / 6.21 s | 677 |
 | 4 | 20 | 99.5 | 29.2 | 35.9 / 37.8 ms | 10.14 / 10.34 s | 673 |
 | 8 | 40 | 112.5 | 17.1 | 62.8 / 67.4 ms | 17.78 / 18.33 s | 685 |
+
+## DFlash2 against MTP
+
+Same target file, `-c 32768 --sessions 4 --kv-quant q8`,
+thinking off, 400 output tokens, one run per draft on an otherwise idle
+machine. Drafts: `Qwen3.8-Flash-Next-DFlash2-Q4_K_M` and
+`mtp-Qwen3.8-Flash-Next-shared-Q8_0`. Geometric mean of each request's decode
+tok/s over eight prompts (code, Chinese, JSON, math, prose, C++, SQL,
+explanation); four at a time in the C4 rows.
+
+| Case | MTP | DFlash2 | Change |
+| --- | ---: | ---: | ---: |
+| 1 request, sampled (7 prompts) | 46.8 | 64.0 | +37% |
+| 1 request, greedy | 57.7 | 68.4 | +19% |
+| 4 requests, sampled, each | 20.4 | 23.4 | +15% |
+| 4 requests, greedy, each | 25.1 | 27.0 | +8% |
+| 15.7K-token prompt, greedy (2 prompts) | 48.6 | 56.9 | +17% |
+
+The first row leaves out the C++ prompt, whose sampled answer stopped after 44
+tokens with MTP. Least free memory during the run was 27.0 GB with MTP and
+34.8 GB with DFlash2.
+
+Greedy text is not always the same as without a draft on this file, with either
+draft: of eight single requests, MTP matched plain decoding on three and
+DFlash2 on one. Each first difference was between two likely next tokens.

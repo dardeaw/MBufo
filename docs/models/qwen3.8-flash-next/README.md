@@ -2,7 +2,7 @@
 
 Hybrid recurrent/QSA mixture-of-experts text/image model on gfx1151.
 Supported target: `unsloth/Qwen3.8-Flash-Next-GGUF`, **UD-Q4_K_XL** (four shards).
-Optional shared-Q8 MTP predictor; optional BF16 vision projector.
+Optional DFlash2 or shared-Q8 MTP draft; optional BF16 vision projector.
 Original unquantized-model and GGUF-conversion parity remain unqualified.
 
 [Benchmarks](BENCHMARKS.md) · [Quality](QUALITY.md)
@@ -16,6 +16,8 @@ nix develop -c hf download unsloth/Qwen3.8-Flash-Next-GGUF \
   --revision 38bb39ee97821de2c9009abb7e93950eec396e66 \
   --include "UD-Q4_K_XL/*" "MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf" "mmproj-BF16.gguf" \
   --local-dir models/qwen3.8-flash-next
+nix develop -c hf download incoai/Qwen3.8-Flash-Next-DFlash2-GGUF \
+  --include "*Q4_K_M.gguf" --local-dir models/qwen3.8-flash-next/DFlash2
 nix build
 MODEL=/path/to/first-target-shard.gguf
 MTP=/path/to/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
@@ -24,9 +26,26 @@ MTP=/path/to/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf
   --mtp-model "$MTP" --sessions 2 --context 32768
 ```
 
+## Which draft is used
+
+With no draft option, `mbufo serve llm` and the admin page look for a draft in
+the model's folder and one level up, and take the first that fits:
+
+1. `DFlash2/*Flash-Next-DFlash2*Q4_K_M*.gguf` (or the same file without the
+   subfolder), when the target's token embedding and output head are Q8_0.
+   DFlash2 cannot load over any other pair.
+2. `MTP/mtp-*.gguf`.
+
+`--speculative mtp --mtp-model FILE` keeps MTP and `--speculative off` turns
+drafting off. DFlash2 was faster than MTP in every case
+[measured](BENCHMARKS.md#dflash2-against-mtp), and its file is 0.35 GB instead
+of 2.8 GB. The MTP sections below apply when MTP is the draft.
+
+## MTP
+
 The loader discovers the remaining shards. Omit the speculative options for AR;
 AR sessions allocate no predictor state even if a shared model has MTP loaded.
-Adaptive MTP is default, with `--draft-tokens` capping 1–7 proposals. Eligible
+MTP drafting is adaptive, with `--draft-tokens` capping 1–7 proposals. Eligible
 requests draft over the first 98,304 token IDs plus a 1,024-row table containing
 special tokens and other tokens already used by the request. The full head
 remains the fallback when the anchor or two of the last 32 committed tokens

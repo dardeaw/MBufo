@@ -34,7 +34,8 @@
     "repos": [
      "unsloth/Qwen3.8-Flash-Next-GGUF",
      "kingjones777/Qwen3.8-Flash-Next-ROCmFP4-STRIX-GGUF",
-     "AtomicChat/Qwen3.8-Flash-Next-GGUF"
+     "AtomicChat/Qwen3.8-Flash-Next-GGUF",
+     "incoai/Qwen3.8-Flash-Next-DFlash2-GGUF"
     ],
     "url": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF",
     "is_search_url": false
@@ -78,6 +79,7 @@
    ],
    "recommended_backend": "gpu_hip",
    "speculative": [
+    "dflash2",
     "mtp"
    ],
    "kv_cache": [
