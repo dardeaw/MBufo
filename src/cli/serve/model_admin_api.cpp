@@ -1465,6 +1465,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     if (is_qwen38_flash_next || is_gemma4_26b || is_tiel_coder ||
         is_nemochonk || id_lower.find("gemma-4-12b") != std::string::npos) {
       supported_spec.push_back("mtp");
+      if (is_qwen38_flash_next)
+        supported_spec.push_back("dflash2");
     } else if (is_qwen38_27b || is_glimmer) {
       supported_spec.push_back("dflash2");
     } else if (is_deepseek_v4 || is_hy4_flash) {

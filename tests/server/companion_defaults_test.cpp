@@ -3,9 +3,11 @@
 
 #include "src/cli/serve/companion_defaults.hpp"
 
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -19,6 +21,37 @@ void Expect(bool c, std::string_view m) {
 void Touch(const std::filesystem::path& p) {
   std::filesystem::create_directories(p.parent_path());
   std::ofstream(p) << "x";
+}
+// A GGUF whose embedding and output head have the given tensor type.
+void WriteTarget(const std::filesystem::path& p, std::uint32_t type,
+                 std::uint64_t bytes) {
+  std::filesystem::create_directories(p.parent_path());
+  std::string b = "GGUF";
+  const auto num = [&](auto v) {
+    b.append(reinterpret_cast<const char*>(&v), sizeof v);
+  };
+  const auto str = [&](std::string_view s) {
+    num(std::uint64_t{s.size()});
+    b += s;
+  };
+  num(std::uint32_t{3});
+  num(std::uint64_t{2});
+  num(std::uint64_t{1});
+  str("general.architecture");
+  num(std::uint32_t{8});
+  str("qwen4exp");
+  std::uint64_t offset = 0;
+  for (const char* name : {"token_embd.weight", "output.weight"}) {
+    str(name);
+    num(std::uint32_t{1});
+    num(std::uint64_t{32});
+    num(type);
+    num(offset);
+    offset += (bytes + 31) / 32 * 32;
+  }
+  b.resize((b.size() + 31) / 32 * 32);
+  b.resize(b.size() + offset);
+  std::ofstream(p, std::ios::binary) << b;
 }
 }  // namespace
 
@@ -105,6 +138,29 @@ int main() {
                                          "mtp-Qwen4-35B-A3B-Q8_0.gguf",
            "qwen4 35B and swift -> base MTP draft");
   }
+
+  // Qwen3.8 Flash-Next: DFlash2 before MTP, drafts one level up, and only for
+  // a target the draft can run with.
+  const fs::path fn = root / "qwen3.8-flash-next";
+  const fs::path fn_q8 = fn / "rocmfp4" / "Qwen3.8-Flash-Next-Q8-head.gguf";
+  const fs::path fn_f16 = fn / "f16" / "Qwen3.8-Flash-Next-F16-head.gguf";
+  WriteTarget(fn_q8, 8, 34);
+  WriteTarget(fn_f16, 1, 64);
+  Expect(CompanionDefaultsFor("qwen4exp", fn_q8).speculative.empty(),
+         "flash-next without a draft -> off");
+  Touch(fn / "MTP" / "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf");
+  Touch(fn / "DFlash2" / "Qwen3.8-Flash-Next-DFlash2-Q8_0.gguf");
+  Expect(
+      CompanionDefaultsFor("qwen4exp", fn_q8).speculative == "mtp",
+      "flash-next: a DFlash2 quant the engine cannot read -> MTP one level up");
+  Touch(fn / "DFlash2" / "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf");
+  d = CompanionDefaultsFor("qwen4exp", fn_q8);
+  Expect(d.speculative == "dflash2" &&
+             fs::path(d.draft_model_path).filename() ==
+                 "Qwen3.8-Flash-Next-DFlash2-Q4_K_M.gguf",
+         "flash-next -> DFlash2 before MTP");
+  Expect(CompanionDefaultsFor("qwen4exp", fn_f16).speculative == "mtp",
+         "flash-next without Q8_0 embedding and head -> MTP");
 
   // Qwen3.8-27B: DFlash2 beside the model; other qwen35 models have no draft.
   Touch(root / "q27" / "Qwen3.8-27B-DFlash2-Q4_K_M.gguf");

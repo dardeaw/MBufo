@@ -14,9 +14,14 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
+
+#include "src/core/gguf_reader.hpp"
 
 namespace mbufo::server {
 
@@ -136,6 +141,31 @@ namespace detail {
   return off >= n;  // ran out of buffer mid-table: assume compatible
 }
 
+/// Flash-Next drafts with DFlash2 only over a Q8_0 token embedding and output
+/// head; the engine refuses to load any other pair. Remembered per file, since
+/// the admin page asks on every listing.
+[[nodiscard]] inline bool TakesFlashNextDflash2(
+    const std::filesystem::path& model) {
+  static std::mutex mutex;
+  static std::map<std::pair<std::string, std::filesystem::file_time_type>, bool>
+      known;
+  std::error_code ec;
+  const auto key = std::make_pair(model.string(),
+                                  std::filesystem::last_write_time(model, ec));
+  if (ec)
+    return false;
+  const std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = known.find(key); it != known.end())
+    return it->second;
+  std::string error;
+  const auto reader = core::GgufReader::OpenFile(model.string(), &error);
+  const auto q8 = [&](std::string_view name) {
+    const auto* tensor = reader->FindTensor(name);
+    return tensor != nullptr && tensor->type == core::GgmlType::kQ8_0;
+  };
+  return known[key] = reader && q8("token_embd.weight") && q8("output.weight");
+}
+
 /// Prefer the file whose name contains `preferred` (lowercase), else the first.
 [[nodiscard]] inline std::string Pick(
     const std::vector<std::filesystem::path>& files,
@@ -190,6 +220,30 @@ namespace detail {
     auto mtp = detail::GgufWithPrefix(dir / "MTP", "mtp-");
     if (mtp.empty())
       mtp = detail::GgufWithPrefix(dir, "mtp-");
+    // Flash-Next: incoai's DFlash2 measured faster than MTP. Its weights often
+    // sit in a quant folder with the drafts one level up.
+    if (detail::LowerAscii(model_path.filename().string())
+            .find("qwen3.8-flash-next") != std::string::npos) {
+      const auto up = dir.parent_path();
+      for (const auto& at : {dir / "DFlash2", dir, up / "DFlash2", up}) {
+        auto drafts = detail::GgufContaining(at, "flash-next-dflash2");
+        // The engine reads the Q4_K_M recipe only.
+        std::erase_if(drafts, [](const std::filesystem::path& p) {
+          return detail::LowerAscii(p.filename().string()).find("q4_k_m") ==
+                 std::string::npos;
+        });
+        if (drafts.empty())
+          continue;
+        if (detail::TakesFlashNextDflash2(model_path)) {
+          out.speculative = "dflash2";
+          out.draft_model_path = drafts.front().string();
+          return out;
+        }
+        break;
+      }
+      if (mtp.empty())
+        mtp = detail::GgufWithPrefix(up / "MTP", "mtp-");
+    }
     // Swift keeps the base model's MTP head and ships no file of its own.
     if (mtp.empty() && detail::LowerAscii(model_path.filename().string())
                                .find("swift-qwen4-35b") != std::string::npos)
