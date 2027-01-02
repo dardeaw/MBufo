@@ -125,7 +125,7 @@ struct PrefillCancelled : std::runtime_error {
 class SessionSnapshot {
 public:
   [[nodiscard]] std::size_t SizeBytes() const {
-    return data_.size() + history_.size() * sizeof(std::int32_t);
+    return rows_.size() + state_bytes_ + history_.size() * sizeof(std::int32_t);
   }
   [[nodiscard]] std::size_t position() const { return position_; }
 
@@ -134,7 +134,10 @@ private:
   std::size_t position_{0};
   std::size_t mtp_rows_{0};
   std::vector<std::int32_t> history_;
-  std::vector<unsigned char> data_;
+  std::vector<unsigned char> rows_;  ///< K/V/indexer rows, block by block
+  /// Everything else (PassFrontier::data), shared with the pass that made it.
+  std::shared_ptr<const unsigned char[]> state_;
+  std::size_t state_bytes_{0};
 };
 
 /// Host copy of what a session at `position` holds besides its K/V/indexer
@@ -143,7 +146,7 @@ private:
 /// it makes a snapshot of that position possible after the pass.
 struct PassFrontier {
   std::size_t position{0};
-  std::unique_ptr<unsigned char[]> data;
+  std::shared_ptr<const unsigned char[]> data;
 };
 
 class Session {
@@ -226,11 +229,14 @@ public:
 private:
   friend class Engine;
   friend class SessionStateAccess;  // the cache's row/state copies
-  [[nodiscard]] std::size_t SnapshotBytes(std::size_t rows,
-                                          std::size_t mtp_rows) const;
-  /// `frontier` null: the private state is the session's current one.
-  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(
-      std::size_t position, std::size_t mtp_rows, const PassFrontier* frontier,
+  /// Host bytes of the K/V/indexer rows and of everything else.
+  [[nodiscard]] std::size_t RowBytes(std::size_t rows,
+                                     std::size_t mtp_rows) const;
+  [[nodiscard]] std::size_t StateBytes() const;
+  /// A snapshot of the first rows around `state` (StateBytes() of it).
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveRows(
+      std::size_t position, std::size_t mtp_rows,
+      std::shared_ptr<const unsigned char[]> state,
       hip::PinnedCopier& copier) const;
   /// Backs K/V/indexer rows [first, end) before they are written.
   void BackRows(std::size_t first, std::size_t end);

@@ -717,31 +717,52 @@ void CheckCopy(hipError_t e, const char* what) {
 }  // namespace
 
 std::size_t Session::SnapshotBytes() const {
-  return SnapshotBytes(pos_, mtp_rows_);
+  return RowBytes(pos_, mtp_rows_) + StateBytes();
 }
 
 std::size_t Session::SnapshotBytesAt(std::size_t position) const {
-  return SnapshotBytes(position, position > 0 ? position - 1 : 0);
+  return RowBytes(position, position > 0 ? position - 1 : 0) + StateBytes();
 }
 
-std::size_t Session::SnapshotBytes(std::size_t rows,
-                                   std::size_t mtp_rows) const {
+std::size_t Session::RowBytes(std::size_t rows, std::size_t mtp_rows) const {
+  const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
+  std::size_t total = h_last_ != nullptr ? mtp_rows : 0;
+  for (const Mqa& m : mqa)
+    if (m.k != nullptr)
+      total += rows;
+  return total * L.mqa_row_bytes;
+}
+
+std::size_t Session::StateBytes() const {
   const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
   std::size_t bytes = L.logits_bytes;
-  for (std::size_t i = 0; i < mqa.size(); ++i) {
-    if (mqa[i].k != nullptr)
-      bytes += rows * L.mqa_row_bytes;
-    if (gdp[i].state != nullptr)
+  for (const Gdp& g : gdp)
+    if (g.state != nullptr)
       bytes += L.gdp_state_bytes + L.gdp_conv_bytes;
-  }
-  if (h_last_ != nullptr)
-    bytes += mtp_rows * L.mqa_row_bytes + L.h_last_bytes;
-  return bytes;
+  return bytes + (h_last_ != nullptr ? L.h_last_bytes : 0);
 }
 
 std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
     hip::PinnedCopier& copier) const {
-  return SaveSnapshot(pos_, mtp_rows_, nullptr, copier);
+  const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
+  auto state = std::make_shared_for_overwrite<unsigned char[]>(StateBytes());
+  unsigned char* out = state.get();
+  const auto put = [&](const float* src, std::size_t bytes, const char* what) {
+    CheckCopy(copier.ToHost(out, src, bytes), what);
+    out += bytes;
+  };
+  for (const Gdp& g : gdp) {
+    if (g.state != nullptr) {
+      put(g.state, L.gdp_state_bytes, "gdp state");
+      put(g.conv, L.gdp_conv_bytes, "gdp conv");
+    }
+  }
+  put(logits_, L.logits_bytes, "logits");
+  if (h_last_ != nullptr)
+    put(h_last_, L.h_last_bytes, "h_last");
+  auto snap = SaveRows(pos_, mtp_rows_, std::move(state), copier);
+  snap->history_ = history_;
+  return snap;
 }
 
 std::unique_ptr<SessionSnapshot> Session::SaveSnapshotAt(
@@ -750,35 +771,23 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshotAt(
   if (position == 0 || position > pos_ || history_.size() < position ||
       (h_last_ != nullptr && mtp_rows_ + 1 < position) || !frontier.data)
     throw std::logic_error("nemochonk: no state for a snapshot inside a pass");
-  return SaveSnapshot(position, position - 1, &frontier, copier);
+  auto snap = SaveRows(position, position - 1, frontier.data, copier);
+  snap->history_.assign(history_.begin(), history_.begin() + position);
+  return snap;
 }
 
-std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
-    std::size_t position, std::size_t mtp_rows, const PassFrontier* frontier,
+std::unique_ptr<SessionSnapshot> Session::SaveRows(
+    std::size_t position, std::size_t mtp_rows,
+    std::shared_ptr<const unsigned char[]> state,
     hip::PinnedCopier& copier) const {
   const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
   auto snap = std::make_unique<SessionSnapshot>();
   snap->position_ = position;
   snap->mtp_rows_ = h_last_ != nullptr ? mtp_rows : 0;
-  snap->history_ = history_;
-  if (frontier != nullptr)
-    snap->history_.resize(position);
-  snap->data_.resize(SnapshotBytes(position, mtp_rows));
-  unsigned char* out = snap->data_.data();
-  const unsigned char* kept =
-      frontier != nullptr ? frontier->data.get() : nullptr;
-  // State that is not addressed by row: the session's own, or the frontier's
-  // copy, which lists the same pieces in this order.
-  const auto state_out = [&](const float* live, std::size_t bytes,
-                             const char* what) {
-    if (kept != nullptr) {
-      std::memcpy(out, kept, bytes);
-      kept += bytes;
-    } else {
-      CheckCopy(copier.ToHost(out, live, bytes), what);
-    }
-    out += bytes;
-  };
+  snap->state_ = std::move(state);
+  snap->state_bytes_ = StateBytes();
+  snap->rows_.resize(RowBytes(position, mtp_rows));
+  unsigned char* out = snap->rows_.data();
   const auto rows_out = [&](const Mqa& m, std::size_t rows) {
     const std::size_t kb = rows * L.k_row_bytes;
     const std::size_t vb = rows * L.v_row_bytes;
@@ -790,19 +799,11 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
     CheckCopy(copier.ToHost(out, m.idx, ib), "idx");
     out += ib;
   };
-  for (std::size_t i = 0; i < mqa.size(); ++i) {
-    if (mqa[i].k != nullptr)
-      rows_out(mqa[i], position);
-    if (gdp[i].state != nullptr) {
-      state_out(gdp[i].state, L.gdp_state_bytes, "gdp state");
-      state_out(gdp[i].conv, L.gdp_conv_bytes, "gdp conv");
-    }
-  }
-  state_out(logits_, L.logits_bytes, "logits");
-  if (h_last_ != nullptr) {
+  for (const Mqa& m : mqa)
+    if (m.k != nullptr)
+      rows_out(m, position);
+  if (h_last_ != nullptr)
     rows_out(mtp, mtp_rows);
-    state_out(h_last_, L.h_last_bytes, "h_last");
-  }
   return snap;
 }
 
@@ -818,7 +819,7 @@ void Session::RestoreSnapshot(const SessionSnapshot& snap,
     BackRows(0, pos);
   if (h_last_ != nullptr && mtp_rows > 0)
     BackMtpRows(0, mtp_rows);
-  const unsigned char* in = snap.data_.data();
+  const unsigned char* in = snap.rows_.data();
   const auto rows_in = [&](const Mqa& m, std::size_t rows) {
     const std::size_t kb = rows * L.k_row_bytes;
     const std::size_t vb = rows * L.v_row_bytes;
@@ -830,24 +831,25 @@ void Session::RestoreSnapshot(const SessionSnapshot& snap,
     CheckCopy(copier.ToDevice(m.idx, in, ib), "idx");
     in += ib;
   };
-  for (std::size_t i = 0; i < mqa.size(); ++i) {
-    if (mqa[i].k != nullptr)
-      rows_in(mqa[i], pos);
-    if (gdp[i].state != nullptr) {
-      CheckCopy(copier.ToDevice(gdp[i].state, in, L.gdp_state_bytes),
-                "gdp state");
-      in += L.gdp_state_bytes;
-      CheckCopy(copier.ToDevice(gdp[i].conv, in, L.gdp_conv_bytes), "gdp conv");
-      in += L.gdp_conv_bytes;
+  for (const Mqa& m : mqa)
+    if (m.k != nullptr)
+      rows_in(m, pos);
+  if (h_last_ != nullptr)
+    rows_in(mtp, mtp_rows);
+  in = snap.state_.get();
+  const auto state_in = [&](float* dst, std::size_t bytes, const char* what) {
+    CheckCopy(copier.ToDevice(dst, in, bytes), what);
+    in += bytes;
+  };
+  for (const Gdp& g : gdp) {
+    if (g.state != nullptr) {
+      state_in(g.state, L.gdp_state_bytes, "gdp state");
+      state_in(g.conv, L.gdp_conv_bytes, "gdp conv");
     }
   }
-  CheckCopy(copier.ToDevice(logits_, in, L.logits_bytes), "logits");
-  in += L.logits_bytes;
-  if (h_last_ != nullptr) {
-    rows_in(mtp, mtp_rows);
-    CheckCopy(copier.ToDevice(h_last_, in, L.h_last_bytes), "h_last");
-    in += L.h_last_bytes;
-  }
+  state_in(logits_, L.logits_bytes, "logits");
+  if (h_last_ != nullptr)
+    state_in(h_last_, L.h_last_bytes, "h_last");
   pos_ = pos;
   mtp_rows_ = mtp_rows;
   history_ = snap.history_;
@@ -2114,9 +2116,10 @@ std::vector<PassFrontier> Engine::PrefillCapture(
   const auto consume = [&](std::size_t i, const PrefillCheckpoint& cp) {
     PassFrontier& f = frontiers[i];
     f.position = cp.position;
-    f.data = std::make_unique_for_overwrite<unsigned char[]>(
+    auto data = std::make_shared_for_overwrite<unsigned char[]>(
         PrefillCheckpointScratchBytes());
-    unsigned char* out = f.data.get();
+    unsigned char* out = data.get();
+    f.data = data;
     const auto put = [&](const float* src, std::size_t floats) {
       const std::size_t bytes = floats * sizeof(float);
       CheckCopy(copier.ToHost(out, src, bytes), "checkpoint");
