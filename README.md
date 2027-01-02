@@ -1,4 +1,4 @@
-# MBufo
+# MBufo Fusion
 
 A high-concurrency, multimodal inference engine for AMD Ryzen AI / XDNA2 APUs (**Strix Halo**, **Gorgon Halo**, **Strix Point**, **Kraken Point / Krackan**) on Linux and Windows, built for fair production serving across GPU, NPU, and CPU backends.
 
