@@ -21,7 +21,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 **核心特點**
 
-- **Fusion（GPU + NPU 合跑同一個模型）**：加上 `--device fusion`，NPU 算 MoE 專家層，GPU 同時算注意力，兩邊一起讀同一份提示。目前支援 Neutrino-2：在 Krackan Point 筆電（Radeon 860M）上，4K 預填 634 tok/s、64K 469 tok/s。需要 XRT 與 NPU kernel 檔，MBufo 不附帶（[效能](docs/models/neutrino-2/BENCHMARKS.md)、[需求](docs/models/neutrino-2/README.md)）。
+- **Fusion（GPU + NPU 合跑同一個模型，實驗功能）**：加上 `--device fusion`，NPU 算 MoE 專家層，GPU 同時算注意力，兩邊一起讀同一份提示。支援的模型會逐步增加。需要 XRT 與 NPU kernel 檔，MBufo 不附帶。
 - **多模型單端口**：GPU 與 NPU 模型並行服務，可於 `/admin` 動態熱載入與卸載（[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)）。
 - **高併發與公平排程**：支援 16 路以上併發、每路最長 256K 上下文，採混合批次與防飢餓排程。
 - **投機解碼**：支援 MTP、DFlash2 與 DSpark 草稿加速單流與多流解碼。

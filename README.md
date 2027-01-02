@@ -20,7 +20,7 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 
 **Key features**
 
-- **Fusion (GPU + NPU in one model)**: with `--device fusion`, the NPU computes MoE experts while the GPU computes attention, so both work on the same prompt. Available for Neutrino-2: 634 tok/s prefill at 4K and 469 at 64K on a Krackan Point laptop (Radeon 860M). Needs XRT and NPU kernel files that MBufo does not distribute ([benchmarks](docs/models/neutrino-2/BENCHMARKS.md), [requirements](docs/models/neutrino-2/README.md)).
+- **Fusion (GPU + NPU in one model, experimental)**: with `--device fusion`, the NPU computes MoE experts while the GPU computes attention, so both work on the same prompt. Supported models are being added step by step. Needs XRT and NPU kernel files that MBufo does not distribute.
 - **Multiple models, one port**: serve GPU and NPU models side by side with hot-swap from `/admin` ([Model Catalog](docs/MODEL_CATALOG.md)).
 - **High concurrency & fair scheduling**: 16+ concurrent streams up to 256K context using mixed-batch, anti-starvation scheduling.
 - **Speculative decoding**: MTP, DFlash2, and DSpark drafting for faster single- and multi-stream decode.
