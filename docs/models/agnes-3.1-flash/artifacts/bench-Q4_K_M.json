@@ -1,0 +1,296 @@
+{
+ "ladder": [
+  {
+   "t": "17:08:57",
+   "target": 2048,
+   "prompt_tokens": 2084,
+   "prefill_tps": 2439.745300658658,
+   "wall_s": 0.9,
+   "wall_tps": 2334.4,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "17:09:01",
+   "target": 4096,
+   "prompt_tokens": 3834,
+   "prefill_tps": 2400.9401901432284,
+   "wall_s": 1.6,
+   "wall_tps": 2346.2,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "17:09:06",
+   "target": 8192,
+   "prompt_tokens": 7697,
+   "prefill_tps": 2481.304079867777,
+   "wall_s": 3.0,
+   "wall_tps": 2531.5,
+   "cached": 256,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "17:09:12",
+   "target": 16384,
+   "prompt_tokens": 16784,
+   "prefill_tps": 2406.747933497719,
+   "wall_s": 6.9,
+   "wall_tps": 2429.4,
+   "cached": 256,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "17:09:22",
+   "target": 32768,
+   "prompt_tokens": 31672,
+   "prefill_tps": 2359.807785170926,
+   "wall_s": 13.3,
+   "wall_tps": 2372.5,
+   "cached": 256,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "17:09:38",
+   "target": 65536,
+   "prompt_tokens": 67035,
+   "prefill_tps": 2300.3637017383594,
+   "wall_s": 29.1,
+   "wall_tps": 2306.1,
+   "cached": 256,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "17:10:10",
+   "target": 131072,
+   "prompt_tokens": 130860,
+   "prefill_tps": 2180.205755251831,
+   "wall_s": 60.0,
+   "wall_tps": 2182.0,
+   "cached": 256,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "17:11:13",
+   "target": 250000,
+   "prompt_tokens": 243155,
+   "prefill_tps": 2046.8049310613449,
+   "wall_s": 118.7,
+   "wall_tps": 2047.7,
+   "cached": 256,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  }
+ ],
+ "decode_mtp": [
+  {
+   "t": "17:13:15",
+   "scen": "prose",
+   "temp": "default",
+   "prompt_tokens": 288,
+   "gen": 256,
+   "decode_tps": 62.759965013516066,
+   "wall_s": 4.4,
+   "wall_tps": 58.41,
+   "draft": [
+    172,
+    72
+   ],
+   "finish": "length",
+   "preview": "Unit 734 stood before the canvas, its optical sensors whirri"
+  },
+  {
+   "t": "17:13:22",
+   "scen": "fib",
+   "temp": "default",
+   "prompt_tokens": 288,
+   "gen": 256,
+   "decode_tps": 87.71698139799986,
+   "wall_s": 3.0,
+   "wall_tps": 84.25,
+   "draft": [
+    250,
+    156
+   ],
+   "finish": "length",
+   "preview": "Here's a Python function to compute the nth Fibonacci number"
+  },
+  {
+   "t": "17:13:28",
+   "scen": "json",
+   "temp": "default",
+   "prompt_tokens": 301,
+   "gen": 256,
+   "decode_tps": 107.41315281138728,
+   "wall_s": 2.5,
+   "wall_tps": 101.85,
+   "draft": [
+    268,
+    186
+   ],
+   "finish": "length",
+   "preview": "```json\n[\n  {\n    \"name\": \"Liam Johnson\",\n    \"age\": 28,\n   "
+  },
+  {
+   "t": "17:13:34",
+   "scen": "code",
+   "temp": "default",
+   "prompt_tokens": 301,
+   "gen": 256,
+   "decode_tps": 88.08652645902137,
+   "wall_s": 3.0,
+   "wall_tps": 84.29,
+   "draft": [
+    214,
+    150
+   ],
+   "finish": "length",
+   "preview": "```python\n\"\"\"Module for merging sorted lists.\"\"\"\n\n\ndef merge"
+  },
+  {
+   "t": "second run",
+   "scen": "repeat",
+   "temp": "default",
+   "prompt_tokens": null,
+   "gen": 256,
+   "decode_tps": 109.64,
+   "wall_s": 2.5,
+   "wall_tps": null,
+   "draft": [
+    262,
+    194
+   ],
+   "finish": "length",
+   "preview": ""
+  }
+ ],
+ "decode_plain": [
+  {
+   "t": "17:18:14",
+   "scen": "prose",
+   "temp": "default",
+   "prompt_tokens": 289,
+   "gen": 256,
+   "decode_tps": 57.23774853985339,
+   "wall_s": 4.7,
+   "wall_tps": 54.47,
+   "draft": [
+    0,
+    0
+   ],
+   "finish": "length",
+   "preview": "Unit 734, known to its workshop companions as \"Seb,\" had bee"
+  },
+  {
+   "t": "17:18:22",
+   "scen": "fib",
+   "temp": "default",
+   "prompt_tokens": 289,
+   "gen": 190,
+   "decode_tps": 56.86395589127822,
+   "wall_s": 3.6,
+   "wall_tps": 52.18,
+   "draft": [
+    0,
+    0
+   ],
+   "finish": "stop",
+   "preview": "Here's a Python function to compute the nth Fibonacci number"
+  },
+  {
+   "t": "17:18:29",
+   "scen": "json",
+   "temp": "default",
+   "prompt_tokens": 303,
+   "gen": 256,
+   "decode_tps": 55.8490916790448,
+   "wall_s": 4.9,
+   "wall_tps": 52.42,
+   "draft": [
+    0,
+    0
+   ],
+   "finish": "length",
+   "preview": "```json\n[\n  {\n    \"name\": \"Liam Johnson\",\n    \"age\": 32,\n   "
+  },
+  {
+   "t": "17:18:37",
+   "scen": "code",
+   "temp": "default",
+   "prompt_tokens": 302,
+   "gen": 256,
+   "decode_tps": 56.48713949881095,
+   "wall_s": 4.7,
+   "wall_tps": 54.97,
+   "draft": [
+    0,
+    0
+   ],
+   "finish": "length",
+   "preview": "```python\n\"\"\"Module for merging sorted lists.\"\"\"\n\n\ndef merge"
+  },
+  {
+   "t": "17:18:44",
+   "scen": "repeat",
+   "temp": "default",
+   "prompt_tokens": 298,
+   "gen": 256,
+   "decode_tps": 56.021205260408266,
+   "wall_s": 4.7,
+   "wall_tps": 54.55,
+   "draft": [
+    0,
+    0
+   ],
+   "finish": "length",
+   "preview": "the quick brown fox jumps over the lazy dog.\nthe quick brown"
+  }
+ ],
+ "decode_mtp_repeat_short": {
+  "t": "17:13:40",
+  "scen": "repeat",
+  "temp": "default",
+  "prompt_tokens": 298,
+  "gen": 219,
+  "decode_tps": 106.65100119620834,
+  "wall_s": 2.2,
+  "wall_tps": 100.34,
+  "draft": [
+   225,
+   164
+  ],
+  "finish": "stop",
+  "preview": "the quick brown fox jumps over the lazy dog.  \nthe quick bro"
+ }
+}

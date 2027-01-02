@@ -34,8 +34,8 @@ mbufo serve llm \
 ```
 
 Pass `--served-model-name`: the files carry the name `Src`, which the server
-would otherwise show as the model id. Like the base model it always thinks;
-requests to turn thinking off run at `low`.
+would otherwise show as the model id. Thinking is controlled as on the base
+model.
 
 ## Status
 

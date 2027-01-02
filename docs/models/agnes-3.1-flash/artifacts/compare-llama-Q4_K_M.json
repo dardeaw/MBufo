@@ -1,0 +1,724 @@
+{
+ "greedy_tokens_vs_llama": [
+  {
+   "config": "mtp-q8",
+   "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+   "finish": "length",
+   "tokens": 4096,
+   "first_repeat": 750,
+   "checked": 405,
+   "same_top": 0.8741,
+   "outside_top10": 0,
+   "gap_over_1.5": 1,
+   "llama_from_762": {
+    "stopped": "limit",
+    "rep": 0.01,
+    "tail": "anch outcome when the branch is resolved. But for speculative execution, the GHR"
+   },
+   "llama_from_810": {
+    "stopped": "limit",
+    "rep": 0.02,
+    "tail": "ltiple history lengths, and confidence-based selection\u2014such as in TAGE\u2014alongside"
+   },
+   "llama_from_950": {
+    "stopped": "limit",
+    "rep": 0.13,
+    "tail": "ting counter, usually 2 bits:\n\n- `00` strongly not taken, `01` weakly not taken,"
+   }
+  },
+  {
+   "config": "mtp-q8",
+   "topic": "a B-tree index works, covering node structure, lookup, and node splits",
+   "finish": "stop",
+   "tokens": 752,
+   "first_repeat": null,
+   "checked": 376,
+   "same_top": 0.8963,
+   "outside_top10": 1,
+   "gap_over_1.5": 2
+  },
+  {
+   "config": "mtp-q8",
+   "topic": "TCP congestion control works, covering slow start and AIMD",
+   "finish": "stop",
+   "tokens": 573,
+   "first_repeat": null,
+   "checked": 286,
+   "same_top": 0.9266,
+   "outside_top10": 0,
+   "gap_over_1.5": 1
+  },
+  {
+   "config": "mtp-f16",
+   "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+   "finish": "stop",
+   "tokens": 1058,
+   "first_repeat": null,
+   "checked": 450,
+   "same_top": 0.88,
+   "outside_top10": 0,
+   "gap_over_1.5": 1
+  },
+  {
+   "config": "ar-q8",
+   "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+   "finish": "stop",
+   "tokens": 977,
+   "first_repeat": null,
+   "checked": 450,
+   "same_top": 0.8822,
+   "outside_top10": 0,
+   "gap_over_1.5": 2
+  },
+  {
+   "config": "ar-f16",
+   "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+   "finish": "stop",
+   "tokens": 1323,
+   "first_repeat": null,
+   "checked": 450,
+   "same_top": 0.8844,
+   "outside_top10": 0,
+   "gap_over_1.5": 1
+  }
+ ],
+ "repetition_entry": {
+  "prompt": "CPU branch prediction works, covering bimodal counters and global history tables",
+  "loop_start": 3896,
+  "llama_continuations": [
+   {
+    "fed_tokens": 3876,
+    "loop_tokens_fed": 0,
+    "stop": "limit",
+    "distinct_in_last_200": 127
+   },
+   {
+    "fed_tokens": 3904,
+    "loop_tokens_fed": 8,
+    "stop": "limit",
+    "distinct_in_last_200": 130
+   },
+   {
+    "fed_tokens": 3916,
+    "loop_tokens_fed": 20,
+    "stop": "limit",
+    "distinct_in_last_200": 126
+   },
+   {
+    "fed_tokens": 3936,
+    "loop_tokens_fed": 40,
+    "stop": "limit",
+    "distinct_in_last_200": 126
+   },
+   {
+    "fed_tokens": 3976,
+    "loop_tokens_fed": 80,
+    "stop": "limit",
+    "distinct_in_last_200": 121
+   },
+   {
+    "fed_tokens": 4056,
+    "loop_tokens_fed": 160,
+    "stop": "limit",
+    "distinct_in_last_200": 122
+   }
+  ],
+  "ranks_around_loop": [
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ "replies_12_prompts": {
+  "mtp-q8": [
+   {
+    "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+    "finish": "length",
+    "tokens": 4096
+   },
+   {
+    "topic": "a B-tree index works, covering node structure, lookup, and node splits",
+    "finish": "stop",
+    "tokens": 752
+   },
+   {
+    "topic": "TCP congestion control works, covering slow start and AIMD",
+    "finish": "stop",
+    "tokens": 573
+   },
+   {
+    "topic": "a garbage collector works, covering mark-sweep and generations",
+    "finish": "stop",
+    "tokens": 482
+   },
+   {
+    "topic": "virtual memory works, covering page tables and the TLB",
+    "finish": "stop",
+    "tokens": 535
+   },
+   {
+    "topic": "the Raft consensus algorithm works, covering leader election and log replication",
+    "finish": "stop",
+    "tokens": 612
+   },
+   {
+    "topic": "a hash table works, covering collisions and resizing",
+    "finish": "stop",
+    "tokens": 557
+   },
+   {
+    "topic": "public-key cryptography works, covering RSA key generation and signing",
+    "finish": "stop",
+    "tokens": 1608
+   },
+   {
+    "topic": "a CPU cache works, covering associativity and write-back",
+    "finish": "stop",
+    "tokens": 1010
+   },
+   {
+    "topic": "an LSM tree works, covering memtables and compaction",
+    "finish": "stop",
+    "tokens": 365
+   },
+   {
+    "topic": "speculative decoding works, covering draft models and acceptance",
+    "finish": "stop",
+    "tokens": 816
+   },
+   {
+    "topic": "floating point works, covering normalization and rounding",
+    "finish": "stop",
+    "tokens": 964
+   }
+  ],
+  "mtp-f16": [
+   {
+    "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+    "finish": "stop",
+    "tokens": 1058
+   },
+   {
+    "topic": "a B-tree index works, covering node structure, lookup, and node splits",
+    "finish": "stop",
+    "tokens": 979
+   },
+   {
+    "topic": "TCP congestion control works, covering slow start and AIMD",
+    "finish": "stop",
+    "tokens": 400
+   },
+   {
+    "topic": "a garbage collector works, covering mark-sweep and generations",
+    "finish": "stop",
+    "tokens": 415
+   },
+   {
+    "topic": "virtual memory works, covering page tables and the TLB",
+    "finish": "stop",
+    "tokens": 608
+   },
+   {
+    "topic": "the Raft consensus algorithm works, covering leader election and log replication",
+    "finish": "stop",
+    "tokens": 726
+   },
+   {
+    "topic": "a hash table works, covering collisions and resizing",
+    "finish": "stop",
+    "tokens": 565
+   },
+   {
+    "topic": "public-key cryptography works, covering RSA key generation and signing",
+    "finish": "stop",
+    "tokens": 425
+   },
+   {
+    "topic": "a CPU cache works, covering associativity and write-back",
+    "finish": "stop",
+    "tokens": 681
+   },
+   {
+    "topic": "an LSM tree works, covering memtables and compaction",
+    "finish": "stop",
+    "tokens": 449
+   },
+   {
+    "topic": "speculative decoding works, covering draft models and acceptance",
+    "finish": "stop",
+    "tokens": 731
+   },
+   {
+    "topic": "floating point works, covering normalization and rounding",
+    "finish": "stop",
+    "tokens": 1631
+   }
+  ],
+  "ar-q8": [
+   {
+    "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+    "finish": "stop",
+    "tokens": 977
+   },
+   {
+    "topic": "a B-tree index works, covering node structure, lookup, and node splits",
+    "finish": "stop",
+    "tokens": 749
+   },
+   {
+    "topic": "TCP congestion control works, covering slow start and AIMD",
+    "finish": "stop",
+    "tokens": 531
+   },
+   {
+    "topic": "a garbage collector works, covering mark-sweep and generations",
+    "finish": "stop",
+    "tokens": 490
+   },
+   {
+    "topic": "virtual memory works, covering page tables and the TLB",
+    "finish": "stop",
+    "tokens": 370
+   },
+   {
+    "topic": "the Raft consensus algorithm works, covering leader election and log replication",
+    "finish": "stop",
+    "tokens": 596
+   },
+   {
+    "topic": "a hash table works, covering collisions and resizing",
+    "finish": "stop",
+    "tokens": 581
+   },
+   {
+    "topic": "public-key cryptography works, covering RSA key generation and signing",
+    "finish": "stop",
+    "tokens": 1106
+   },
+   {
+    "topic": "a CPU cache works, covering associativity and write-back",
+    "finish": "stop",
+    "tokens": 859
+   },
+   {
+    "topic": "an LSM tree works, covering memtables and compaction",
+    "finish": "stop",
+    "tokens": 406
+   },
+   {
+    "topic": "speculative decoding works, covering draft models and acceptance",
+    "finish": "stop",
+    "tokens": 779
+   },
+   {
+    "topic": "floating point works, covering normalization and rounding",
+    "finish": "stop",
+    "tokens": 2138
+   }
+  ],
+  "ar-f16": [
+   {
+    "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+    "finish": "stop",
+    "tokens": 1323
+   },
+   {
+    "topic": "a B-tree index works, covering node structure, lookup, and node splits",
+    "finish": "stop",
+    "tokens": 673
+   },
+   {
+    "topic": "TCP congestion control works, covering slow start and AIMD",
+    "finish": "stop",
+    "tokens": 418
+   },
+   {
+    "topic": "a garbage collector works, covering mark-sweep and generations",
+    "finish": "stop",
+    "tokens": 432
+   },
+   {
+    "topic": "virtual memory works, covering page tables and the TLB",
+    "finish": "stop",
+    "tokens": 353
+   },
+   {
+    "topic": "the Raft consensus algorithm works, covering leader election and log replication",
+    "finish": "stop",
+    "tokens": 648
+   },
+   {
+    "topic": "a hash table works, covering collisions and resizing",
+    "finish": "stop",
+    "tokens": 445
+   },
+   {
+    "topic": "public-key cryptography works, covering RSA key generation and signing",
+    "finish": "stop",
+    "tokens": 439
+   },
+   {
+    "topic": "a CPU cache works, covering associativity and write-back",
+    "finish": "stop",
+    "tokens": 708
+   },
+   {
+    "topic": "an LSM tree works, covering memtables and compaction",
+    "finish": "stop",
+    "tokens": 434
+   },
+   {
+    "topic": "speculative decoding works, covering draft models and acceptance",
+    "finish": "stop",
+    "tokens": 938
+   },
+   {
+    "topic": "floating point works, covering normalization and rounding",
+    "finish": "stop",
+    "tokens": 1301
+   }
+  ],
+  "llama": [
+   {
+    "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+    "finish": "stop",
+    "tokens": 910
+   },
+   {
+    "topic": "a B-tree index works, covering node structure, lookup, and node splits",
+    "finish": "stop",
+    "tokens": 855
+   },
+   {
+    "topic": "TCP congestion control works, covering slow start and AIMD",
+    "finish": "stop",
+    "tokens": 774
+   },
+   {
+    "topic": "a garbage collector works, covering mark-sweep and generations",
+    "finish": "stop",
+    "tokens": 777
+   },
+   {
+    "topic": "virtual memory works, covering page tables and the TLB",
+    "finish": "stop",
+    "tokens": 563
+   },
+   {
+    "topic": "the Raft consensus algorithm works, covering leader election and log replication",
+    "finish": "stop",
+    "tokens": 743
+   },
+   {
+    "topic": "a hash table works, covering collisions and resizing",
+    "finish": "stop",
+    "tokens": 604
+   },
+   {
+    "topic": "public-key cryptography works, covering RSA key generation and signing",
+    "finish": "stop",
+    "tokens": 1385
+   },
+   {
+    "topic": "a CPU cache works, covering associativity and write-back",
+    "finish": "stop",
+    "tokens": 635
+   },
+   {
+    "topic": "an LSM tree works, covering memtables and compaction",
+    "finish": "stop",
+    "tokens": 391
+   },
+   {
+    "topic": "speculative decoding works, covering draft models and acceptance",
+    "finish": "stop",
+    "tokens": 900
+   },
+   {
+    "topic": "floating point works, covering normalization and rounding",
+    "finish": "stop",
+    "tokens": 1435
+   }
+  ],
+  "temp1": [
+   {
+    "topic": "CPU branch prediction works, covering bimodal counters and global history tables",
+    "finish": "stop",
+    "tokens": 1099
+   },
+   {
+    "topic": "a B-tree index works, covering node structure, lookup, and node splits",
+    "finish": "stop",
+    "tokens": 684
+   },
+   {
+    "topic": "TCP congestion control works, covering slow start and AIMD",
+    "finish": "stop",
+    "tokens": 634
+   },
+   {
+    "topic": "a garbage collector works, covering mark-sweep and generations",
+    "finish": "stop",
+    "tokens": 859
+   },
+   {
+    "topic": "virtual memory works, covering page tables and the TLB",
+    "finish": "stop",
+    "tokens": 451
+   },
+   {
+    "topic": "the Raft consensus algorithm works, covering leader election and log replication",
+    "finish": "stop",
+    "tokens": 832
+   },
+   {
+    "topic": "a hash table works, covering collisions and resizing",
+    "finish": "stop",
+    "tokens": 627
+   },
+   {
+    "topic": "public-key cryptography works, covering RSA key generation and signing",
+    "finish": "stop",
+    "tokens": 641
+   },
+   {
+    "topic": "a CPU cache works, covering associativity and write-back",
+    "finish": "stop",
+    "tokens": 810
+   },
+   {
+    "topic": "an LSM tree works, covering memtables and compaction",
+    "finish": "stop",
+    "tokens": 470
+   },
+   {
+    "topic": "speculative decoding works, covering draft models and acceptance",
+    "finish": "stop",
+    "tokens": 1599
+   },
+   {
+    "topic": "floating point works, covering normalization and rounding",
+    "finish": "stop",
+    "tokens": 971
+   }
+  ]
+ },
+ "tool_ladder_8_to_24": [
+  {
+   "len": 500,
+   "tool": "weather",
+   "result": "PASS",
+   "prompt_tokens": 1088
+  },
+  {
+   "len": 500,
+   "tool": "email",
+   "result": "PASS",
+   "prompt_tokens": 1094
+  },
+  {
+   "len": 500,
+   "tool": "search",
+   "result": "PASS",
+   "prompt_tokens": 1090
+  },
+  {
+   "len": 2000,
+   "tool": "weather",
+   "result": "PASS",
+   "prompt_tokens": 2629
+  },
+  {
+   "len": 2000,
+   "tool": "email",
+   "result": "PASS",
+   "prompt_tokens": 2635
+  },
+  {
+   "len": 2000,
+   "tool": "search",
+   "result": "PASS",
+   "prompt_tokens": 2631
+  },
+  {
+   "len": 8000,
+   "tool": "weather",
+   "result": "PASS",
+   "prompt_tokens": 8635
+  },
+  {
+   "len": 8000,
+   "tool": "email",
+   "result": "PASS",
+   "prompt_tokens": 8641
+  },
+  {
+   "len": 8000,
+   "tool": "search",
+   "result": "PASS",
+   "prompt_tokens": 8637
+  },
+  {
+   "len": 16000,
+   "tool": "weather",
+   "result": "PASS",
+   "prompt_tokens": 16644
+  },
+  {
+   "len": 16000,
+   "tool": "email",
+   "result": "PASS",
+   "prompt_tokens": 16650
+  },
+  {
+   "len": 16000,
+   "tool": "search",
+   "result": "PASS",
+   "prompt_tokens": 16646
+  },
+  {
+   "len": 32000,
+   "tool": "weather",
+   "result": "PASS",
+   "prompt_tokens": 32660
+  },
+  {
+   "len": 32000,
+   "tool": "email",
+   "result": "PASS",
+   "prompt_tokens": 32666
+  },
+  {
+   "len": 32000,
+   "tool": "search",
+   "result": "PASS",
+   "prompt_tokens": 32662
+  },
+  {
+   "len": 64000,
+   "tool": "weather",
+   "result": "PASS",
+   "prompt_tokens": 64615
+  },
+  {
+   "len": 64000,
+   "tool": "email",
+   "result": "PASS",
+   "prompt_tokens": 64621
+  },
+  {
+   "len": 64000,
+   "tool": "search",
+   "result": "PASS",
+   "prompt_tokens": 64617
+  },
+  {
+   "len": 128000,
+   "tool": "weather",
+   "result": "PASS",
+   "prompt_tokens": 128603
+  },
+  {
+   "len": 128000,
+   "tool": "email",
+   "result": "PASS",
+   "prompt_tokens": 128609
+  },
+  {
+   "len": 128000,
+   "tool": "search",
+   "result": "PASS",
+   "prompt_tokens": 128605
+  }
+ ],
+ "long_prompt_tv": [
+  "new   vs ref   n=40 same_top=35 TV mean=0.0615 median=0.0579 max=0.2146"
+ ]
+}

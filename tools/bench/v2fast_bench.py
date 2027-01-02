@@ -32,8 +32,8 @@ BASE = ("In distributed systems, consistency models trade latency for guarantees
         "and token generation is memory bandwidth bound. ")
 
 # Temperature None: the request leaves sampling to the server, which applies the
-# model's official defaults. Every scenario asks for more than its 256-token cap:
-# shorter replies mostly measure fixed costs.
+# model's official defaults. Every scenario is capped at 256 tokens, and the
+# prompts ask for long replies: short ones mostly measure fixed costs.
 SCENARIOS = [
     ("prose", None, "Write a short story about a robot learning to paint.", 256),
     ("fib", None, "Write a Python function to compute the nth Fibonacci number.", 256),

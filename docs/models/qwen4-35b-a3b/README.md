@@ -56,9 +56,8 @@ Thinking effort follows the Qwen family contract `{low, medium, xhigh}`
 (default `xhigh`); `high` collapses to `medium`, reported in
 `X-Mbufo-Reasoning-Applied`.
 
-The server never runs this model without thinking. `--think off`,
-`enable_thinking: false`, `reasoning_effort: none` or `minimal` and a zero
-reasoning budget all run at `low`.
+`--think off`, `enable_thinking: false` and `reasoning_effort: none` or
+`minimal` turn thinking off.
 
 ## Status
 

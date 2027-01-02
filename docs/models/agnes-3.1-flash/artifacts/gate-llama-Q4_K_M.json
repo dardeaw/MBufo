@@ -1,0 +1,81 @@
+{
+  "url": "http://localhost",
+  "model": "Agnes-3.1-Flash",
+  "status": "failed",
+  "verdict": "failed",
+  "passed": false,
+  "budget": {
+    "max_tokens": 4096,
+    "timeout_s": 900
+  },
+  "speculative_mode": "unknown",
+  "supports_images": null,
+  "draft_tokens": 0,
+  "draft_tokens_accepted": 0,
+  "results": [
+    {
+      "suite": "text",
+      "name": "chat_nonstream_greedy",
+      "status": "PASS",
+      "elapsed_s": 1.385,
+      "detail": "finish=stop",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_zh_fact",
+      "status": "PASS",
+      "elapsed_s": 3.426,
+      "detail": "finish=stop matched=4/4 rep=0.00 (n=8)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_trace",
+      "status": "PASS",
+      "elapsed_s": 0.743,
+      "detail": "finish=stop matched=1/1 rep=0.00 (n=0)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_code_write",
+      "status": "PASS",
+      "elapsed_s": 3.016,
+      "detail": "finish=stop matched=2/2 rep=0.00 (n=5)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_greedy",
+      "status": "FAIL",
+      "elapsed_s": 115.879,
+      "detail": "stream_greedy reasoning: high 4-gram repetition ratio=0.96 (total_4grams=2344)",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "chat_stream_sampled",
+      "status": "PASS",
+      "elapsed_s": 2.162,
+      "detail": "finish=stop tokens=74",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "stop_sequence",
+      "status": "PASS",
+      "elapsed_s": 0.515,
+      "detail": "stop sequence honoured",
+      "metrics": {}
+    },
+    {
+      "suite": "text",
+      "name": "max_tokens",
+      "status": "PASS",
+      "elapsed_s": 0.329,
+      "detail": "finish=length completion_tokens=8",
+      "metrics": {}
+    }
+  ]
+}

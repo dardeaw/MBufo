@@ -30,6 +30,7 @@ Latest results only. Details of each model are in its card,
 | Muse Glimmer 1.5 (30B dense) | `UD-Q4_K_XL`, DFlash2 | 550 @2K, 361 @250K | 19–60; 8 clients 123 in total | llama.cpp `3f4c934` | [Pass](models/muse-glimmer-1.5/QUALITY.md) | [Card](models/muse-glimmer-1.5/BENCHMARKS.md) |
 | Qwen4-35B-A3B | `UD-Q4_K_M`, DFlash2 | 3,000 @2K, 2,524 @250K | 70–133; 8 clients 192 in total | llama.cpp `4066b9d40` | [Pass](models/qwen4-35b-a3b/QUALITY.md) | [Card](models/qwen4-35b-a3b/BENCHMARKS.md) |
 | Swift Qwen4-35B-A3B | `Q4_K_XL`, MTP | 2,803 @2K, 2,274 @250K | 77–96 | — | [Pass](models/swift-qwen4-35b-a3b/QUALITY.md) | [Card](models/swift-qwen4-35b-a3b/BENCHMARKS.md) |
+| Agnes 3.1 Flash (42B MoE) | `Q4_K_M`, MTP | 2,440 @2K, 2,047 @250K | 63–110 (plain 56–57); 8 clients 129 in total | llama.cpp `4066b9d40` | Pass; greedy repetition is a [model limitation](models/agnes-3.1-flash/QUALITY.md) | [Card](models/agnes-3.1-flash/BENCHMARKS.md) |
 | Inkling-2-Mini | `UD-Q4_K_M`, Eagle3 | 2,091 @2K, 1,019 @250K | 48–64; 8 clients 105 in total | Not supported by llama.cpp | [Pass](models/inkling-2-mini/QUALITY.md) | [Card](models/inkling-2-mini/BENCHMARKS.md) |
 | Qwen3.8 Flash-Next | ROCmFP4, MTP | 1,416 @2K, 1,461 @250K | 43–83; 8 clients 112 in total | — | [Pass](models/qwen3.8-flash-next/QUALITY.md) | [Card](models/qwen3.8-flash-next/BENCHMARKS.md) |
 | Qwen3.8 27B | `UD-Q4_K_XL`, DFlash2 | 564 @2K, 391 @128K | 22–54; 8 clients 79 in total | llama.cpp `b11069` | [Pass](models/qwen3.8-27b/QUALITY.md) | [Card](models/qwen3.8-27b/BENCHMARKS.md) |
