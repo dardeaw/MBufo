@@ -640,13 +640,9 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
     } else {
       window = Dflash2::LiveWindow(state.session->d2_).header;
     }
-    if (!region.pieces.empty() && region.pieces.front().offset == 0) {
-      region.pieces.insert(
-          region.pieces.begin(),
-          {&window, 0, sizeof(Dflash2::WindowHeader), true});
-    } else {
-      region.pieces = {{&window, 0, sizeof(Dflash2::WindowHeader), true}};
-    }
+    // The rows follow the header.
+    region.pieces.insert(region.pieces.begin(),
+                         {&window, 0, sizeof(Dflash2::WindowHeader), true});
   }
   return Transfer(
       state, false, stream, [&](mbufo::hip::TransferStream& transfer) {
@@ -914,6 +910,7 @@ bool ContinuationAdapter::Validate(
   native.snapshot_lineage_.reset();
   session.hidden_base_ = metadata.hidden_base;
   session.draft_length_ = policy;
+  session.ResetDraftCalibration();
   session.lookup_.Restore(metadata.lookup);
   session.draft_token_ = 0;
   session.stats_ = {};
