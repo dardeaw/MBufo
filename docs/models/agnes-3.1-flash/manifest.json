@@ -1,0 +1,11 @@
+{
+  "engines": [
+    {
+      "id": "agnes-3.1-flash",
+      "model": "agnes-3.1-flash/Agnes-3.1-Flash-Q4_K_M-00001-of-00002.gguf",
+      "mmproj": "agnes-3.1-flash/mmproj-Agnes-3.1-Flash-BF16.gguf",
+      "draft_model": "agnes-3.1-flash/mtp-Agnes-3.1-Flash-Q8_0.gguf",
+      "speculative": "mtp"
+    }
+  ]
+}
