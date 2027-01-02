@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include "src/core/compute/attention/blocked_kv.hpp"
@@ -1336,11 +1337,11 @@ class NemoFlashDecodeKernel final
       const core::compute::flash_sink::FlashDecodeArgs& a) const override {
     const auto* aux = static_cast<const NemoDecodeAux*>(a.aux);
     hipk::Attention(static_cast<hipStream_t>(a.stream), a.q, aux->ldq,
-                    static_cast<const __half*>(a.k_cache),
-                    static_cast<const __half*>(a.v_cache),
-                    static_cast<int>(a.start_pos),
+                    a.k_cache, a.v_cache, static_cast<int>(a.start_pos),
                     static_cast<int>(a.n_tokens), aux->sel, aux->count,
-                    aux->sel_ld, a.out, aux->ldo, a.partials);
+                    aux->sel_ld, a.out, aux->ldo, a.partials,
+                    static_cast<int>(a.key_block_bytes),
+                    static_cast<int>(a.value_block_bytes));
     return true;
   }
   [[nodiscard]] std::string_view Name() const override { return "nemo_mqa"; }
@@ -1350,6 +1351,40 @@ class NemoFlashDecodeKernel final
 const core::compute::flash_sink::IFlashDecodeKernel& DecodeKernel() {
   static const NemoFlashDecodeKernel kInstance;
   return kInstance;
+}
+
+void Engine::DecodeAttention(const Session::Mqa& m, Scratch& sc, const float* q,
+                             float* out, const std::int32_t* sel,
+                             const std::int32_t* count, int p0, int rows) {
+  const NemoDecodeAux aux{Fused::kMqaRows, sel, count, Config::kIdxTopK, kLdQ};
+  core::compute::flash_sink::FlashDecodeArgs a{
+      q,
+      m.k,
+      m.v,
+      nullptr,
+      out,
+      static_cast<std::uint32_t>(rows),
+      static_cast<std::uint32_t>(p0),
+      static_cast<std::uint32_t>(p0 + rows),
+      16,
+      1,
+      256,
+      0,
+      1.0F,
+      stream_,
+      sc.score,
+      0,
+      &aux};
+  // Only the attended keys are decoded. Expanding the whole history first
+  // would cost every step time in proportion to the context.
+  if (kv_blocked_ && hipk::AttentionSplits(p0, rows, sc.score)) {
+    a.key_block_bytes = k_bb_;
+    a.value_block_bytes = v_bb_;
+  } else {
+    std::tie(a.k_cache, a.v_cache) =
+        StageMqaKv(m, static_cast<std::uint32_t>(p0 + rows));
+  }
+  (void)DecodeKernel().Decode(a);
 }
 
 void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
@@ -1415,23 +1450,17 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
       run_dense(0, rows);
     }
   }
-  const auto [k_plane, v_plane] =
-      StageMqaKv(m, static_cast<std::uint32_t>(n_kv));
-  if (sc.prefill)
+  if (sc.prefill) {
+    const auto [k_plane, v_plane] =
+        StageMqaKv(m, static_cast<std::uint32_t>(n_kv));
     hipk::AttentionPrefill(st, sc.proj, Fused::kMqaRows, k_plane, v_plane, p0,
                            rows, sparse ? sc.sel : nullptr,
                            sparse ? sc.count : nullptr, C::kIdxTopK, sc.o,
                            kAttentionPrecision, kLdQ);
-  else
-    {
-      const NemoDecodeAux aux{Fused::kMqaRows, sparse ? sc.sel : nullptr,
-                              sparse ? sc.count : nullptr, C::kIdxTopK, kLdQ};
-      (void)DecodeKernel().Decode(
-          {sc.proj, k_plane, v_plane, nullptr, sc.o,
-           static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(p0),
-           static_cast<std::uint32_t>(p0 + rows), 16, 1, 256,
-           0, 1.0F, st, sc.score, 0, &aux});
-    }
+  } else {
+    DecodeAttention(m, sc, sc.proj, sc.o, sparse ? sc.sel : nullptr,
+                    sparse ? sc.count : nullptr, p0, rows);
+  }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
 }
 
@@ -1499,20 +1528,10 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
                    row(sc.sel, r, C::kIdxTopK), sc.count + r, topk_scratch);
       }
     }
-    {
-      const auto [k_plane, v_plane] =
-          StageMqaKv(m, static_cast<std::uint32_t>(n_kv));
-      const NemoDecodeAux aux{Fused::kMqaRows,
-                              sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
-                              sparse ? sc.count + L.row0 : nullptr,
-                              C::kIdxTopK, kLdQ};
-      (void)DecodeKernel().Decode(
-          {row(sc.proj, L.row0, Fused::kMqaRows), k_plane, v_plane, nullptr,
-           row(sc.o, L.row0, kLdQ), static_cast<std::uint32_t>(L.rows),
-           static_cast<std::uint32_t>(p0),
-           static_cast<std::uint32_t>(p0 + L.rows), 16, 1, 256, 0,
-           1.0F, st, sc.score, 0, &aux});
-    }
+    DecodeAttention(m, sc, row(sc.proj, L.row0, Fused::kMqaRows),
+                    row(sc.o, L.row0, kLdQ),
+                    sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
+                    sparse ? sc.count + L.row0 : nullptr, p0, L.rows);
   }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
 }

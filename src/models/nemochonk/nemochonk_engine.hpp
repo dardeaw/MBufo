@@ -491,6 +491,11 @@ private:
   /// In blocked mode, dequantizes [0, kv_len) into the shared staging pair.
   [[nodiscard]] std::pair<const __half*, const __half*> StageMqaKv(
       const Session::Mqa& kv, std::uint32_t kv_len);
+  /// Attention of `rows` decode rows at p0 over `kv`, reading blocked KV in
+  /// place where the kernel can. `sel` null: every key up to the row's own.
+  void DecodeAttention(const Session::Mqa& kv, Scratch& sc, const float* q,
+                       float* out, const std::int32_t* sel,
+                       const std::int32_t* count, int p0, int rows);
 
   /// The K, V and indexer-key rows of an MQA block for `xa` (sc.proj holds
   /// them after; with `with_q`, the queries too).

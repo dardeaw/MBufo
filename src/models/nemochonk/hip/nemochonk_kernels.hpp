@@ -264,14 +264,20 @@ bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
                          std::size_t scratch_floats, std::int32_t* sel,
                          std::int32_t* count);
 
-/// MQA attention of `rows` query tokens at positions pos0 + t over the F16
+/// Whether Attention takes its split path, the only one that reads blocked KV.
+[[nodiscard]] bool AttentionSplits(int pos0, int rows, const float* scratch);
+
+/// MQA attention of `rows` query tokens at positions pos0 + t over the KV
 /// cache (one KV head, 16 query heads of 256, scale 1/16). With `sel`
 /// non-null, token t attends to keys sel[t][0..count[t]); otherwise to keys
-/// 0..pos0 + t. q rows have stride ldq; out [rows][16*256].
-void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
-               const __half* v_cache, int pos0, int rows,
-               const std::int32_t* sel, const std::int32_t* count, int sel_ld,
-               float* out, int ldo = 4096, float* scratch = nullptr);
+/// 0..pos0 + t. q rows have stride ldq; out [rows][16*256]. The caches are F16
+/// rows, or blocked rows of 34 (8-bit) or 18 (4-bit) bytes per 32 elements:
+/// those are decoded as they are read, so only the attended keys are touched.
+void Attention(hipStream_t s, const float* q, int ldq, const void* k_cache,
+               const void* v_cache, int pos0, int rows, const std::int32_t* sel,
+               const std::int32_t* count, int sel_ld, float* out,
+               int ldo = 4096, float* scratch = nullptr, int k_block_bytes = 0,
+               int v_block_bytes = 0);
 
 /// Router: p = sigmoid(logits); the top 10 of p + bias (ties: lower id);
 /// weights = p / max(sum p, 6.1035e-5) * scale. ids/weights [rows][10].
