@@ -25,6 +25,7 @@ from mbufo.verify.cli import _validate_isolated_url
 
 # "same" compares the same weights in two engines; "original" compares a
 # quantized model with its full-precision source implementation.
+PARITY_SUITES = ("embedding", "rerank", "asr", "ocr", "image")
 MIN_COSINE = {"same": 0.999, "original": 0.99}
 MIN_RANK_CORRELATION = {"same": 0.99, "original": 0.95}
 MAX_CER_DELTA = {"same": 0.01, "original": 0.02}
@@ -276,7 +277,7 @@ def sample_digest(kind: str, manifest: Path | None) -> str:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("embedding", "rerank", "asr", "ocr", "image"))
+    parser.add_argument("kind", choices=PARITY_SUITES)
     parser.add_argument("--model", required=True, help="model name recorded in the report")
     parser.add_argument("--reference", required=True,
                         help="reference implementation and version, e.g. 'llama.cpp 4066b9d40'")

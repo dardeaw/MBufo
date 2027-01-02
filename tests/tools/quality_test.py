@@ -125,6 +125,20 @@ class CardTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cards.verification_manifest(card, ROOT, {"gguf": "target.gguf"})
 
+    def test_suites_follow_the_category(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "devlab.json"
+            for category, suite, valid in (("asr", "asr", True), ("llm", "text", True),
+                                           ("llm", "asr", False), ("asr", "text", False)):
+                path.write_text(json.dumps({"schema": cards.SCHEMA, "models": [
+                    {"id": "m", "category": category, "suites": [suite], "benchmarks": "b"}]}),
+                    encoding="utf-8")
+                if valid:
+                    self.assertIn("m", cards.load_cards(path))
+                else:
+                    with self.assertRaises(ValueError):
+                        cards.load_cards(path)
+
 
 class FreshnessTest(unittest.TestCase):
     def test_fresh_stale_missing_and_revision(self) -> None:
