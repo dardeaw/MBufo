@@ -111,7 +111,6 @@ Use `--temperature 0` or request `"temperature": 0` for greedy
 output; `bench` remains greedy by default. Audio and image generation retain
 their own settings.
 Use `--think off` or request `"reasoning_effort": "none"` to disable thinking.
-Qwen4-35B always thinks: both, and a zero reasoning budget, run it at `low`.
 DeepSeek maps `minimal`/`low` to `low`, `medium`/`high`/`xhigh` to `high`,
 and `max` to `max`.
 The [functional suite](../../tests/functional/README.md) with
@@ -278,7 +277,8 @@ cache is sized and before readiness: MBufo hashes the complete sidecar for image
 cache identities and uploads the encoder weights, so neither happens in the
 first image request and admission's free device memory already excludes them.
 The weights stay resident even if no image arrives, including a sidecar
-auto-discovered as `mmproj-BF16.gguf` in the model's directory or its parent.
+auto-discovered as `mmproj-*.gguf` beside the model, or as `mmproj-BF16.gguf`
+in its parent directory.
 The startup line `event=vision_prepared` reports `resident_bytes`,
 `identity_ms` and `upload_ms`. Startup fails if the upload does not fit. Image
 encoding scratch is still allocated per image.

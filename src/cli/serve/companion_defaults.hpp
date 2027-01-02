@@ -216,7 +216,10 @@ namespace detail {
     out.draft_model_path = detail::Pick(mtp, "");
     if (!out.draft_model_path.empty()) out.speculative = "mtp";
   } else if (arch == "qwen4exp") {
-    // Qwen3.8-Flash-Next and Qwen4-35B: MTP draft in MTP/ or beside the model.
+    // Qwen3.8-Flash-Next, Qwen4-35B and Agnes: projector beside the model (its
+    // name may carry the model's), MTP draft in MTP/ or beside the model.
+    out.vision_model_path =
+        detail::Pick(detail::GgufWithPrefix(dir, "mmproj"), "bf16");
     auto mtp = detail::GgufWithPrefix(dir / "MTP", "mtp-");
     if (mtp.empty())
       mtp = detail::GgufWithPrefix(dir, "mtp-");
