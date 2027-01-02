@@ -127,6 +127,17 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
                    std::uint32_t inject_parts, const float* gamma, float* xn,
                    void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                    std::uint32_t streams, float eps, hipStream_t stream);
+/// The grouped norm of an F16 residual that no combine wrote out: element e of
+/// token t is res * scale[t][stream] * gamma[e], after the residual update a
+/// deferring combine still owes (`pending_out` * `pending_w`), if any.
+struct HcNormSource {
+  const __half* res{nullptr};
+  const float* scale{nullptr};
+  const float* gamma{nullptr};
+  const float* pending_out{nullptr};
+  const float* pending_w{nullptr};
+};
+
 /// HcCombine writing the normalized output as F16, the width the next
 /// mixer's projection and epilogue consume on the F16 mixer input route.
 /// A non-null `xn_q8` also receives the norm quantized into the tiled Q8
@@ -137,12 +148,19 @@ bool HcCombineQ8_1(float* res, const float* block_out, const float* inject,
 /// then owed by HcCombineMoeF16 (prior_out, prior_w) or HcApplyDeferred.
 /// A deferring combine given `inject_w` also writes the next mixer's
 /// inject partials to `inject_out` (see HcCombineMoeF16).
+/// A non-null `res_half` is the residual instead of `res`. `norm_scale`
+/// ([tokens][streams]) then receives the row scales and xn is not written:
+/// the mixer rebuilds the norm from them (HcNormSource).
 bool HcCombineF16(float* res, const float* block_out, const float* inject,
                   std::uint32_t inject_parts, const float* gamma, __half* xn,
                   void* xn_q8, std::uint32_t n_tokens, std::uint32_t hidden,
                   std::uint32_t streams, float eps, hipStream_t stream,
                   float* defer_w = nullptr, float* inject_out = nullptr,
-                  const float* inject_w = nullptr);
+                  const float* inject_w = nullptr, __half* res_half = nullptr,
+                  float* norm_scale = nullptr);
+/// Copies `count` (a multiple of four) F16 residual values to F32.
+void WidenResidual(const __half* in, float* out, std::size_t count,
+                   hipStream_t stream);
 /// Applies the residual update a deferring HcCombineF16 left out (four
 /// streams), with the same arithmetic.
 void HcApplyDeferred(float* res, const float* block_out, const float* w,
@@ -166,7 +184,8 @@ bool HcCombineMoeF16(
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
     std::uint32_t hidden, std::uint32_t streams, float eps, hipStream_t stream,
     const float* prior_out = nullptr, const float* prior_w = nullptr,
-    float* inject_out = nullptr, const float* inject_w = nullptr);
+    float* inject_out = nullptr, const float* inject_w = nullptr,
+    __half* res_half = nullptr, float* norm_scale = nullptr);
 
 /// x[i] = silu(x[i] * scale), in place over `count` floats.
 void SiluScale(float* x, float scale, std::size_t count, hipStream_t stream);
@@ -283,7 +302,8 @@ bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream);
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  const HcNormSource& norm = {});
 
 /// F16 activation rows [batch][k], Q8_0 weights dequantized to F16 in LDS,
 /// F32 accumulation. out is [batch][m]. Unsupported shapes launch nothing.

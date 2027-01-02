@@ -137,7 +137,8 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
     const __half* xn = nullptr, __half* mixed_half = nullptr,
     void* mixed_q8 = nullptr, const float* conv_w = nullptr,
     float* conv_out = nullptr, AttentionProjectionOutput attention = {},
-    std::uint32_t checkpoint_tokens = 0, std::size_t input_stride = 0) {
+    std::uint32_t checkpoint_tokens = 0, std::size_t input_stride = 0,
+    HcNormSource norm = {}) {
   static_assert(WM * WN == 8, "256 threads is 8 waves");
   static_assert(BM % (16 * WM) == 0 && BN % (16 * WN) == 0);
   static_assert(!(kBf16 && kHalfWeights));
@@ -623,11 +624,33 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
         const std::size_t h = r_block / 4 + h_local;
         if (token < batch) {
           float4 value{0.0F, 0.0F, 0.0F, 0.0F};
+          float4 pending{0.0F, 0.0F, 0.0F, 0.0F};
+          if (norm.pending_out != nullptr)
+            pending = *reinterpret_cast<const float4*>(norm.pending_out +
+                                                       token * hidden + h);
 #pragma unroll
           for (unsigned stream = 0; stream < 4; ++stream) {
             const float* g = gates + stream * kPlane +
                              token_in_tile * kStreamStride + h_local;
-            const float4 v = Load4(xn + token * m + stream * hidden + h);
+            const std::size_t e = stream * hidden + h;
+            float4 v;
+            if (norm.scale == nullptr) {
+              v = Load4(xn + token * m + e);
+            } else {
+              v = Load4(norm.res + token * m + e);
+              if (norm.pending_out != nullptr) {
+                const float pw = norm.pending_w[token * 4 + stream];
+                v.x += pending.x * pw;
+                v.y += pending.y * pw;
+                v.z += pending.z * pw;
+                v.w += pending.w * pw;
+              }
+              const float sc = norm.scale[token * 4 + stream];
+              const float4 gm =
+                  *reinterpret_cast<const float4*>(norm.gamma + e);
+              v = float4{v.x * sc * gm.x, v.y * sc * gm.y, v.z * sc * gm.z,
+                         v.w * sc * gm.w};
+            }
             // Preserve the separate mixer's F32 FMA rounding.
             value.x = __fmaf_rn(v.x, SigmoidF(g[0]), value.x);
             value.y = __fmaf_rn(v.y, SigmoidF(g[1]), value.y);
@@ -869,23 +892,25 @@ bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
 bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   const float* inject_w, float* mixed, __half* mixed_half,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
-                  std::uint32_t hidden, std::uint32_t rank,
-                  hipStream_t stream) {
+                  std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
+                  const HcNormSource& norm) {
   if (n_tokens < 96 || hidden == 0 || hidden % 64 != 0 || rank == 0 ||
       rank % 32 != 0 || up == nullptr || low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
-      (inject_w != nullptr && inject == nullptr)) {
+      (inject_w != nullptr && (inject == nullptr || norm.scale != nullptr))) {
     return false;
   }
   const dim3 grid((n_tokens + 127) / 128, 4 * hidden / 256);
   if (grid.y == 32) {
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>), grid,
                        dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+                       4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
+                       nullptr, AttentionProjectionOutput{}, 0, 0, norm);
   } else {
     hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
                        dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+                       4 * hidden, rank, xn, mixed_half, mixed_q8, nullptr,
+                       nullptr, AttentionProjectionOutput{}, 0, 0, norm);
   }
   if (inject_w != nullptr) {
     LaunchHcMixEpilogueF16(xn, inject_w, inject, hidden, n_tokens, stream);
