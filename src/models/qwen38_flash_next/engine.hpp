@@ -433,9 +433,14 @@ private:
   Dflash2Calibration mtp_cal_{MtpDraftPrior(model_->config())};
   Dflash2Calibration mtp_cal_sampled_{MtpDraftPrior(model_->config())};
   /// Running mean of what a first draft was worth beyond its row's price.
-  float mtp_worth_{0.3F};
+  static constexpr float kMtpWorthPrior = 0.3F;
+  float mtp_worth_{kMtpWorthPrior};
   Dflash2Rate d2_rate_{d2_costs_};
   Dflash2Rate d2_rate_sampled_{d2_costs_};
+  /// Returns what the width policies learned to the priors. A verification
+  /// pass rounds differently at each width, so widths learned in an earlier
+  /// request would change a greedy answer.
+  void ResetDraftCalibration();
   [[nodiscard]] bool D2Enabled() const noexcept { return d2_.memory != nullptr; }
   void D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
                 std::uint32_t offset = 0);

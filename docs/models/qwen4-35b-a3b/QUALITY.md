@@ -22,13 +22,12 @@ The first token after whole prompts, same comparison
 | 40 prompts, 2K-19K tokens | 32 | 0.0956 | 0.0818 | 0.4389 |
 | 120 prompts, 0.6K-4K tokens | 104 | 0.0930 | 0.0678 | 0.4133 |
 
-## Known issue: repeated greedy requests with DFlash2
+## Repeated greedy requests
 
-With the DFlash2 draft, asking the same question again at temperature 0 usually
-words the reasoning differently: 28 of 32 prompts differed between the first
-answer and the one continued from the cache. Without a draft, and with MTP, none
-of 12 differed. The `cache/prefix_reuse` check of the live gate can fail for this
-reason when DFlash2 is on.
+The same question at temperature 0 gives the same answer from a cold prompt and
+from the cache, asked one at a time: 12 of 12 prompts with the DFlash2 draft,
+four times each. The live gate passes with DFlash2 as well
+([raw](artifacts/dflash2-gate-UD-Q4_K_M.json)).
 
 ## Model limitation: greedy repetition
 
@@ -77,5 +76,15 @@ Not measured: vision projector parity, MTP against greedy agreement.
 - Build: d4bf5fcc3f68e65b5b1290e0176fdd203472e405d046cfc249ea4b9479a3a440  
 - Environment: `{"gpu":"gfx1151","weights_revision":"e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"}`  
 - Evidence: docs/models/qwen4-35b-a3b/artifacts/f16-residual-gate-UD-Q4_K_M.json (sha256 `f6edecfa20d063f9183db50ea6434f0549c813a500d7bf1229e9ea4777696c4f`)  
+- Conclusion: **passed**; this entry is append-only and does not replace earlier observations.
+- Budget: 4096 output tokens, 900 s per request.
+
+## MBufo verification · Qwen4-35B-A3B UD-Q4_K_M v3.5 DFlash2 · passed
+
+- Entry: `420a9c6ba1ddeda6714b3face6ee042df7f92715c45e5225a4d92167d4d4e417`  
+- Recorded: 2027-01-02T13:47:55.493537+00:00  
+- Build: 858030a08073191763dad7a1c96f344381879e224fc91b9a566a52235ee9b7b3  
+- Environment: `{"gpu":"gfx1151","weights_revision":"e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"}`  
+- Evidence: docs/models/qwen4-35b-a3b/artifacts/dflash2-gate-UD-Q4_K_M.json (sha256 `54477ab535a851dd5a5038edd87ed57b46a20416aca89b527c8711cb056fa70f`)  
 - Conclusion: **passed**; this entry is append-only and does not replace earlier observations.
 - Budget: 4096 output tokens, 900 s per request.

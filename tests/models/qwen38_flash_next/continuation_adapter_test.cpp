@@ -901,8 +901,92 @@ void CheckLearnedDraftPolicy(const std::shared_ptr<qfn::Model>& model) {
   SameLogits(live, restored);
   std::cout << "MTP,learned_draft_policy,PASS\n";
 }
+/// A greedy answer after a restore repeats the first one: the draft window
+/// comes back whole and nothing learned from another request stays.
+void CheckDflashRestore(const std::shared_ptr<qfn::Model>& model,
+                        const std::vector<std::int32_t>& prompt) {
+  mbufo::hip::TransferPool streams(2);
+  qfn::ContinuationAdapter adapter(model,
+                                   mbufo::core::SessionMode::kSpeculative,
+                                   16384, {'d', 'f', 'l', 'a', 's', 'h'});
+  Guard source_guard, destination_guard;
+  auto source = adapter.CreateSlot(source_guard);
+  auto destination = adapter.CreateSlot(destination_guard);
+  std::string error;
+  for (const std::size_t length : {300U, 2100U, 8203U}) {
+    // Every length ends in the same code request.
+    const std::vector<std::int32_t> text(prompt.begin() + 8203 - length,
+                                         prompt.begin() + 8203);
+    auto& live = adapter.GetSession(*source);
+    auto& restored = adapter.GetSession(*destination);
+    Require(live.Sync(text, &error), error);
+    live.ResetDraftPolicy();
+    const auto checkpoint = Capture(adapter, *source, streams);
+    Require(restored.Sync(std::span(prompt).first(700), &error), error);
+    (void)Decode(restored, 48);
+    Load(adapter, *destination, checkpoint, streams);
+    Require(adapter.Validate(*destination, checkpoint.positions),
+            "DFlash2 checkpoint rejected");
+    Require(Capture(adapter, *destination, streams).bytes == checkpoint.bytes,
+            "restoration changed the DFlash2 window");
+    // As the server does before it continues a cached prompt.
+    restored.ResetDraftPolicy();
+    const auto first = Decode(live, 96), again = Decode(restored, 96);
+    const auto at = std::ranges::mismatch(first, again).in1 - first.begin();
+    Require(first == again, "greedy answer changed after a DFlash2 restore: " +
+                                std::to_string(length) + " prompt tokens, at " +
+                                std::to_string(at));
+    SameLogits(live, restored);
+  }
+  std::cout << "DFLASH2,restore,PASS\n";
+}
+/// A window frozen inside a prefill pass holds the rows the finished pass left
+/// in the ring, including those of the pass before it.
+void CheckDflashInPass(const std::shared_ptr<qfn::Model>& model,
+                       std::span<const std::int32_t> prompt) {
+  mbufo::hip::TransferPool streams(2);
+  qfn::ContinuationAdapter adapter(model,
+                                   mbufo::core::SessionMode::kSpeculative,
+                                   16384, {'d', 'f', 'p', 'a', 's', 's'});
+  Guard guard;
+  auto slot = adapter.CreateSlot(guard);
+  using Header = qfn::Dflash2::WindowHeader;
+  const auto window = [](const Checkpoint& checkpoint) {
+    Header header;
+    for (const auto& bytes : checkpoint.bytes) {
+      if (bytes.size() <= sizeof(header))
+        continue;
+      std::memcpy(&header, bytes.data(), sizeof(header));
+      if (header.magic == qfn::Dflash2::kWindowMagic)
+        return std::pair(header, std::span(bytes).subspan(sizeof(header)));
+    }
+    throw std::runtime_error("no DFlash2 window component");
+  };
+  for (const auto boundary : {2047U, 4596U, 8203U}) {
+    Checkpoint frozen;
+    adapter.PrefillThrough(*slot, prompt.first(boundary + 5), boundary,
+                           [&] { frozen = Capture(adapter, *slot, streams); });
+    const auto live = Capture(adapter, *slot, streams);
+    const auto [a, a_rows] = window(frozen);
+    const auto [b, b_rows] = window(live);
+    const auto kept = std::min<std::size_t>(boundary, qfn::Dflash2::kWindow);
+    Require(a.end == boundary && a.rows == kept && b.end == boundary + 5,
+            "in-pass DFlash2 window is incomplete");
+    const auto row = a_rows.size() / qfn::Dflash2::kWindow;
+    const auto skip = (b.end - b.rows) - (a.end - a.rows);
+    const auto same = (a.rows - skip) * row;
+    Require(std::ranges::equal(a_rows.subspan(skip * row, same),
+                               b_rows.first(same)),
+            "in-pass DFlash2 window differs from the ring at " +
+                std::to_string(boundary));
+    Require(adapter.Invalidate(*slot), "in-pass reset failed");
+  }
+  std::cout << "DFLASH2,in_pass,PASS\n";
+}
 }  // namespace
 int main(int argc, char** argv) {
+  const bool dflash =
+      argc == 5 && std::string_view(argv[3]) == "--dflash-model";
   const bool guard_only =
       argc == 6 && std::string_view(argv[5]) == "--guard-only";
   const bool image_only =
@@ -916,17 +1000,18 @@ int main(int argc, char** argv) {
   if ((argc != 5 && !guard_only && !image_only && !in_pass_only &&
        !policy_only && !reuse_only) ||
       std::string_view(argv[1]) != "--model" ||
-      std::string_view(argv[3]) != "--mtp-model") {
+      (std::string_view(argv[3]) != "--mtp-model" && !dflash)) {
     std::cerr << "Usage: continuation_adapter_test --model FIRST.gguf "
-                 "--mtp-model MTP.gguf "
+                 "(--dflash-model DFLASH2.gguf | --mtp-model MTP.gguf "
                  "[--guard-only|--image-only|--in-pass-only|--policy-only|"
-                 "--reuse-only]\n";
+                 "--reuse-only])\n";
     return 77;
   }
   try {
     std::string error;
-    auto model = qfn::Model::Load(
-        argv[2], {.max_context = 16384, .mtp_model_path = argv[4]}, &error);
+    qfn::ModelOptions options{.max_context = 16384};
+    (dflash ? options.dflash_model_path : options.mtp_model_path) = argv[4];
+    auto model = qfn::Model::Load(argv[2], options, &error);
     Require(bool(model), error);
     if (policy_only) {
       CheckLearnedDraftPolicy(model);
@@ -957,6 +1042,11 @@ int main(int argc, char** argv) {
     Require(sampled_tail && sampled_tail->size() < 8203, error);
     std::copy(sampled_tail->begin(), sampled_tail->end(),
               prompt.begin() + 8203 - sampled_tail->size());
+    if (dflash) {
+      CheckDflashRestore(model, prompt);
+      CheckDflashInPass(model, prompt);
+      return 0;
+    }
     if (!image_only && !in_pass_only) {
       CheckTransferAndGuardLifetime(model, false, prompt);
       CheckTransferAndGuardLifetime(model, true, prompt);

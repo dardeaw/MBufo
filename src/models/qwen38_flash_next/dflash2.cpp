@@ -443,6 +443,14 @@ void Dflash2::Truncate(State& st, std::size_t pos) noexcept {
 
 Dflash2::Window Dflash2::LiveWindow(const State& st) noexcept {
   Window w;
+  if (st.pending != 0) {  // restored, not yet rebuilt into the ring
+    const std::size_t rows = std::min(st.pending, kWindow);
+    w.header.rows = static_cast<std::uint32_t>(rows);
+    w.header.end = st.pending_end;
+    w.data[0] = st.restore;
+    w.bytes[0] = rows * st.width * sizeof(_Float16);
+    return w;
+  }
   const std::size_t lo =
       std::max(st.first, st.valid > kWindow ? st.valid - kWindow : 0);
   const std::size_t rows = st.valid - lo;

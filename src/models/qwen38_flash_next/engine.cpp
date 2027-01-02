@@ -477,10 +477,20 @@ Session::~Session() {
   Dflash2::FreeState(d2_);
 }
 
+void Session::ResetDraftCalibration() {
+  const auto& config = model_->config();
+  d2_cal_ = Dflash2Calibration(Dflash2PolicyForConfig(config), false);
+  d2_cal_sampled_ = Dflash2Calibration(Dflash2PolicyForConfig(config), true);
+  d2_rate_ = d2_rate_sampled_ = Dflash2Rate(d2_costs_);
+  mtp_cal_ = mtp_cal_sampled_ = Dflash2Calibration(MtpDraftPrior(config));
+  mtp_worth_ = kMtpWorthPrior;
+}
+
 void Session::ResetDraftPolicy() {
   if (continuation_hooks_)
     continuation_hooks_->BeforeExecution();
   draft_length_.Reset();
+  ResetDraftCalibration();
   // A fully reused prompt can start decoding without SyncImpl. It still
   // starts a new request: do not inherit a copy cursor or widen its first step.
   lookup_.BeginRequest();
@@ -507,6 +517,7 @@ void Session::ResetImpl(bool reuse_mtp) {
   lookup_.Clear();
   hidden_base_ = 0;
   draft_length_.Reset();
+  ResetDraftCalibration();
   model_->executor_->MtpRewind(*session_, 0);
   if (continuation_hooks_)
     continuation_hooks_->AfterReset();
@@ -725,6 +736,7 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   hidden_base_ = info.position - info.hidden_rows;
   draft_token_ = 0;
   draft_length_ = restored_policy;
+  ResetDraftCalibration();
   stats_ = {};
   valid_ = true;
   return true;
@@ -1176,8 +1188,8 @@ void Session::D2CheckpointWindow(rocm::PrefillCheckpoint& checkpoint,
   const std::size_t row_bytes = model_->dflash_->WindowRowBytes();
   std::size_t at = 0;
   for (std::size_t p = ring_lo; p < pass_lo;) {
-    const std::size_t r = p % Dflash2::kWindow;
-    const std::size_t chunk = std::min(pass_lo - p, Dflash2::kWindow - r);
+    const std::size_t r = p % Dflash2::kRingRows;
+    const std::size_t chunk = std::min(pass_lo - p, Dflash2::kRingRows - r);
     (void)hipMemcpyAsync(reinterpret_cast<std::byte*>(out) + at * row_bytes,
                          d2_.ctx + r * model_->dflash_->Width(),
                          chunk * row_bytes, hipMemcpyDeviceToDevice,
