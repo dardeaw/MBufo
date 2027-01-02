@@ -1175,6 +1175,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       Alloc<std::uint8_t>(a, Q8TiledBytes(T, model.max_q8_cols()), error_msg);
   s.res = f32(T * hc_dim);
   s.xn = f32(T * hc_dim);
+  s.res_half = reinterpret_cast<__half*>(s.xn);
   s.xn_half = Alloc<__half>(a, T * hc_dim, error_msg);
   s.xn_q8t = Alloc<std::uint8_t>(a, Q8TiledBytes(T, hc_dim), error_msg);
   s.lo = f32(T * c.hc_low_rank);
@@ -1182,6 +1183,7 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.inject = f32(T * c.hc_count * HcInjectParts(hidden));
   s.block_out = f32(T * hidden);
   s.hc_defer_w = f32(T * c.hc_count);
+  s.hc_norm_scale = f32(T * c.hc_count);
   e->mask_words_ = c.SparseMaskWords(e->context_capacity_);
   const std::size_t linear_projection = std::max<std::size_t>(
       c.SsmConvChannels() + c.SsmValueDim(), c.ple_layer >= 0 ? hc_dim : 0);
@@ -2286,10 +2288,24 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
          m.up.cols == c.hc_low_rank;
 }
 
+bool Executor::HalfResidual(std::uint32_t n_tokens) const {
+  const Config& c = config();
+  const auto& layers = model_->layers();
+  return wide_mixer_ && WidePrefill(n_tokens) && n_tokens >= 96 &&
+         n_tokens <= options_.max_batch && c.hidden_size == 2048 &&
+         c.hc_count == 4 &&
+         std::ranges::all_of(layers, [&](const DeviceLayer& l) {
+           return WmmaExperts(l, n_tokens) &&
+                  InjectWeights(l.hc_attn) != nullptr &&
+                  InjectWeights(l.hc_ffn) != nullptr;
+         });
+}
+
 void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                        const float* inject_w, const DeviceMixer* next) const {
   const Config& c = config();
   inject_fused_ = nullptr;
+  norm_source_ = {};
   // Wide batches hand the next mixer an F16 norm for its epilogue and the
   // same norm quantized into the tiled Q8 layout for its W8A8 down
   // projection: half the bytes for the combine and the epilogue, and no
@@ -2298,6 +2314,8 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
   xn_q8_ready_ = {};  // s_.xn is rewritten (or left stale) below
   // The next mixer's inject pass reads only the F16 norm written here.
   const float* fused_inject = xn_half_ && n_tokens >= 96 ? inject_w : nullptr;
+  // An F16 residual already holds the norm up to its row scales.
+  const bool fused_norm = res_in_half_ && fused_inject != nullptr;
   const bool defer = defer_residual_;
   defer_residual_ = false;
   const bool deferred = res_deferred_;
@@ -2314,8 +2332,12 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
             c.num_experts + 1, c.num_experts_used, s_.inject, inject_parts_,
             gamma, s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
             c.rms_eps, stream_, deferred ? s_.block_out : nullptr,
-            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w)) {
+            deferred ? s_.hc_defer_w : nullptr, s_.inject, fused_w,
+            res_in_half_ ? s_.res_half : nullptr,
+            fused_norm && fused_w != nullptr ? s_.hc_norm_scale : nullptr)) {
       inject_fused_ = fused_w;
+      if (fused_norm && fused_w != nullptr)
+        norm_source_ = {s_.res_half, s_.hc_norm_scale, gamma, nullptr, nullptr};
       return;
     }
     if (deferred) {
@@ -2342,9 +2364,14 @@ void Executor::Combine(float* res, const float* gamma, std::uint32_t n_tokens,
         HcCombineF16(res, s_.block_out, s_.inject, inject_parts_, gamma,
                      s_.xn_half, s_.xn_q8t, n_tokens, c.hidden_size, c.hc_count,
                      c.rms_eps, stream_, defer_now ? s_.hc_defer_w : nullptr,
-                     s_.inject, defer_now ? fused_inject : nullptr);
+                     s_.inject, defer_now ? fused_inject : nullptr,
+                     res_in_half_ ? s_.res_half : nullptr,
+                     fused_norm && defer_now ? s_.hc_norm_scale : nullptr);
     if (res_deferred_)
       inject_fused_ = fused_inject;
+    if (fused_norm && defer_now)
+      norm_source_ = {s_.res_half, s_.hc_norm_scale, gamma, s_.block_out,
+                      s_.hc_defer_w};
     return;
   }
   // A decode batch's next mixer quantizes xn for its down projection: the
@@ -2509,7 +2536,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
                         half_only || no_f32 ? nullptr : mixed,
                         static_cast<__half*>(s_.x_half),
                         half_only ? nullptr : s_.x_q8t, inject, n_tokens,
-                        c.hidden_size, c.hc_low_rank, stream_)) {
+                        c.hidden_size, c.hc_low_rank, stream_, norm_source_)) {
         AssignError(error_msg, "fused HC projection failed");
         return false;
       }
@@ -4177,6 +4204,10 @@ void Executor::CaptureDflash(std::uint32_t il, const float* res,
     if (options_.dflash2_mixed)
       d2::MixedFeature(stream_, hidden, mixed, first, rows, out,
                        static_cast<int>(ld), slot);
+    else if (res_in_half_)
+      d2::HcMean(stream_, hidden,
+                 reinterpret_cast<const _Float16*>(s_.res_half), first, rows,
+                 out, static_cast<int>(ld), slot);
     else
       d2::HcMean(stream_, hidden, res, first, rows, out, static_cast<int>(ld),
                  slot);
@@ -4210,6 +4241,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
   }
   const auto& layers = model_->layers();
   bool normed = false;  ///< xn holds the next mixer's grouped norm of res
+  const bool half_residual = HalfResidual(n);
+  res_in_half_ = false;
   for (std::uint32_t il = first_layer; il < end_layer; ++il) {
     if (!session.CheckCancellation(error_msg))
       return false;
@@ -4278,6 +4311,14 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                                  il + 1 == c.num_layers && n > needed
                              ? (n - needed) / 128 * 128
                              : 0U;
+    // The first mixer after the embedding and the n-gram layer reads the F32
+    // residual; every later reader takes the F16 rows.
+    if (half_residual && !res_in_half_ &&
+        static_cast<std::int32_t>(il) >= c.ple_layer) {
+      NarrowActivations(s_.res, s_.res_half, false,
+                        static_cast<std::size_t>(n) * c.HcDim(), stream_);
+      res_in_half_ = true;
+    }
     const auto finish = [&](std::uint32_t rows) {
       defer_residual_ = WmmaExperts(l, rows);
       // The wide FFN reads the mix only through its F16 rows (router, routed
@@ -4313,6 +4354,24 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
     }
     normed = next_norm != nullptr;
   }
+  // Prefill catches up immediately from shared scratch. Only the short tail
+  // needed across calls belongs to this session.
+  const auto kept = std::min(
+      checkpoint && checkpoint->tokens < n ? n - checkpoint->tokens : n,
+      options_.max_speculative);
+  if (res_in_half_) {
+    // The output heads and the draft's hidden rows read F32.
+    std::uint32_t first = end_layer < c.num_layers ? 0U : n - n_logits;
+    if (session.mtp_enabled_)
+      first = std::min(first, n - kept);
+    if (checkpoint)
+      first = std::min(
+          first, checkpoint->tokens - std::max(checkpoint->hidden_rows, 1U));
+    const auto offset = static_cast<std::size_t>(first) * c.HcDim();
+    WidenResidual(s_.res_half + offset, s_.res + offset,
+                  static_cast<std::size_t>(n - first) * c.HcDim(), stream_);
+    res_in_half_ = false;
+  }
   if (end_layer < c.num_layers) {
     return true;
   }
@@ -4338,11 +4397,6 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                "checkpoint logits", error_msg))
       return false;
   }
-  // Prefill catches up immediately from shared scratch. Only the short tail
-  // needed across calls belongs to this session.
-  const auto kept = std::min(
-      checkpoint && checkpoint->tokens < n ? n - checkpoint->tokens : n,
-      options_.max_speculative);
   if (session.mtp_enabled_ &&
       !Check(hipMemcpyAsync(
                  session.mtp_.target_hidden,

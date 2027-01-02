@@ -14,6 +14,22 @@ union of both top-10 lists; lower is better.
 | UD-Q4_K_M | 3000 | 94.53% | 0 | 0.0532 | 0.449 | 0.757 |
 | UD-Q4_K_XL | 3000 | 95.10% | 0 | 0.0495 | 0.399 | 0.735 |
 
+The first token after whole prompts, same comparison
+([raw](artifacts/f16-residual.json)):
+
+| Prompts | Same top token | TV mean | TV median | TV max |
+| --- | ---: | ---: | ---: | ---: |
+| 40 prompts, 2K-19K tokens | 32 | 0.0956 | 0.0818 | 0.4389 |
+| 120 prompts, 0.6K-4K tokens | 104 | 0.0930 | 0.0678 | 0.4133 |
+
+## Known issue: repeated greedy requests with DFlash2
+
+With the DFlash2 draft, asking the same question again at temperature 0 usually
+words the reasoning differently: 28 of 32 prompts differed between the first
+answer and the one continued from the cache. Without a draft, and with MTP, none
+of 12 differed. The `cache/prefix_reuse` check of the live gate can fail for this
+reason when DFlash2 is on.
+
 ## Model limitation: greedy repetition
 
 With temperature 0, a request about CPU branch prediction can get stuck repeating
@@ -53,3 +69,13 @@ Not measured: vision projector parity, MTP against greedy agreement.
 - Conclusion: **failed**; this entry is append-only and does not replace earlier observations.
 - Budget: 4096 output tokens, 900 s per request.
 - Limitation (model): `draft/concurrent_draft_execution`, same behaviour in llama.cpp 4066b9d40. Greedy repetition of 'NT'; llama.cpp fed the same text loops too.
+
+## MBufo verification · Qwen4-35B-A3B UD-Q4_K_M v3.5 · passed
+
+- Entry: `e5c5bba9770434b655ae48654eeb704f9f7b8c3f9713b83cb3ef4de8564f1515`  
+- Recorded: 2027-01-02T12:58:19.786985+00:00  
+- Build: d4bf5fcc3f68e65b5b1290e0176fdd203472e405d046cfc249ea4b9479a3a440  
+- Environment: `{"gpu":"gfx1151","weights_revision":"e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda"}`  
+- Evidence: docs/models/qwen4-35b-a3b/artifacts/f16-residual-gate-UD-Q4_K_M.json (sha256 `f6edecfa20d063f9183db50ea6434f0549c813a500d7bf1229e9ea4777696c4f`)  
+- Conclusion: **passed**; this entry is append-only and does not replace earlier observations.
+- Budget: 4096 output tokens, 900 s per request.

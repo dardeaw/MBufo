@@ -1784,24 +1784,34 @@ void StoreRing(hipStream_t s, const Shape& sh, const _Float16* src,
   });
   Chk("store ring");
 }
+template<typename T>
 __global__ void __launch_bounds__(256)
-    k_hc_mean(const float* __restrict__ res, int hidden, int row0,
+    k_hc_mean(const T* __restrict__ res, int hidden, int row0,
               _Float16* out, int ld, int slot) {
   const int r = blockIdx.y;
   const int c = (blockIdx.x * 256 + threadIdx.x) * 2;  // two channels
-  const float* x = res + (size_t)(row0 + r) * 4 * hidden + c;
-  float2 a = *(const float2*)x;
+  const T* x = res + (size_t)(row0 + r) * 4 * hidden + c;
+  float2 a{(float)x[0], (float)x[1]};
 #pragma unroll
   for (int st = 1; st < 4; ++st) {
-    const float2 b = *(const float2*)(x + (size_t)st * hidden);
-    a.x += b.x;
-    a.y += b.y;
+    a.x += (float)x[(size_t)st * hidden];
+    a.y += (float)x[(size_t)st * hidden + 1];
   }
   _Float16* o = out + (size_t)r * ld + (size_t)slot * hidden + c;
   o[0] = (_Float16)(a.x * 0.25f);
   o[1] = (_Float16)(a.y * 0.25f);
 }
 void HcMean(hipStream_t s, int hidden, const float* res, int row0, int n,
+            _Float16* out, int ld, int slot) {
+  if (n <= 0)
+    return;
+  if (hidden % 512 != 0)
+    throw std::runtime_error("dflash2: feature width");
+  k_hc_mean<<<dim3(hidden / 512, n), 256, 0, s>>>(res, hidden, row0, out, ld,
+                                                  slot);
+  Chk("hc mean");
+}
+void HcMean(hipStream_t s, int hidden, const _Float16* res, int row0, int n,
             _Float16* out, int ld, int slot) {
   if (n <= 0)
     return;

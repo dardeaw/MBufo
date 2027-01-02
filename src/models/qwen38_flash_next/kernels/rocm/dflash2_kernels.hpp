@@ -264,10 +264,12 @@ void Q8ToQ2K(hipStream_t s, const void* src, int rows, int k, void* dst);
 /// A drafter's target features (Dflash2::Feature) of a target `hidden`
 /// wide (hidden % 512 == 0), r < n: out[r * ld + slot * hidden + c] = F16 of
 /// HcMean: the mean over the four hyper-connection streams of
-///   res[row0 + r][s][c] (F32 [rows][4][hidden]);
+///   res[row0 + r][s][c] (F32 or F16 [rows][4][hidden]);
 /// MixedFeature: mixed[row0 + r][c] (F32 [rows][hidden]), a target layer's
 ///   mixed read (the hyper-connection mix its attention consumes).
 void HcMean(hipStream_t s, int hidden, const float* res, int row0, int n,
+            _Float16* out, int ld, int slot);
+void HcMean(hipStream_t s, int hidden, const _Float16* res, int row0, int n,
             _Float16* out, int ld, int slot);
 void MixedFeature(hipStream_t s, int hidden, const float* mixed, int row0,
                   int n, _Float16* out, int ld, int slot);

@@ -1,0 +1,398 @@
+{
+ "binary_sha256": "d4bf5fcc3f68e65b5b1290e0176fdd203472e405d046cfc249ea4b9479a3a440",
+ "settings": "v2fast_bench.py, -c 262144, --sessions 1, --kv-quant f16, DFlash2, server sampling defaults",
+ "prefill_before": [
+  {
+   "t": "20:49:30",
+   "target": 2048,
+   "prompt_tokens": 1819,
+   "prefill_tps": 2877.67049463234,
+   "wall_s": 0.7,
+   "wall_tps": 2735.3,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:49:33",
+   "target": 4096,
+   "prompt_tokens": 4113,
+   "prefill_tps": 3014.8245100339163,
+   "wall_s": 1.4,
+   "wall_tps": 2942.3,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:49:38",
+   "target": 8192,
+   "prompt_tokens": 8183,
+   "prefill_tps": 2986.6518001410664,
+   "wall_s": 2.8,
+   "wall_tps": 2946.9,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:49:44",
+   "target": 16384,
+   "prompt_tokens": 16177,
+   "prefill_tps": 2964.3302396965787,
+   "wall_s": 5.5,
+   "wall_tps": 2948.9,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:49:52",
+   "target": 32768,
+   "prompt_tokens": 33196,
+   "prefill_tps": 2908.1835191338037,
+   "wall_s": 11.4,
+   "wall_tps": 2900.2,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:50:07",
+   "target": 65536,
+   "prompt_tokens": 63762,
+   "prefill_tps": 2754.0035715647896,
+   "wall_s": 23.2,
+   "wall_tps": 2749.9,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:50:33",
+   "target": 131072,
+   "prompt_tokens": 134725,
+   "prefill_tps": 2688.7070949554845,
+   "wall_s": 50.1,
+   "wall_tps": 2686.5,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  }
+ ],
+ "prefill_after": [
+  {
+   "t": "20:51:52",
+   "target": 2048,
+   "prompt_tokens": 1795,
+   "prefill_tps": 2939.5270409401537,
+   "wall_s": 0.6,
+   "wall_tps": 2784.8,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:51:56",
+   "target": 4096,
+   "prompt_tokens": 4114,
+   "prefill_tps": 3146.9366184881405,
+   "wall_s": 1.3,
+   "wall_tps": 3081.8,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:52:00",
+   "target": 8192,
+   "prompt_tokens": 8183,
+   "prefill_tps": 3105.0334925008738,
+   "wall_s": 2.7,
+   "wall_tps": 3071.7,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:52:06",
+   "target": 16384,
+   "prompt_tokens": 16621,
+   "prefill_tps": 3037.9619136646047,
+   "wall_s": 5.5,
+   "wall_tps": 3018.4,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:52:14",
+   "target": 32768,
+   "prompt_tokens": 32746,
+   "prefill_tps": 2897.611114016947,
+   "wall_s": 11.3,
+   "wall_tps": 2889.1,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:52:28",
+   "target": 65536,
+   "prompt_tokens": 64646,
+   "prefill_tps": 2933.19021657931,
+   "wall_s": 22.1,
+   "wall_tps": 2928.7,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:52:53",
+   "target": 131072,
+   "prompt_tokens": 132872,
+   "prefill_tps": 2740.6492526423963,
+   "wall_s": 48.5,
+   "wall_tps": 2737.9,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:53:45",
+   "target": 250000,
+   "prompt_tokens": 246688,
+   "prefill_tps": 2608.5618088671717,
+   "wall_s": 94.6,
+   "wall_tps": 2607.1,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  }
+ ],
+ "prefill_after_UD-Q4_K_XL": [
+  {
+   "t": "20:55:55",
+   "target": 2048,
+   "prompt_tokens": 1745,
+   "prefill_tps": 2898.673340169064,
+   "wall_s": 0.6,
+   "wall_tps": 2744.7,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:55:59",
+   "target": 8192,
+   "prompt_tokens": 8250,
+   "prefill_tps": 3141.4926471942354,
+   "wall_s": 2.7,
+   "wall_tps": 3109.1,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:56:05",
+   "target": 32768,
+   "prompt_tokens": 33640,
+   "prefill_tps": 3008.975719292797,
+   "wall_s": 11.2,
+   "wall_tps": 2998.7,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  },
+  {
+   "t": "20:56:19",
+   "target": 131072,
+   "prompt_tokens": 131026,
+   "prefill_tps": 2776.6715594824727,
+   "wall_s": 47.2,
+   "wall_tps": 2773.5,
+   "cached": 0,
+   "reuse": null,
+   "draft": [
+    0,
+    0
+   ]
+  }
+ ],
+ "decode_after": [
+  {
+   "t": "20:55:23",
+   "scen": "prose",
+   "temp": "default",
+   "prompt_tokens": 50,
+   "gen": 256,
+   "decode_tps": 83.24608812697927,
+   "wall_s": 3.2,
+   "wall_tps": 80.21,
+   "draft": [
+    205,
+    109
+   ],
+   "finish": "length",
+   "preview": "# The Color of Almost\n\nUnit 7 arrived at the community arts "
+  },
+  {
+   "t": "20:55:29",
+   "scen": "fib",
+   "temp": "default",
+   "prompt_tokens": 47,
+   "gen": 256,
+   "decode_tps": 153.46041210223098,
+   "wall_s": 1.8,
+   "wall_tps": 143.28,
+   "draft": [
+    203,
+    191
+   ],
+   "finish": "length",
+   "preview": "# Computing the Nth Fibonacci Number in Python\n\n## Approach "
+  },
+  {
+   "t": "20:55:34",
+   "scen": "json",
+   "temp": "default",
+   "prompt_tokens": 65,
+   "gen": 256,
+   "decode_tps": 119.495638336383,
+   "wall_s": 2.3,
+   "wall_tps": 112.77,
+   "draft": [
+    199,
+    158
+   ],
+   "finish": "length",
+   "preview": "```json\n[\n  {\"name\": \"Elena Marchetti\", \"age\": 34, \"city\": \""
+  },
+  {
+   "t": "20:55:39",
+   "scen": "code",
+   "temp": "default",
+   "prompt_tokens": 62,
+   "gen": 256,
+   "decode_tps": 139.02953900604462,
+   "wall_s": 2.0,
+   "wall_tps": 129.91,
+   "draft": [
+    207,
+    178
+   ],
+   "finish": "length",
+   "preview": "```python\n\"\"\"\nmerge_sorted_lists.py\n\nA module that provides "
+  },
+  {
+   "t": "20:55:44",
+   "scen": "repeat",
+   "temp": "default",
+   "prompt_tokens": 59,
+   "gen": 256,
+   "decode_tps": 203.5943889513652,
+   "wall_s": 1.4,
+   "wall_tps": 185.23,
+   "draft": [
+    213,
+    213
+   ],
+   "finish": "length",
+   "preview": "the quick brown fox jumps over the lazy dog.\nthe quick brown"
+  }
+ ],
+ "next_token_vs_llama_cpp_4066b9d40": {
+  "40 prompts, 2K-19K tokens": {
+   "f32_residual": {
+    "prompts": 40,
+    "same_top": 35,
+    "tv_mean": 0.1064,
+    "tv_median": 0.1015,
+    "tv_max": 0.4328
+   },
+   "f16_residual": {
+    "prompts": 40,
+    "same_top": 32,
+    "tv_mean": 0.0956,
+    "tv_median": 0.0818,
+    "tv_max": 0.4389
+   }
+  },
+  "120 prompts, 0.6K-4K tokens": {
+   "f32_residual": {
+    "prompts": 120,
+    "same_top": 104,
+    "tv_mean": 0.1003,
+    "tv_median": 0.0822,
+    "tv_max": 0.7437
+   },
+   "f16_residual": {
+    "prompts": 120,
+    "same_top": 104,
+    "tv_mean": 0.093,
+    "tv_median": 0.0678,
+    "tv_max": 0.4133
+   }
+  }
+ },
+ "greedy_answer_cold_vs_cached": {
+  "before, DFlash2": "cases 32 diverged 30",
+  "after, DFlash2": "cases 32 diverged 28",
+  "after, no draft": "cases 12 diverged 0",
+  "after, MTP": "cases 12 diverged 0"
+ }
+}

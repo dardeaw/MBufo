@@ -589,6 +589,8 @@ private:
   /// mixer's F32 `inject_w`, the fused MoE combine also leaves its inject
   /// partials in s_.inject (inject_fused_).
   bool FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const;
+  /// Whether a prefill chunk of this width keeps its residual in F16.
+  bool HalfResidual(std::uint32_t n_tokens) const;
   void Combine(float* res, const float* gamma, std::uint32_t n_tokens,
                const float* inject_w = nullptr,
                const DeviceMixer* next = nullptr) const;
@@ -723,6 +725,9 @@ private:
     void* x_q8t;     ///< tiled Q8 activations of a wide batch (W8A8 route)
     float* res;
     float* xn;
+    /// The residual as F16 (see HalfResidual). Shares xn's storage: the F16
+    /// mixer route never reads xn.
+    __half* res_half;
     __half* xn_half;  ///< xn as F16 on the F16 mixer input route
     void* xn_q8t;     ///< xn as tiled Q8 for the W8A8 mixer down projection
     float* lo;
@@ -731,6 +736,7 @@ private:
     float* inject;
     float* block_out;
     float* hc_defer_w;  ///< [t][4] stream weights of a deferred combine
+    float* hc_norm_scale;  ///< [t][4] row scales of a norm left in res_half
     // linear attention
     float* qkv;
     float* z;
@@ -928,6 +934,10 @@ private:
   /// one (res_deferred_), which reads s_.block_out and s_.hc_defer_w.
   mutable bool defer_residual_{false};
   mutable bool res_deferred_{false};
+  /// Whether the running prefill chunk keeps its residual in s_.res_half.
+  mutable bool res_in_half_{false};
+  /// Set by a combine that left the next mixer's norm in s_.res_half.
+  mutable HcNormSource norm_source_;
   /// Set by GatedDense when s_.shexp_half holds the SwiGLU rows its F16
   /// down projection reads.
   mutable bool shexp_half_ready_{false};
