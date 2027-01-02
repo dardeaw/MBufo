@@ -1,4 +1,4 @@
-# MBufo
+# MBufo Fusion
 
 面向 Linux 与 Windows 的 AMD Ryzen AI／XDNA2 APU（**Strix Halo**、**Gorgon Halo**、**Strix Point**、**Kraken Point / Krackan**）高并发多模态推理引擎，支持 GPU、NPU 与 CPU 异构后端并兼顾公平调度。
 
@@ -20,6 +20,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 
 **核心特点**
 
+- **Fusion（GPU + NPU 合跑同一个模型）**：加上 `--device fusion`，NPU 计算 MoE 专家层，GPU 同时计算注意力，两边一起读取同一份提示。目前支持 Neutrino-2：在 Krackan Point 笔记本（Radeon 860M）上，4K 预填充 634 tok/s、64K 469 tok/s。需要 XRT 与 NPU kernel 文件，MBufo 不附带（[性能](docs/models/neutrino-2/BENCHMARKS.md)、[要求](docs/models/neutrino-2/README.md)）。
 - **多模型单端口**：GPU 与 NPU 模型并行服务，可在 `/admin` 动态热加载与卸载（[模型总清单](docs/MODEL_CATALOG.zh-CN.md)）。
 - **高并发与公平调度**：支持 16 路以上并发、每路最长 256K 上下文，采用混合批次与防饥饿调度。
 - **投机解码**：支持 MTP、DFlash2 与 DSpark 草稿加速单流与多流解码。
