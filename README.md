@@ -1,4 +1,4 @@
-# MBufo
+# MBufo Fusion
 
 A high-concurrency, multimodal inference engine for AMD Ryzen AI / XDNA2 APUs (**Strix Halo**, **Gorgon Halo**, **Strix Point**, **Kraken Point / Krackan**) on Linux and Windows, built for fair production serving across GPU, NPU, and CPU backends.
 
@@ -20,6 +20,7 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 
 **Key features**
 
+- **Fusion (GPU + NPU in one model, experimental)**: with `--device fusion`, the NPU computes MoE experts while the GPU computes attention, so both work on the same prompt. The goal is to make local agents practical on smaller APUs such as Strix Point and Kraken Point, where the GPU alone reads long prompts slowly. Supported models are being added step by step. Needs XRT and NPU kernel files that MBufo does not distribute.
 - **Multiple models, one port**: serve GPU and NPU models side by side with hot-swap from `/admin` ([Model Catalog](docs/MODEL_CATALOG.md)).
 - **High concurrency & fair scheduling**: 16+ concurrent streams up to 256K context using mixed-batch, anti-starvation scheduling.
 - **Speculative decoding**: MTP, DFlash2, and DSpark drafting for faster single- and multi-stream decode.
