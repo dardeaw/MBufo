@@ -7104,35 +7104,28 @@ void TestReasoningCapabilityResolve() {
     Expect(error.find("always on") != std::string::npos,
            "refusal names the always-on family");
   }
-  // Qwen4 always thinks: every way of asking for none runs at low instead.
+  // The Flash-Next engine's models (Qwen4 included) can answer without
+  // thinking.
   {
-    const auto cap = mbufo::CapabilityForFamily(ReasoningFamily::kQwen4);
-    const auto resolve = [&](mbufo::ReasoningOptions opts,
-                             const mbufo::ReasoningOptions& defaults) {
+    const auto cap = mbufo::CapabilityForFamily(ReasoningFamily::kFlashNext);
+    for (const mbufo::ReasoningOptions& asked :
+         {mbufo::ReasoningOptions{.enabled = false},
+          mbufo::ReasoningOptions{.effort = ReasoningEffort::kMinimal}}) {
+      auto opts = asked;
       mbufo::ReasoningApplied applied;
       std::string error;
-      Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, defaults, &applied,
-                                              &error),
-             "qwen4 never refuses");
-      Expect(applied.enabled && opts.enabled.value_or(true),
-             "qwen4 keeps thinking on");
-      Expect(opts.budget_tokens != std::size_t{0},
-             "qwen4 drops a zero reasoning budget");
-      return opts.effort;
-    };
-    Expect(resolve({.enabled = false}, {}) == ReasoningEffort::kLow,
-           "qwen4 off runs at low");
-    Expect(resolve({}, {.enabled = false}) == ReasoningEffort::kLow,
-           "qwen4 server default off runs at low");
-    Expect(resolve({.effort = ReasoningEffort::kMinimal}, {}) ==
-               ReasoningEffort::kLow,
-           "qwen4 minimal runs at low");
-    Expect(resolve({.budget_tokens = 0}, {}) == ReasoningEffort::kLow,
-           "qwen4 zero budget runs at low");
-    Expect(resolve({.enabled = true, .effort = ReasoningEffort::kMedium},
-                   {.enabled = false}) == ReasoningEffort::kMedium,
-           "qwen4 keeps a requested medium");
-    Expect(!resolve({}, {}).has_value(), "qwen4 keeps its own default");
+      Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, {}, &applied, &error),
+             "flash-next off resolves");
+      Expect(!applied.enabled && opts.enabled == false,
+             "flash-next off turns thinking off");
+    }
+    mbufo::ReasoningOptions opts;
+    mbufo::ReasoningApplied applied;
+    std::string error;
+    Expect(mbufo::ResolveEffectiveReasoning(cap, &opts, {.enabled = false},
+                                            &applied, &error) &&
+               !applied.enabled,
+           "flash-next honours a server default off");
   }
   // Unknown families pass everything through and never fail.
   {

@@ -1279,6 +1279,15 @@ void TestReasoningEffortGoldenSnapshots() {
       options.reasoning_effort = test_case.effort;
       Expect(render(options).find(test_case.instruction) != std::string::npos,
              "Qwen4 reasoning effort golden");
+      Expect(render(options).find("Agnes") == std::string::npos,
+             "Qwen4 has no identity turn");
+      options.identity_system = mbufo::tokenization::AgnesIdentitySystem();
+      const std::string turn = "<|im_end|>\n<|im_start|>system\n" +
+                               std::string(options.identity_system) +
+                               "<|im_end|>\n";
+      Expect(render(options).find(std::string(test_case.instruction) + turn) !=
+                 std::string::npos,
+             "Agnes identity turn follows the reasoning turn");
     }
   }
 }

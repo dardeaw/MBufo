@@ -265,12 +265,12 @@ std::optional<Config> Config::FromGguf(const core::GgufReader& gguf,
       c.num_experts_used == 10 && c.expert_ff == 640 &&
       c.shared_expert_ff == 640 &&
       (c.ple_layer < 0 || c.ple_head_dim == 160);
+  // Qwen4-35B-A3B has 40 layers; Agnes 3.1 Flash is the same layer 48 times.
   const bool is_qwen4_35b =
-      c.num_layers == 40 && c.hidden_size == 2048 && c.hc_low_rank == 256 &&
-      c.num_heads == 16 && c.ssm_num_v_heads == 32 && c.num_experts == 256 &&
-      c.num_experts_used == 8 && c.expert_ff == 512 &&
-      c.shared_expert_ff == 512 &&
-      (c.ple_layer < 0 || c.ple_head_dim == 128);
+      (c.num_layers == 40 || c.num_layers == 48) && c.hidden_size == 2048 &&
+      c.hc_low_rank == 256 && c.num_heads == 16 && c.ssm_num_v_heads == 32 &&
+      c.num_experts == 256 && c.num_experts_used == 8 && c.expert_ff == 512 &&
+      c.shared_expert_ff == 512 && (c.ple_layer < 0 || c.ple_head_dim == 128);
   if ((!is_flash_next_100b && !is_qwen4_35b) || c.nextn_layers > 1 ||
       c.hc_count != 4 || c.full_attention_interval != 4 ||
       c.num_kv_heads != 2 || c.head_dim != 256 || c.rotary_dim != 64 ||
