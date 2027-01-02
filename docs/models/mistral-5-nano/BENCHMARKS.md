@@ -52,6 +52,22 @@ Server-side `completion_tokens_per_second`, MTP on:
 
 Without MTP, decode is 38 tok/s.
 
+## Single-stream decode after a long prompt
+
+`-c 262144 --sessions 1 --kv-quant q8`, temperature 0, 300 output tokens, one request
+per row ([raw data](artifacts/long-context-compare-MXFP4_MOE.json)):
+
+| Prompt tokens | Draft | Decode |
+| ---: | --- | ---: |
+| 20,441 | MTP | 66.0 tok/s |
+| 30,424 | MTP | 62.2 tok/s |
+| 127,547 | MTP | 63.6 tok/s |
+| 20,441 | off | 37.9 tok/s |
+| 87,554 | off | 36.9 tok/s |
+
+Each sparse-attention layer decodes only the rows it attends to (at most 2,048) from
+the quantized KV cache, so attention time does not grow with the context.
+
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
 Server: `--sessions 8 -c 32768`, kv f16, MTP sidecar on. The tool's
