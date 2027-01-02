@@ -27,7 +27,7 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 - **Low-precision quantization**: K-quants, IQ4, MXFP4, and ROCmFP4 across GPU and NPU backends.
 - **Multi-model MCP Server**: expose chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-gen models from one endpoint ([Setup & MCP](docs/RECOMMENDED_CONFIG_AND_SETUP.md)).
 - **Cross-chip & dual-OS**: native Linux and Windows (`mbufo-tray`) support across Strix Halo, Gorgon Halo, Strix Point, and Kraken Point / Krackan with NPU + CPU heterogeneous execution ([Benchmarks](docs/BENCHMARKS.md)).
-- **Fusion (experimental)**: GPU and NPU run one model together (`--device fusion`), to bring local agents to smaller APUs such as Strix Point and Kraken Point. More models are being added; NPU kernel files are not included.
+- **Fusion (experimental)**: GPU and NPU run one model together (`--device fusion`), to bring local agents to smaller APUs such as Strix Point and Kraken Point. More models are being added.
 
 **Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#5-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
 

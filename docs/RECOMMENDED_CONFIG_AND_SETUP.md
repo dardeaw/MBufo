@@ -154,6 +154,27 @@ and run `.\.venv\Scripts\python run_server.py --http --host 127.0.0.1 --port 874
 (or the stdio form with the same `.venv\Scripts\python.exe` path in your
 agent client's MCP config).
 
+### Fusion mode (GPU + NPU, experimental)
+
+Fusion runs one model on the GPU and NPU together. It currently works on
+Windows only. Pick **GPU + NPU (Fusion)** in the `/admin` load dialog, which
+offers it for models that support it, or start with `--device fusion`. It needs:
+
+1. A healthy NPU driver (§0).
+2. A build with the GPU and NPU backends, compiled with the XRT SDK present
+   (`-DMBUFO_XRT_DIR=...`; not MinGW).
+3. The NPU kernel files `flm_i8_bf16.xclbin` and `flm_i8_bf16_*.bin`. MBufo does
+   not distribute them. Put them in a `fusion_i8_bf16` folder and point
+   `MBUFO_NPU_KERNELS_DIR` at its parent:
+
+```powershell
+# Permanent for this user (survives reboot); then open a new terminal.
+[Environment]::SetEnvironmentVariable("MBUFO_NPU_KERNELS_DIR", "C:\mbufo\npu-kernels", "User")
+```
+
+If something is missing, the load fails and names it; it never falls back to
+the GPU alone.
+
 ---
 
 
