@@ -10,7 +10,7 @@
   },
   "speculative_mode": "mtp",
   "supports_images": true,
-  "draft_tokens": 2846,
+  "draft_tokens": 2840,
   "draft_tokens_accepted": 1887,
   "results": [
     {
@@ -33,7 +33,7 @@
       "suite": "text",
       "name": "chat_nonstream_greedy",
       "status": "PASS",
-      "elapsed_s": 0.709,
+      "elapsed_s": 0.704,
       "detail": "finish=stop",
       "metrics": {}
     },
@@ -41,7 +41,7 @@
       "suite": "text",
       "name": "chat_zh_fact",
       "status": "PASS",
-      "elapsed_s": 2.011,
+      "elapsed_s": 2.007,
       "detail": "finish=stop matched=4/4 rep=0.08 (n=12)",
       "metrics": {}
     },
@@ -49,7 +49,7 @@
       "suite": "text",
       "name": "chat_code_trace",
       "status": "PASS",
-      "elapsed_s": 0.45,
+      "elapsed_s": 0.451,
       "detail": "finish=stop matched=1/1 rep=0.00 (n=0)",
       "metrics": {}
     },
@@ -57,7 +57,7 @@
       "suite": "text",
       "name": "chat_code_write",
       "status": "PASS",
-      "elapsed_s": 1.951,
+      "elapsed_s": 1.943,
       "detail": "finish=stop matched=2/2 rep=0.00 (n=5)",
       "metrics": {}
     },
@@ -65,7 +65,7 @@
       "suite": "text",
       "name": "chat_stream_greedy",
       "status": "PASS",
-      "elapsed_s": 1.452,
+      "elapsed_s": 1.454,
       "detail": "finish=stop tokens=115",
       "metrics": {}
     },
@@ -73,7 +73,7 @@
       "suite": "text",
       "name": "chat_stream_sampled",
       "status": "PASS",
-      "elapsed_s": 0.961,
+      "elapsed_s": 0.964,
       "detail": "finish=stop tokens=55",
       "metrics": {}
     },
@@ -97,7 +97,7 @@
       "suite": "tools",
       "name": "tools_noop",
       "status": "PASS",
-      "elapsed_s": 3.846,
+      "elapsed_s": 3.851,
       "detail": "tool_choice=none suppressed calls",
       "metrics": {}
     },
@@ -105,7 +105,7 @@
       "suite": "tools",
       "name": "tool_stream_greedy",
       "status": "PASS",
-      "elapsed_s": 0.868,
+      "elapsed_s": 0.871,
       "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
       "metrics": {}
     },
@@ -113,7 +113,7 @@
       "suite": "tools",
       "name": "tool_stream_sampled",
       "status": "PASS",
-      "elapsed_s": 0.832,
+      "elapsed_s": 0.679,
       "detail": "args={\"city\": \"Taipei\", \"unit\": \"C\"}",
       "metrics": {}
     },
@@ -121,7 +121,7 @@
       "suite": "tools",
       "name": "tool_roundtrip",
       "status": "PASS",
-      "elapsed_s": 0.848,
+      "elapsed_s": 0.846,
       "detail": "tool result round-trip ok",
       "metrics": {}
     },
@@ -129,7 +129,7 @@
       "suite": "cache",
       "name": "prefix_reuse",
       "status": "PASS",
-      "elapsed_s": 5.19,
+      "elapsed_s": 5.15,
       "detail": "prompt=3502 recomputed_repeat=0/3502 (0.0%) recomputed_extend=9/3502 (0.3%)",
       "metrics": {
         "prompt_tokens": 3502,
@@ -147,7 +147,7 @@
       "suite": "cache",
       "name": "tool_loop_cache",
       "status": "PASS",
-      "elapsed_s": 10.5,
+      "elapsed_s": 10.085,
       "detail": "turns=3 prompts=[3639, 7261, 10893] cached=[0, 3639, 7261] max_recompute=0.0%",
       "metrics": {
         "prompts": [
@@ -171,7 +171,7 @@
       "suite": "cache",
       "name": "server_log_cache_audit",
       "status": "PASS",
-      "elapsed_s": 0.0,
+      "elapsed_s": 0.001,
       "detail": "no reservation_mismatch; kv-contract effective=q8",
       "metrics": {}
     },
@@ -179,7 +179,7 @@
       "suite": "vision",
       "name": "image_color_split",
       "status": "PASS",
-      "elapsed_s": 1.044,
+      "elapsed_s": 1.007,
       "detail": "recognized red+blue ('Left half: red. Right half: blue.')",
       "metrics": {}
     },
@@ -188,10 +188,10 @@
       "name": "speculative_execution",
       "status": "PASS",
       "elapsed_s": 0.0,
-      "detail": "mode=mtp draft_tokens=1426 accepted=985",
+      "detail": "mode=mtp draft_tokens=1420 accepted=985",
       "metrics": {
         "speculative_mode": "mtp",
-        "draft_tokens": 1426,
+        "draft_tokens": 1420,
         "draft_tokens_accepted": 985
       }
     },
@@ -199,16 +199,16 @@
       "suite": "draft",
       "name": "concurrent_draft_execution",
       "status": "PASS",
-      "elapsed_s": 19.636,
-      "detail": "C2 draft_tokens=(611,809) accepted=(395,507)",
+      "elapsed_s": 19.981,
+      "detail": "C2 draft_tokens=(612,808) accepted=(395,507)",
       "metrics": {
         "lane0": {
-          "draft_tokens": 611,
+          "draft_tokens": 612,
           "draft_accepted": 395,
           "completion_tokens": 826
         },
         "lane1": {
-          "draft_tokens": 809,
+          "draft_tokens": 808,
           "draft_accepted": 507,
           "completion_tokens": 984
         }
@@ -219,10 +219,10 @@
       "name": "memory_and_state",
       "status": "PASS",
       "elapsed_s": 0.0,
-      "detail": "rss=576MiB device_free=61690MiB loaded=1",
+      "detail": "rss=578MiB device_free=61489MiB loaded=1",
       "metrics": {
-        "process_rss_mib": 576,
-        "device_free_mib": 61690
+        "process_rss_mib": 578,
+        "device_free_mib": 61489
       }
     }
   ]

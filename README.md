@@ -13,7 +13,7 @@ MBufo's flagship models are **Qwen4-35B-A3B**, **Qwen3.8 Flash-Next** and **Mist
 | **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s (2K) / 2,735 (128K) | 87 tok/s prose, MTP/DFlash2 speculative | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
 | **Qwen3.8 Flash-Next** (125B-A6B) ROCmFP4 | 1,733 tok/s (2K) / 1,585 (128K) | 54 tok/s prose, 78 repetitive (MTP) | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
 | **Hy4.1-Flash / Hy4-Flash** (220B-A12B) Q4_K_M | 886 / 873 (2K), 950 / 961 (8K), 842 / 835 (128K), 762 / 753 (250K) tok/s | 21–57 / 19–52 tok/s (DFly2-B6); 8 clients: **64.2** / 59.7 output (**115.2** / 106.6 incl. prompt) | LatentMoE + Sparse MLA + SWA + Engram N-gram streamed from SSD; no llama.cpp reference. [Hy4.1-Flash card](docs/models/hy4.1-flash/README.md) ([benchmarks](docs/models/hy4.1-flash/BENCHMARKS.md)), [Hy4-Flash card](docs/models/hy4-flash/README.md) ([benchmarks](docs/models/hy4-flash/BENCHMARKS.md)). |
-| **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 2,040 (2K) / 2,012 (32K) / 2,079 (128K) tok/s | **78.5 JSON / 72.9 code / 67.3 repetitive (temp 0, MTP)**; plain 38 tok/s; 8 clients: 152 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
+| **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 1,894 (2K) / 2,189 (32K) / 2,048 (128K) tok/s | **75.9 JSON / 78.4 code / 69.5 repetitive (temp 0, MTP)**; 64 after a 128K prompt; plain 38 tok/s; 8 clients: 149 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
 
 Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the same 38 tok/s plain (prefill and MTP not measured).
 <img width="1276" height="830" alt="image" src="https://github.com/user-attachments/assets/ef64e236-27fc-438b-91aa-80b2a6fb5a0f" />
@@ -73,24 +73,26 @@ Measured through the HTTP server with speculative decoding on and F16 KV, one se
 
 | Context Size | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 3000 | **3393** | 2040 | 886 | 550 | 1416 | 2091 | 564 |
-| **8K** | 3082 | **3351** | 1982 | 950 | 565 | 1651 | 1820 | 582 |
-| **32K** | 2969 | 2666 | 2012 | 934 | 551 | 1620 | 1779 | 529 |
-| **64K** | 2870 | 2026 | 2147 | 898 | 512 | 1579 | 1630 | 476 |
-| **128K** | 2730 | 1353 | 2079 | 842 | 459 | 1523 | 1333 | 391 |
-| **250K** | 2524 | 827 | 1957 | 762 | 361 | 1461 | 1019 | — |
+| **2K** | 3000 | **3393** | 1894 | 886 | 550 | 1416 | 2091 | 564 |
+| **8K** | 3082 | **3351** | 1871 | 950 | 565 | 1651 | 1820 | 582 |
+| **32K** | 2969 | 2666 | 2189 | 934 | 551 | 1620 | 1779 | 529 |
+| **64K** | 2870 | 2026 | 2096 | 898 | 512 | 1579 | 1630 | 476 |
+| **128K** | 2730 | 1353 | 2048 | 842 | 459 | 1523 | 1333 | 391 |
+| **250K** | 2524 | 827 | 1930 | 762 | 361 | 1461 | 1019 | — |
 
 ### Decode (tok/s, speculative on)
 
 | Scenario | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Prose generation (temp 0.4) | 77.0 | 62.9* | 48.8 | 21.1 | 18.6 | 43.2 | 32.6 | 21.5 |
-| Fibonacci generation (temp 0.4) | 121.3 | 110.3 | 65.1 | 48.2 | 68.2 | 53.8 | 45.6 | 50.6 |
-| JSON constraints (temp 0) | 80.5 | **124.7** | 79.1 | 26.2 | 54.6 | 57.4 | 51.5 | 42.0 |
-| Greedy code /128 (temp 0) | 133.0 | 86.7 | 70.9 | 50.1 | 33.3 | 68.2 | 47.6 | 52.6 |
-| Repetitive text /256 (temp 0) | 69.5 | 70.6 | 65.7 | 57.4 | 42.3 | 82.6 | 63.5 | 54.2 |
+| Prose generation (temp 0.4) | 77.0 | 62.9* | 54.1 | 21.1 | 18.6 | 43.2 | 32.6 | 21.5 |
+| Fibonacci generation (temp 0.4) | 121.3 | 110.3 | 71.1 | 48.2 | 68.2 | 53.8 | 45.6 | 50.6 |
+| JSON constraints (temp 0) | 80.5 | **124.7** | 75.9 | 26.2 | 54.6 | 57.4 | 51.5 | 42.0 |
+| Greedy code /128 (temp 0) | 133.0 | 86.7 | 78.4 | 50.1 | 33.3 | 68.2 | 47.6 | 52.6 |
+| Repetitive text /256 (temp 0) | 69.5 | 70.6 | 69.5 | 57.4 | 42.3 | 82.6 | 63.5 | 54.2 |
 
 *Flint v1.1 (`UD-Q4_K_XL` + DFlash2 `k=7`, plain 65.9-66.9 tok/s): `v2fast_bench.py` runs at server default temp 0 (`lane.start_pos = L` aligned); see [docs/models/flint-v1.1/BENCHMARKS.md](docs/models/flint-v1.1/BENCHMARKS.md).
+
+Mistral 5 Nano uses 8-bit KV and up to 256 tokens in every decode row, reasoning included (median of 3).
 
 Muse Glimmer and Qwen3.8 27B (DFlash2) decode with their
 official sampling (temp 1.0) in every row, not the temperature in the first column.
@@ -100,10 +102,10 @@ official sampling (temp 1.0) in every row, not the temperature in the first colu
 <!-- bench:conc-throughput -->
 | Clients | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_XL | Qwen3.8 Flash-Next ROCmFP4 | Inkling-2-Mini Q4_K_M | Qwen3.8 27B Q4_K_XL |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **1** | 123.1 | 113.5 | 98.2 | 29.4 | 69.7 | 64.0 | 46.3 | 33.5 |
-| **2** | 138.7 | 129.4 | 131.1 | 38.3 | 106.5 | 83.3 | 52.2 | 49.1 |
-| **4** | 167.4 | 180.1 | 143.1 | 54.2 | 122.2 | 99.5 | 64.1 | 67.3 |
-| **8** | 191.9 | 218.0 | 145.2 | 64.1 | 123.0 | 112.5 | 104.8 | 78.9 |
+| **1** | 123.1 | 113.5 | 92.0 | 29.4 | 69.7 | 64.0 | 46.3 | 33.5 |
+| **2** | 138.7 | 129.4 | 120.2 | 38.3 | 106.5 | 83.3 | 52.2 | 49.1 |
+| **4** | 167.4 | 180.1 | 127.1 | 54.2 | 122.2 | 99.5 | 64.1 | 67.3 |
+| **8** | 191.9 | 218.0 | 148.8 | 64.1 | 123.0 | 112.5 | 104.8 | 78.9 |
 <!-- /bench -->
 
 Total output of all clients together, 256 tokens per reply, prompt: copy code, then write an article (`tools/bench/serving_bench.py throughput`).
@@ -111,7 +113,7 @@ Total output of all clients together, 256 tokens per reply, prompt: copy code, t
 ### Recommended Configurations
 
 - **Qwen4-35B-A3B** (Q4_K_M + DFlash2): fastest single-stream prefill and decode, and the highest total throughput at every client count (192 tok/s with eight clients).
-- **Mistral 5 Nano** (MXFP4_MOE + MTP): 145 tok/s in total with eight clients (98 tok/s at C1, 131 at C2, 143 at C4).
+- **Mistral 5 Nano** (MXFP4_MOE + MTP): 149 tok/s in total with eight clients (92 tok/s at C1, 120 at C2, 127 at C4).
 - **Qwen3.8 Flash-Next** (ROCmFP4 + MTP): flat ~1.5-1.7K tok/s prefill out to 250K in a ~94 GB footprint.
 
 In high-concurrency serving, raw throughput is only half the equation. Usability under sustained load depends on two crucial metrics:
