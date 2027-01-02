@@ -139,6 +139,20 @@ int main() {
            "qwen4 35B and swift -> base MTP draft");
   }
 
+  // Agnes ships every file in one folder, with the model's name in each.
+  const fs::path agnes =
+      root / "agnes-3.1-flash" / "Agnes-3.1-Flash-Q4_K_M-00001-of-00002.gguf";
+  Touch(agnes);
+  Touch(agnes.parent_path() / "mtp-Agnes-3.1-Flash-Q8_0.gguf");
+  Touch(agnes.parent_path() / "mmproj-Agnes-3.1-Flash-BF16.gguf");
+  d = CompanionDefaultsFor("qwen4exp", agnes);
+  Expect(d.speculative == "mtp" && fs::path(d.draft_model_path).filename() ==
+                                       "mtp-Agnes-3.1-Flash-Q8_0.gguf",
+         "agnes -> its own MTP draft");
+  Expect(fs::path(d.vision_model_path).filename() ==
+             "mmproj-Agnes-3.1-Flash-BF16.gguf",
+         "agnes -> its own projector");
+
   // Qwen3.8 Flash-Next: DFlash2 before MTP, drafts one level up, and only for
   // a target the draft can run with.
   const fs::path fn = root / "qwen3.8-flash-next";

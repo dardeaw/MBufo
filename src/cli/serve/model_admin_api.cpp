@@ -1411,8 +1411,10 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     const std::size_t est_bytes = EstimateResidentBytes(full_path);
     const std::string id_lower = ToLowerAscii(derived_id);
     const std::string fam_lower = ToLowerAscii(f.family);
+    const bool is_agnes = fam_lower.find("agnes") != std::string::npos ||
+                          id_lower.find("agnes") != std::string::npos;
     const bool is_qwen38_flash_next =
-        is_flash_next_family(fam_lower) ||
+        is_agnes || is_flash_next_family(fam_lower) ||
         id_lower.find("flash-next") != std::string::npos ||
         id_lower.find("qwen4-35b") != std::string::npos ||
         fam_lower == "qwen4-35b-a3b";
@@ -1465,7 +1467,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
     if (is_qwen38_flash_next || is_gemma4_26b || is_tiel_coder ||
         is_nemochonk || id_lower.find("gemma-4-12b") != std::string::npos) {
       supported_spec.push_back("mtp");
-      if (is_qwen38_flash_next)
+      // No DFlash2 draft exists for Agnes.
+      if (is_qwen38_flash_next && !is_agnes)
         supported_spec.push_back("dflash2");
     } else if (is_qwen38_27b || is_glimmer) {
       supported_spec.push_back("dflash2");
@@ -1482,6 +1485,8 @@ HttpResponse ModelAdminService::HandleCatalog(const HttpRequest& req) {
       if (cf == fam_lower)
         return true;
       // Swift shares the base model's draft and projector.
+      if (is_agnes)
+        return cf.find("agnes") != std::string::npos;
       if (is_qwen4_35b)
         return cf == "qwen4-35b-a3b";
       if (is_qwen38_flash_next && is_flash_next_family(cf))

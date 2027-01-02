@@ -1,0 +1,77 @@
+{
+ "note": "Q8 KV MBufo, F16 KV llama.cpp 4066b9d40, no drafts, /v1/completions, 256 greedy tokens",
+ "mbufo": [
+  {
+   "engine": "mbufo",
+   "prompt_tokens": 2673,
+   "completion_tokens": 256,
+   "pp": 2525.7645464714315,
+   "tg": 53.89319956978881
+  },
+  {
+   "engine": "mbufo",
+   "prompt_tokens": 2630,
+   "completion_tokens": 256,
+   "pp": 2524.748167122109,
+   "tg": 55.06678693729027
+  },
+  {
+   "engine": "mbufo",
+   "prompt_tokens": 10906,
+   "completion_tokens": 256,
+   "pp": 2480.6790850306297,
+   "tg": 53.87014738803939
+  },
+  {
+   "engine": "mbufo",
+   "prompt_tokens": 42402,
+   "completion_tokens": 256,
+   "pp": 2322.935781905731,
+   "tg": 53.93758603004147
+  },
+  {
+   "engine": "mbufo",
+   "prompt_tokens": 43792,
+   "completion_tokens": 256,
+   "pp": 2370.996824698973,
+   "tg": 54.14730129768896
+  }
+ ],
+ "llama": [
+  {
+   "engine": "llama",
+   "prompt_tokens": 2587,
+   "completion_tokens": 256,
+   "pp": 949.2637426750377,
+   "tg": 34.93221027875493
+  },
+  {
+   "engine": "llama",
+   "prompt_tokens": 2587,
+   "completion_tokens": 256,
+   "pp": 925.8699222548422,
+   "tg": 35.04514914665749
+  },
+  {
+   "engine": "llama",
+   "prompt_tokens": 10387,
+   "completion_tokens": 256,
+   "pp": 913.9502669215204,
+   "tg": 33.68911682989374
+  },
+  {
+   "engine": "llama",
+   "prompt_tokens": 42402,
+   "completion_tokens": 256,
+   "pp": 701.9696720693101,
+   "tg": 29.117862369798907
+  },
+  {
+   "engine": "llama",
+   "prompt_tokens": 42402,
+   "completion_tokens": 256,
+   "pp": 701.0824483508069,
+   "tg": 29.09287392300748
+  }
+ ]
+}

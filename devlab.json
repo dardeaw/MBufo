@@ -22,6 +22,28 @@
       }
     },
     {
+      "id": "agnes-3.1-flash",
+      "category": "llm",
+      "benchmarks": "docs/models/agnes-3.1-flash/artifacts/bench-Q4_K_M.json",
+      "quality": "docs/models/agnes-3.1-flash/QUALITY.md",
+      "ledger": "docs/models/agnes-3.1-flash/quality.jsonl",
+      "manifest": "docs/models/agnes-3.1-flash/manifest.json",
+      "context": 262144,
+      "sessions": 1,
+      "assets": {
+        "gguf": "target GGUF from README.md",
+        "mtp": "MTP draft from README.md"
+      },
+      "suites": ["discovery", "text", "tools", "cache", "vision", "draft", "admin"],
+      "timing": {
+        "method": "abba",
+        "repeats": 2,
+        "slowdown": 0.05,
+        "noise_ms": 3,
+        "checks": ["startup_ms", "prefill_ms", "decode_ms", "ttft_ms"]
+      }
+    },
+    {
       "id": "qwen3.8-27b",
       "category": "llm",
       "benchmarks": "docs/models/qwen3.8-27b/artifacts/bench.json",

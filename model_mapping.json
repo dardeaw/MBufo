@@ -353,6 +353,91 @@
    "default_subdir": "venus-35b-a3b"
   },
   {
+   "id": "agnes-3.1-flash",
+   "name": "Agnes 3.1 Flash",
+   "task": "chat_vision",
+   "params": "42B MoE + 20B n-gram table",
+   "engine": "qwen38_flash_next",
+   "format": "gguf",
+   "match": {
+    "gguf_arch": [
+     "qwen4exp"
+    ],
+    "filename_patterns": [
+     "*Agnes-3.1-Flash*",
+     "*agnes-3.1-flash*"
+    ]
+   },
+   "huggingface": {
+    "repo": "pinkpink96/Agnes-3.1-Flash-GGUF",
+    "repos": [
+     "pinkpink96/Agnes-3.1-Flash-GGUF",
+     "Agnes-AI/Agnes-3.1-Flash"
+    ],
+    "url": "https://huggingface.co/pinkpink96/Agnes-3.1-Flash-GGUF",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8_0",
+     "Q6_K",
+     "ROCmFP4",
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "F16",
+     "BF16",
+     "F32",
+     "Q4_K",
+     "Q5_K",
+     "Q4_0",
+     "Q4_1",
+     "Q5_0",
+     "Q2_K",
+     "Q3_K",
+     "IQ4_XS",
+     "IQ4_NL"
+    ],
+    "routed_experts": [
+     "ROCmFP4_FAST",
+     "MXFP4",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K",
+     "Q5_1",
+     "Q8_0",
+     "Q4_0",
+     "Q3_K",
+     "Q2_K",
+     "IQ4_XS"
+    ],
+    "recommended": "Q4_K_M"
+   },
+   "supported_backends": [
+    "gpu_hip"
+   ],
+   "recommended_backend": "gpu_hip",
+   "speculative": [
+    "mtp"
+   ],
+   "kv_cache": [
+    "q8",
+    "f16",
+    "k8v4",
+    "k4v8",
+    "q4"
+   ],
+   "http_routes": [
+    "/v1/chat/completions",
+    "/v1/messages"
+   ],
+   "mmproj": true,
+   "certified_quants": [
+    "Q4_K_M"
+   ],
+   "status": "experimental",
+   "default_subdir": "agnes-3.1-flash"
+  },
+  {
    "id": "qwen4-35b-a3b",
    "name": "Qwen4 35B-A3B",
    "task": "chat",

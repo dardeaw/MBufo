@@ -3,7 +3,7 @@
 > [English Version](MODEL_CATALOG.md) · **繁體中文版** · [简体中文版](MODEL_CATALOG.zh-CN.md)  
 > 返回 [README](../README.zh-Hant.md) · 延伸閱讀：[建議配置、雙平台啟動與 MCP 設定指南](RECOMMENDED_CONFIG_AND_SETUP.zh-Hant.md) · [Agent 用戶端設定](AGENT_CLIENTS.zh-Hant.md) · [基準測試總表](BENCHMARKS.md) · [NPU 異構武功秘笈](NPU_HETEROGENEOUS_PLAYBOOK.md)
 
-單一 MBufo HTTP 連接埠統一託管 **`model_mapping.json` 的 34 筆條目**（`27` 個 GGUF、`28` 個支援 `gpu_hip`、`11` 個支援 `npu`），另加上下方列出的 **10 張 in-process NPU 視覺／OCR／生圖 safetensors 卡片**。
+單一 MBufo HTTP 連接埠統一託管 **`model_mapping.json` 的 42 筆條目**（`35` 個 GGUF、`35` 個支援 `gpu_hip`、`11` 個支援 `npu`），另加上下方列出的 **10 張 in-process NPU 視覺／OCR／生圖 safetensors 卡片**。
 
 路由嚴格由 **artifact 類型決定**（`gpu_hip` / `npu` / `npu_sidecar`）；載入檢查與相容細節請參閱 [QUANT_FORMATS.md](QUANT_FORMATS.md)。
 
@@ -21,6 +21,7 @@
 | **Swift Qwen4 35B-A3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |
 | **Agent-Venus-125BA6B** | 125B-A6B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |
 | **Agent-Venus-35BA3B** | 35B-A3B MoE | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |
+| **Agnes 3.1 Flash** | 42B MoE + 20B n-gram table | MTP | `gpu_hip` GGUF + `mmproj` | Q8_0, Q6_K, ROCmFP4, ROCmFP4_FAST, MXFP4, F16, BF16, F32, Q4_K, Q5_K, Q4_0, Q4_1, Q5_0, Q2_K, Q3_K, IQ4_XS, IQ4_NL, Q5_1 |
 | **Neutrino-2** | 128x1.8B MoE (trellis-packed, text-only) | Eagle3 | `gpu_hip` GGUF | trellis1 (packed), Q4_0/Q8_0 (dense) |
 | **Inkling-2-Mini** | 128x1.8B MoE | Eagle3 | `gpu_hip` GGUF + `mmproj` | UD-Q4_K_M, UD-Q4_K_XL, UD-Q8_K_XL, UD-Q3_K_XL, UD-Q2_K_XL, UD-IQ4_XS, UD-IQ3_XXS, UD-IQ2_XXS, UD-IQ1_S, UD-IQ1_M, Q8_0, BF16, Q5_K, NVFP4 |
 | **LFM3-VL-2B** | 2B hybrid (conv+attention) | — | `gpu_hip` GGUF + `mmproj` | BF16, F16, Q8_0, Q6_K, Q5_K_M, Q4_K_M, NVFP4, QAD-Q4_0 |

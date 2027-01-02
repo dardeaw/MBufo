@@ -243,6 +243,32 @@ void CheckMalformedMetadata() {
   assert(draft && trunk && draft->MtpMatches(*trunk));
 }
 
+/// Qwen4-35B-A3B and Agnes 3.1 Flash share every dimension but the depth.
+void CheckQwen4Depths() {
+  auto fields = ValidMetadata();
+  for (const auto& [key, value] :
+       std::initializer_list<std::pair<const char*, std::uint32_t>>{
+           {"embedding_length", 2048},
+           {"hyper_connection.low_rank", 256},
+           {"attention.head_count", 16},
+           {"ssm.time_step_rank", 32},
+           {"ssm.inner_size", 4096},
+           {"expert_count", 256},
+           {"expert_used_count", 8},
+           {"expert_feed_forward_length", 512},
+           {"expert_shared_feed_forward_length", 512}})
+    fields[std::string{"qwen4exp."} + key] = value;
+  for (const std::uint32_t layers : {40U, 44U, 48U}) {
+    fields["qwen4exp.block_count"] = layers;
+    std::vector<std::uint64_t> ratios(layers);
+    for (std::size_t i = 3; i < ratios.size(); i += 4)
+      ratios[i] = 4;
+    fields["qwen4exp.attention.compress_ratios"] = ratios;
+    Require(Parse(fields).has_value() == (layers != 44),
+            "only the 40 and 48 layer depths are supported");
+  }
+}
+
 void CheckScaledContext() {
   qfn::Config c;
   c.context_length = 262144;
@@ -267,6 +293,7 @@ void CheckScaledContext() {
 int main() {
   CheckSidecarCompatibility();
   CheckMalformedMetadata();
+  CheckQwen4Depths();
   CheckScaledContext();
   std::cout << "Flash-Next metadata checks passed.\n";
 }

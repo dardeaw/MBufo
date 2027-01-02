@@ -169,6 +169,9 @@ struct ChatTemplateOptions {
   bool preserve_thinking{true};
   bool add_vision_id{false};
   bool qwen4_reasoning{false};
+  /// A system turn the model's own template adds after the reasoning and tools
+  /// turn. Used with qwen4_reasoning.
+  std::string_view identity_system{};
   std::size_t max_output_bytes{1024ULL * 1024ULL};  ///< 1 MiB upper bound
 };
 
@@ -196,6 +199,9 @@ inline constexpr std::size_t kMaxRenderedBytesPerToken = 128;
 /// Provider-neutral minimal/high/max map to native low/xhigh/xhigh.
 [[nodiscard]] ChatTemplateOptions ResolveQwenChatOptions(
     const ReasoningOptions& reasoning, bool add_vision_id = false);
+
+/// The identity turn of the Agnes 3.1 Flash template.
+[[nodiscard]] std::string_view AgnesIdentitySystem() noexcept;
 
 /// Deterministic, bounded Qwen ChatML formatter.
 class QwenChatTemplate {
