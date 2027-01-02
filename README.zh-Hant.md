@@ -10,7 +10,7 @@ MBufo 的旗艦模型為 **Qwen4-35B-A3B**、**Qwen3.8 Flash-Next** 與 **Mistra
 
 | 模型 | Prefill | Decode | 備註 |
 | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** Q4_K_XL | 3,051 tok/s（2K）/ 2,735（128K） | 散文 87 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 [§2](#2-效能與高併發架構)。 |
+| **Qwen4-35B-A3B** Q4_K_M | 2,940 tok/s（2K）/ 2,741（128K） | 散文 83 tok/s，支援 MTP/DFlash2 投機解碼 | 單流表見 [§2](#2-效能與高併發架構)。 |
 | **Qwen3.8 Flash-Next**（125B-A6B）ROCmFP4 | 1,733 tok/s（2K）/ 1,585（128K） | 散文 54 tok/s，重複文本 78（MTP） | 單流表見 [§2](#2-效能與高併發架構)。 |
 | **Hy4.1-Flash / Hy4-Flash**（220B-A12B）Q4_K_M | 886 / 873（2K）、950 / 961（8K）、842 / 835（128K）、762 / 753（250K）tok/s | 21–57 / 19–52 tok/s（DFly2-B6）；8 路併發合計 **64.2** / 59.7 輸出（**115.2** / 106.6 含提示） | LatentMoE + 稀疏 MLA + SWA + SSD 串流 Engram N-gram；無 llama.cpp 對照。[Hy4.1-Flash 模型卡](docs/models/hy4.1-flash/README.md)（[效能](docs/models/hy4.1-flash/BENCHMARKS.md)）、[Hy4-Flash 模型卡](docs/models/hy4-flash/README.md)（[效能](docs/models/hy4-flash/BENCHMARKS.md)）。 |
 | **Mistral 5 Nano**（95B-A7B）MXFP4_MOE / UD-Q4_K_XL | 1,894（2K）/ 2,189（32K）/ 2,048（128K）tok/s | 散文 54.1／費氏 71.1 tok/s（temp 0.4），**JSON 75.9／程式 78.4／重複 69.5 tok/s（temp 0）**，皆開 MTP；讀完 128K 長文後 64 tok/s；一般解碼 38 tok/s；8 路併發合計 149 tok/s | 預覽版。混合批次解碼、分層預填、Mistral 工具呼叫；此架構沒有 llama.cpp 可對照。[模型卡](docs/models/mistral-5-nano/README.md)、[效能](docs/models/mistral-5-nano/BENCHMARKS.md)。 |
@@ -72,29 +72,29 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 ### Prefill 吞吐量（tok/s，越高越好）
 
-| Token 規模 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **2K** | 564 | 1733 | 1719 | 3050.8 | 3074.0 | **3393** | 1894 | 886 | 550 | 2091 |
-| **8K** | 582 | 1708 | 1678 | 3082.4 | 3066.7 | **3351** | 1871 | 950 | 565 | 1820 |
-| **32K** | 529 | 1679 | 1672 | **2949.8** | 2936.6 | 2666 | 2189 | 934 | 551 | 1779 |
-| **64K** | 476 | 1643 | 1637 | **2848.3** | 2847.3 | 2026 | 2096 | 898 | 512 | 1630 |
-| **128K** | 391 | 1585 | 1587 | **2734.6** | 2732.4 | 1353 | 2048 | 842 | 459 | 1333 |
-| **250K** | — | 1512 | 1518 | 2598.2 | **2598.9** | 827 | 1930 | 762 | 361 | 1019 |
+| Token 規模 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **2K** | 564 | 1733 | 1719 | 2940 | **3393** | 1894 | 886 | 550 | 2091 |
+| **8K** | 582 | 1708 | 1678 | 3105 | **3351** | 1871 | 950 | 565 | 1820 |
+| **32K** | 529 | 1679 | 1672 | **2898** | 2666 | 2189 | 934 | 551 | 1779 |
+| **64K** | 476 | 1643 | 1637 | **2933** | 2026 | 2096 | 898 | 512 | 1630 |
+| **128K** | 391 | 1585 | 1587 | **2741** | 1353 | 2048 | 842 | 459 | 1333 |
+| **250K** | — | 1512 | 1518 | **2609** | 827 | 1930 | 762 | 361 | 1019 |
 
 
 ### Decode 速度（tok/s，開啟投機解碼）
 
-| 測試場景 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_XL | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
-|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 散文生成 (temp 0.4) | 21.5 | 54.4 | 52.1 | **87.1** | 81.0 | 62.9* | 54.1 | 21.1 | 18.6 | 32.6 |
-| 費氏數列生成 (temp 0.4) | 50.6 | 59.2 | 56.0 | 102.5 | 105.0 | **110.3** | 71.1 | 48.2 | 68.2 | 45.6 |
-| JSON 結構生成 (temp 0) | 42.0 | 63.6 | 64.2 | 105.7 | 110.0 | **124.7** | 75.9 | 26.2 | 54.6 | 51.5 |
-| 程式碼貪婪生成 /128 (temp 0) | 52.6 | 50.6 | 52.7 | **116.8** | 103.8 | 86.7 | 78.4 | 50.1 | 33.3 | 47.6 |
-| 重複文本生成 /256 (temp 0) | 54.2 | 78.0 | 81.7 | 69.1 | **218.5** | 70.6 | 69.5 | 57.4 | 42.3 | 63.5 |
+| 測試場景 | 27B Q4_K_XL | Flash-Next ROCmFP4 | Flash-Next Q4_K_XL | Qwen4-35B Q4_K_M | Flint v1.1 UD-Q4_K_XL | Mistral 5 Nano MXFP4_MOE | Hy4.1-Flash Q4_K_M | Muse Glimmer 1.5 Q4_K_XL | Inkling-2-Mini Q4_K_M |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 散文生成 (temp 0.4) | 21.5 | 54.4 | 52.1 | **83.2** | 62.9* | 54.1 | 21.1 | 18.6 | 32.6 |
+| 費氏數列生成 (temp 0.4) | 50.6 | 59.2 | 56.0 | **153.5** | 110.3 | 71.1 | 48.2 | 68.2 | 45.6 |
+| JSON 結構生成 (temp 0) | 42.0 | 63.6 | 64.2 | 119.5 | **124.7** | 75.9 | 26.2 | 54.6 | 51.5 |
+| 程式碼貪婪生成 /128 (temp 0) | 52.6 | 50.6 | 52.7 | **139.0** | 86.7 | 78.4 | 50.1 | 33.3 | 47.6 |
+| 重複文本生成 /256 (temp 0) | 54.2 | 78.0 | 81.7 | **203.6** | 70.6 | 69.5 | 57.4 | 42.3 | 63.5 |
 
 *Flint v1.1（`UD-Q4_K_XL` + DFlash2 `k=7`，一般解碼 65.9–66.9 tok/s）：`v2fast_bench.py` 以伺服器預設 temp 0 執行（已修正 `lane.start_pos = L` 對齊）；詳見 [docs/models/flint-v1.1/BENCHMARKS.md](docs/models/flint-v1.1/BENCHMARKS.md)。
 
-27B 與 Muse Glimmer 1.5 的解碼一律用模型官方預設取樣（temp 1.0），不是表中左欄標的溫度。Inkling-2-Mini 預設使用 Eagle3 草稿；思考模式固定開啟，解碼速度包含思考 token。
+27B、Qwen4-35B Q4_K_M 與 Muse Glimmer 1.5 的解碼一律用模型官方預設取樣（temp 1.0），不是表中左欄標的溫度。Inkling-2-Mini 預設使用 Eagle3 草稿；思考模式固定開啟，解碼速度包含思考 token。
 
 Hy4 家族（`Hy4.1-Flash` / `Hy4-Flash` `Q4_K_M`、`DFly2-B6`、`-c 262144`、預設伺服器取樣）：以上解碼與併發數字均為 DFly2-B6 投機解碼實測（`Hy4.1-Flash` 8 路輸出 64.2 / 含提示 115.2 tok/s；`Hy4-Flash` 59.7 / 106.6 tok/s）。
 

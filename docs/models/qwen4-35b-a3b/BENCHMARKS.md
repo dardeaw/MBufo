@@ -33,26 +33,26 @@ Unique-nonce filler (no prefix reuse), `max_tokens=1`, server-side
 
 | Target | Actual tokens | Prefill | Wall |
 | --- | ---: | ---: | ---: |
-| 2048 | 1,794 | 3,000 tok/s | 0.6 s |
-| 4096 | 4,113 | 3,132 tok/s | 1.3 s |
-| 8192 | 8,295 | 3,082 tok/s | 2.7 s |
-| 16384 | 16,395 | 3,026 tok/s | 5.4 s |
-| 32768 | 31,872 | 2,969 tok/s | 10.8 s |
-| 65536 | 66,422 | 2,871 tok/s | 23.2 s |
-| 131072 | 131,100 | 2,730 tok/s | 48.1 s |
-| 250000 | 250,018 | 2,524 tok/s | 99.1 s |
+| 2048 | 1,795 | 2,940 tok/s | 0.6 s |
+| 4096 | 4,114 | 3,147 tok/s | 1.3 s |
+| 8192 | 8,183 | 3,105 tok/s | 2.7 s |
+| 16384 | 16,621 | 3,038 tok/s | 5.5 s |
+| 32768 | 32,746 | 2,898 tok/s | 11.3 s |
+| 65536 | 64,646 | 2,933 tok/s | 22.1 s |
+| 131072 | 132,872 | 2,741 tok/s | 48.5 s |
+| 250000 | 246,688 | 2,609 tok/s | 94.6 s |
 
 ## Single-stream decode scenarios (`v2fast_bench.py --phase decode`)
 
-Server-side `completion_tokens_per_second`, DFlash2 on:
+Server-side `completion_tokens_per_second`, DFlash2 on, server sampling defaults:
 
-| Scenario | Temp | Tokens | Decode | Draft accepted / proposed |
-| --- | ---: | ---: | ---: | --- |
-| prose | 0.4 | 256 | 77.0 tok/s | 97 / 223 |
-| fibonacci | 0.4 | 256 | 121.3 tok/s | 163 / 199 |
-| json | 0 | 50 | 80.5 tok/s | 19 / 25 |
-| greedy code | 0 | 128 | 133.0 tok/s | 83 / 89 |
-| repetitive | 0 | 54 | 69.5 tok/s | 15 / 18 |
+| Scenario | Tokens | Decode | Draft accepted / proposed |
+| --- | ---: | ---: | --- |
+| prose | 256 | 83.2 tok/s | 109 / 205 |
+| fib | 256 | 153.5 tok/s | 191 / 203 |
+| json | 256 | 119.5 tok/s | 158 / 199 |
+| code | 256 | 139.0 tok/s | 178 / 207 |
+| repeat | 256 | 203.6 tok/s | 213 / 213 |
 
 ## Multi-stream throughput (`serving_bench.py throughput`, C1-C8)
 
@@ -69,7 +69,9 @@ default prompt (repeat code, then write an article), 256 output tokens, temp 0,
 
 ## Unsloth Dynamic v3.5 files
 
-The tables above were measured on the previous `UD-Q4_K_M` files. Single stream, `-c 262144`, `--sessions 1`, f16 KV, DFlash2, server sampling defaults, one run each ([raw](artifacts/v35-bench.json)):
+The cold prefill and decode tables use the v3.5 `UD-Q4_K_M` files
+([raw](artifacts/f16-residual.json)); the llama.cpp and multi-stream tables use the
+previous `UD-Q4_K_M` files. This table compares the files on one build. Single stream, `-c 262144`, `--sessions 1`, f16 KV, DFlash2, server sampling defaults, one run each ([raw](artifacts/v35-bench.json)):
 
 | Measure | previous UD-Q4_K_M | v3.5 UD-Q4_K_M | v3.5 UD-Q4_K_XL |
 | --- | ---: | ---: | ---: |

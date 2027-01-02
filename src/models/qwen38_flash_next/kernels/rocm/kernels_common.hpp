@@ -243,6 +243,13 @@ __device__ __forceinline__ float4 Load4(const __half* p) {
   const float2 hi = __half22float2(packed_hi);
   return float4{lo.x, lo.y, hi.x, hi.y};
 }
+__device__ __forceinline__ void Store4(float* p, const float4& v) {
+  *reinterpret_cast<float4*>(p) = v;
+}
+__device__ __forceinline__ void Store4(__half* p, const float4& v) {
+  *reinterpret_cast<__half2*>(p) = __floats2half2_rn(v.x, v.y);
+  *reinterpret_cast<__half2*>(p + 2) = __floats2half2_rn(v.z, v.w);
+}
 
 /// WMMA attention geometry constants and vector aliases shared by
 /// the attn and moe kernel TUs (were split across those segments).
