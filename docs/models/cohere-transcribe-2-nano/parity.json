@@ -1,0 +1,23 @@
+{
+  "model": "cohere-transcribe-2.0-nano",
+  "build": "4fb951649f74b4f71aff258a9a259a425786539b65ccc9a048a16c2015e7430e",
+  "command": "verify_parity.py asr --basis original",
+  "environment": {
+    "reference": "transformers fp32 transcripts shipped with checkpoint d99838e2",
+    "basis": "original",
+    "samples_sha256": "910cfa5e4405112436ebda40e969e8bf32088eefa455b372f9ff96be88e08531"
+  },
+  "results": [
+    {
+      "suite": "asr",
+      "name": "character_error_rate",
+      "status": "PASS",
+      "detail": "cer=0.0780 reference=0.0806 samples=28 max_excess=0.02",
+      "metrics": {
+        "cer": 0.0780257254470893,
+        "reference_cer": 0.08060748104089309
+      }
+    }
+  ],
+  "verdict": "passed"
+}

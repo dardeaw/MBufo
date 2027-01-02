@@ -16,8 +16,11 @@
 #include "src/core/compute/npu/npu_admission.hpp"
 #include "src/core/compute/npu/npu_device.hpp"
 #include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_bf16.hpp"
 #include "src/core/compute/npu/npu_host_lm_head.hpp"
 #include "src/core/compute/npu/npu_host_q8_rows.hpp"
+#include "src/core/compute/npu/npu_host_subsample.hpp"
+#include "src/core/compute/npu/npu_host_threads.hpp"
 #include "src/core/compute/npu/npu_kernels.hpp"
 #include "src/core/compute/npu/npu_kernels_attn.hpp"
 #include "src/core/compute/npu/npu_pooling.hpp"
@@ -656,6 +659,157 @@ void TestRowsAreIndependent() {
   }
 }
 
+// More callers than the pool has slots: every index runs exactly once and no
+// region returns before its work is done.
+void TestHostPoolCallers() {
+  std::vector<std::thread> callers;
+  for (int c = 0; c < 6; ++c)
+    callers.emplace_back([c] {
+      for (int r = 0; r < 2000; ++r) {
+        const std::size_t n = 1 + std::size_t(r * 37 + c * 11) % 700;
+        std::vector<int> v(n, 0);
+        PoolFor(
+            n,
+            [&](std::size_t b, std::size_t e) {
+              for (; b < e; ++b)
+                v[b] += int(b) + c;
+            },
+            1 + std::size_t(r) % 9);
+        for (std::size_t i = 0; i < n; ++i)
+          assert(v[i] == int(i) + c);
+      }
+    });
+  for (std::thread& t : callers)
+    t.join();
+}
+
+// Q8 products against the same integer arithmetic written out, with widths and
+// row counts that leave a rest in every loop.
+void TestQ8Products() {
+  for (const auto& [n, k] :
+       {std::pair<std::size_t, std::size_t>{77, 200}, {130, 1024}, {6, 129}}) {
+    constexpr std::size_t kM = 3;
+    std::vector<float> w(n * k), x(kM * k), y(kM * n), one(n);
+    for (std::size_t i = 0; i < w.size(); ++i)
+      w[i] = std::sin(static_cast<float>(i) * 0.37F);
+    for (std::size_t i = 0; i < x.size(); ++i)
+      x[i] = std::cos(static_cast<float>(i) * 0.11F);
+    HostQ8Mat q;
+    q.Set(w, n, k);
+    MatMulQ8(q, x.data(), kM, y.data());
+    for (std::size_t m = 0; m < kM; ++m) {
+      const float* row = x.data() + m * k;
+      MatVecQ8(q, row, nullptr, one.data());
+      float top = 0.0F;
+      for (std::size_t i = 0; i < k; ++i)
+        top = std::max(top, std::fabs(row[i]));
+      for (std::size_t r = 0; r < n; ++r) {
+        std::int64_t dot = 0;
+        for (std::size_t i = 0; i < k; ++i)
+          dot += std::lrintf(row[i] * (127.0F / top)) * q.w[r * k + i];
+        const float want = float(dot) * q.scale[r] * (top / 127.0F);
+        const float eps = std::fabs(want) * 1e-5F + 1e-5F;
+#if defined(__x86_64__)
+        const bool exact = __builtin_cpu_supports("avx512vnni");
+#else
+        const bool exact = false;
+#endif
+        // Without VNNI the activations stay floating point.
+        const float loose = exact ? eps : float(k) * 0.005F;
+        assert(Near(y[m * n + r], want, loose));
+        assert(Near(one[r], want, loose));
+      }
+    }
+  }
+}
+
+// Shared-exponent blocks: no value is off by more than half a mantissa step.
+void TestBfp16Row() {
+  constexpr std::size_t kN = 64, kStride = 18;
+  std::vector<float> x(kN);
+  for (std::size_t i = 0; i < kN; ++i)
+    x[i] = std::sin(float(i) * 1.7F) * std::exp2(float(i / 8) * 3.0F - 12.0F);
+  std::fill_n(x.begin() + 16, 8, 0.0F);
+  std::vector<std::uint8_t> out(kN / 8 * kStride, 0xEE);
+  PackBfp16Row(x.data(), out.data(), kStride, kN);
+  for (std::size_t b = 0; b < kN / 8; ++b) {
+    const std::uint8_t* block = out.data() + b * kStride;
+    const float step = std::exp2(float(block[0]) - 133.0F);
+    for (std::size_t i = 0; i < 8; ++i) {
+      const float got = float(static_cast<std::int8_t>(block[1 + i])) * step;
+      assert(Near(got, x[b * 8 + i], step * 1.01F));
+    }
+    for (std::size_t i = 9; i < kStride; ++i)
+      assert(block[i] == 0xEE);
+  }
+}
+
+// The fused subsampler against one plain loop per layer.
+void TestConvSubsampler() {
+  constexpr std::size_t kC = 20;  // one whole vector and a rest
+  ConvSubsampler8x net;
+  float seed = 0.0F;
+  const auto fill = [&](std::vector<float>& v, std::size_t n) {
+    v.resize(n);
+    for (float& x : v)
+      x = 0.2F * std::sin(seed += 1.3F);
+  };
+  for (auto& c : net.conv) {
+    fill(c.w, 9 * kC);
+    fill(c.b, kC);
+  }
+  for (auto& p : net.point) {
+    fill(p.w, kC * kC);
+    fill(p.b, kC);
+  }
+  const auto silu = [](float v) { return v / (1.0F + std::exp(-v)); };
+  for (const auto& [frames, bins] :
+       {std::pair<std::size_t, std::size_t>{61, 16}, {8, 128}, {33, 24}}) {
+    std::vector<float> mel;
+    fill(mel, bins * frames);
+    std::size_t t = frames, f = bins;
+    std::vector<float> x(t * f * kC);
+    for (std::size_t i = 0; i < t; ++i)
+      for (std::size_t q = 0; q < f; ++q)
+        std::fill_n(x.begin() + std::ptrdiff_t((i * f + q) * kC), kC,
+                    mel[q * frames + i]);
+    for (std::size_t layer = 0; layer < 3; ++layer) {
+      const std::size_t to = (t + 1) / 2, fo = (f + 1) / 2;
+      std::vector<float> y(to * fo * kC);
+      for (std::size_t i = 0; i < to * fo * kC; ++i) {
+        const std::size_t c = i % kC, q = i / kC % fo, r = i / kC / fo;
+        float s = net.conv[layer].b[c];
+        for (std::size_t k = 0; k < 9; ++k) {
+          const std::size_t a = 2 * r + k / 3, b = 2 * q + k % 3;
+          if (a >= 1 && a <= t && b >= 1 && b <= f)
+            s += x[((a - 1) * f + b - 1) * kC + c] *
+                 net.conv[layer].w[k * kC + c];
+        }
+        y[i] = layer == 0 ? silu(s) : s;
+      }
+      if (layer > 0) {
+        const auto& p = net.point[layer - 1];
+        const std::vector<float> in = y;
+        for (std::size_t i = 0; i < y.size(); ++i) {
+          float s = p.b[i % kC];
+          for (std::size_t k = 0; k < kC; ++k)
+            s += in[i / kC * kC + k] * p.w[i % kC * kC + k];
+          y[i] = silu(s);
+        }
+      }
+      x = std::move(y);
+      t = to;
+      f = fo;
+    }
+    std::vector<float> out;
+    std::size_t tokens = 0;
+    net.Run(mel, frames, bins, &out, &tokens);
+    assert(tokens == t && out.size() == x.size());
+    for (std::size_t i = 0; i < x.size(); ++i)
+      assert(Near(out[i], x[i], 1e-4F));
+  }
+}
+
 void TestKvCacheReserve() {
   mbufo::core::kv::GqaKvCache kv({2, 1, 4, 0});
   for (std::size_t pos = 0; pos < 300; ++pos) {
@@ -750,6 +904,10 @@ int main() {
   TestBfpAndSafetensorsBridge();
   TestHostQ8Rows();
   TestRowsAreIndependent();
+  TestHostPoolCallers();
+  TestQ8Products();
+  TestBfp16Row();
+  TestConvSubsampler();
   TestKvCacheReserve();
   TestHostAttentionGridBias();
   TestFairMutex();

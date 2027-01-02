@@ -82,6 +82,18 @@
         "noise_ms": 3,
         "checks": ["startup_ms", "prefill_ms", "decode_ms", "ttft_ms"]
       }
+    },
+    {
+      "id": "cohere-transcribe-2-nano",
+      "category": "asr",
+      "benchmarks": "docs/models/cohere-transcribe-2-nano/BENCHMARKS.md",
+      "quality": "docs/models/cohere-transcribe-2-nano/QUALITY.md",
+      "ledger": "docs/models/cohere-transcribe-2-nano/quality.jsonl",
+      "manifest": "docs/models/cohere-transcribe-2-nano/manifest.json",
+      "assets": {
+        "model": "checkpoint directory from README.md"
+      },
+      "suites": ["asr"]
     }
   ]
 }

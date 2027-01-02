@@ -14,6 +14,7 @@ import sys
 from typing import Any
 
 from ..verify.checks import ALL_SUITES
+from .parity import PARITY_SUITES
 
 SCHEMA = "mbufo-devlab/1"
 DEFAULT_SUITES = ("discovery", "text", "tools", "cache", "vision", "draft", "admin")
@@ -42,7 +43,9 @@ def load_cards(path: Path) -> dict[str, dict[str, Any]]:
         row.setdefault("suites", list(DEFAULT_SUITES))
         row.setdefault("timing", dict(DEFAULT_TIMING))
         row.setdefault("assets", {})
-        unknown = set(row["suites"]) - set(ALL_SUITES)
+        # Chat models run the live gate, the others verify_parity.py.
+        known = ALL_SUITES if row["category"] == "llm" else PARITY_SUITES
+        unknown = set(row["suites"]) - set(known)
         if unknown:
             raise ValueError(f"{path}: {model} has unknown suites {sorted(unknown)}")
         timing = row["timing"]

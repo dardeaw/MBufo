@@ -14,6 +14,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -79,12 +80,39 @@ protected:
       std::size_t chunks) const = 0;
   /// Text put between two non-empty chunks.
   [[nodiscard]] virtual std::string_view Separator() const = 0;
+  /// Encoder input of one chunk; the Whisper log-mel unless overridden.
+  [[nodiscard]] virtual Features ExtractFeatures(
+      std::span<const float> samples) const;
   virtual bool EncodeAudio(const Features& features, Embeddings* audio,
                            std::string* error) = 0;
   virtual bool DecodeText(const Request& request, const Embeddings& audio,
                           const CancellationCheck& cancelled,
                           const Publish& publish, ChunkText* out,
                           std::string* error) = 0;
+
+  // --- Optional: chunks in flight. With EncoderLanes() > 0 that many threads
+  // take the next LaneChunks() chunks each, compute their features and encode
+  // them, while DecodeStream turns finished ones into text. EncodeAudio and
+  // DecodeText are then unused.
+  [[nodiscard]] virtual std::size_t EncoderLanes() const { return 0; }
+  [[nodiscard]] virtual std::size_t LaneChunks() const { return 1; }
+  virtual bool EncodeGroup(std::size_t lane, std::span<const Features> features,
+                           std::vector<Embeddings>* audio, std::string* error);
+  /// An encoded chunk and its place in the audio.
+  struct Encoded {
+    std::size_t chunk{0};
+    Embeddings audio;
+  };
+  /// The next encoded chunk, in any order. With `wait`, blocks until there is
+  /// one; nothing then means that none is left.
+  using Source = std::function<std::optional<Encoded>(bool wait)>;
+  /// Live text of chunk `chunk` so far; false = stop.
+  using PublishChunk = std::function<bool(std::size_t, std::string_view)>;
+  /// Decodes every chunk of `next` into `(*out)[chunk]`.
+  virtual bool DecodeStream(const Request& request, const Source& next,
+                            const CancellationCheck& cancelled,
+                            const PublishChunk& publish,
+                            std::vector<ChunkText>* out, std::string* error);
 
   // --- Optional profiling hook after a finished request.
   virtual void Report(const Result&) const {}
@@ -93,6 +121,17 @@ protected:
   [[nodiscard]] static double Ms(std::chrono::steady_clock::time_point start);
 
 private:
+  /// Encoder input of chunk [offset, offset + samples), padded to `minimum`.
+  [[nodiscard]] Features ChunkFeatures(std::span<const float> wave,
+                                       const Chunk& chunk,
+                                       std::size_t minimum) const;
+  /// The stages of Transcribe for an engine with encoder lanes.
+  bool RunLanes(const Request& request, std::span<const float> wave,
+                std::span<const Chunk> chunks, std::size_t minimum,
+                const CancellationCheck& cancelled, const Publish& publish,
+                std::vector<ChunkText>* parts, Result* result,
+                std::string* error);
+
   std::mutex mutex_;
 };
 

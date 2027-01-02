@@ -256,7 +256,8 @@ HttpResponse Transcribe(const HttpRequest& request, AsrService& service) {
   const MultipartPart* model = Find(parts, "model");
   if (model != nullptr && model->body != service.model_id() &&
       model->body.find("qwen3-asr") == std::string::npos &&
-      model->body.find("whisper") == std::string::npos) {
+      model->body.find("whisper") == std::string::npos &&
+      model->body.find("cohere-transcribe") == std::string::npos) {
     return Error(400, "Bad Request", "unsupported transcription model",
                  "invalid_model");
   }

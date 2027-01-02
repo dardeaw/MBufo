@@ -206,7 +206,7 @@ Open **`http://<host>:8741/admin`** in your browser (local: `http://localhost:87
 | `/v1/embeddings` | POST | Text & image embeddings (`bge-m3`, `EmbeddingGemma 2`, `SigLIP`) |
 | `/v1/reranking` | POST | Cross-encoder reranking (`bge-reranker-v2-m3`, `Qwen3-Reranker`) |
 | `/v1/images/generations`, `/edits` | POST | Image generation & editing (`flux2-klein-4b-npu`, `z-image-turbo-npu`, `qwen-image`) |
-| `/v1/audio/transcriptions` | POST | ASR speech-to-text (`whisper-turbo-npu`, `qwen3-asr-1.7b-npu`) |
+| `/v1/audio/transcriptions` | POST | ASR speech-to-text (`whisper-turbo-npu`, `cohere-transcribe-2-nano-npu`, `qwen3-asr-1.7b-npu`) |
 | `/v1/audio/speech` | POST | TTS speech synthesis (`qwen3-tts-1.7b-npu`) |
 | `/v1/ocr`, `/v1/vision` | POST | NPU OCR (`ppocrv5-npu`, `got-ocr2-npu`) & Vision QA (`qwen3-vl-2b-npu`, `internvl2.5-1b-npu`) |
 | `/v1/systemone` | POST | Lightweight D3 decision classification (`d3-lite-npu`..`ultra`) |

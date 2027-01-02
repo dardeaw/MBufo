@@ -142,7 +142,7 @@ Fusion 让 GPU 与 NPU 合跑同一个模型，目前只支持 Windows。在 `/a
 | `/v1/embeddings` | POST | 文本与图像向量嵌入（`bge-m3`、`EmbeddingGemma 2`、`SigLIP`） |
 | `/v1/reranking` | POST | 文本重排序（`bge-reranker-v2-m3`、`Qwen3-Reranker`） |
 | `/v1/images/generations`、`/edits` | POST | 生图与改图（`flux2-klein-4b-npu`、`z-image-turbo-npu`、`qwen-image`） |
-| `/v1/audio/transcriptions` | POST | 语音转文字 ASR（`whisper-turbo-npu`、`qwen3-asr-1.7b-npu`） |
+| `/v1/audio/transcriptions` | POST | 语音转文字 ASR（`whisper-turbo-npu`、`cohere-transcribe-2-nano-npu`、`qwen3-asr-1.7b-npu`） |
 | `/v1/audio/speech` | POST | 文字转语音 TTS（`qwen3-tts-1.7b-npu`） |
 | `/v1/ocr`、`/v1/vision` | POST | NPU OCR（`ppocrv5-npu`、`got-ocr2-npu`）与视觉问答（`qwen3-vl-2b-npu`、`internvl2.5-1b-npu`） |
 | `/v1/systemone` | POST | 轻量 D3 决策分类（`d3-lite-npu`..`ultra`） |

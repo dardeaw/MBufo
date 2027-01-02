@@ -15,6 +15,7 @@
 #include "src/core/compute/npu/dit_host_ops.hpp"
 #include "src/core/compute/npu/npu_host_act.hpp"
 #include "src/core/compute/npu/npu_host_attention.hpp"
+#include "src/core/compute/npu/npu_host_bf16.hpp"
 #include "src/core/compute/npu/npu_host_math.hpp"
 #include "src/core/compute/npu/npu_host_norm.hpp"
 #include "src/core/compute/npu/npu_host_threads.hpp"
@@ -483,10 +484,7 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
                             LinearBackend backend, std::string* error) {
   std::lock_guard<std::mutex> lock(mu_);
   prepared_ = false;
-  packed_.clear();
-  hostw_.clear();
-  bias_.clear();
-  small_.clear();
+  held_ = std::make_shared<Held>();
   bufs_.clear();
   spare_.clear();
   prefix_ids_.clear();
@@ -526,7 +524,8 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
         if (fused_[index] != 1) {
           if (fused_[index] > 1 && !PackFused(index, error))
             return false;
-        } else if (packed_.count(op.w) != 0 || hostw_.count(op.w) != 0) {
+        } else if (held_->packed.count(op.w) != 0 ||
+                   held_->hostw.count(op.w) != 0) {
           // shared weight: pack once
         } else {
           const Tensor* w = need(op.w);
@@ -544,20 +543,24 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
               RoundBfp16Ebs8NK(tmp.data(), w->rows, w->cols);
             }
             QuantWeightMatrix qm;
-            if (!engine_->PackMatrixNK(
+            const bool wide =
+                resident_weights_ && backend_ == LinearBackend::kNpuQ8 &&
+                engine_->PackWideNK(tmp.data(), w->rows, w->cols, &qm, error);
+            if (!wide &&
+                !engine_->PackMatrixNK(
                     tmp.data(), w->rows, w->cols, NpuQuantMode::kQ8Bfp16,
                     resident_weights_ || backend_ == LinearBackend::kNpuDevice,
                     &qm, error, backend_ == LinearBackend::kNpuDevice)) {
               return false;
             }
-            packed_.emplace(op.w, std::move(qm));
+            held_->packed.emplace(op.w, std::move(qm));
           } else {
             std::vector<float> tmp;
             w->ReadAll(&tmp);
-            hostw_.emplace(op.w, std::move(tmp));
+            held_->hostw.emplace(op.w, std::move(tmp));
           }
         }
-        if (!op.b.empty() && bias_.count(op.b) == 0) {
+        if (!op.b.empty() && held_->bias.count(op.b) == 0) {
           const Tensor* b = need(op.b);
           if (b == nullptr)
             return false;
@@ -569,22 +572,23 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
               return false;
             dev_bias_.emplace(op.b, std::move(db));
           }
-          bias_.emplace(op.b, std::move(bv));
+          held_->bias.emplace(op.b, std::move(bv));
         }
         break;
       }
       case OpKind::kLayerNorm:
       case OpKind::kRmsNorm:
+      case OpKind::kDepthwiseSilu:
       case OpKind::kAttention: {
         for (const std::string* nm : {&op.w, &op.w2, &op.w3, &op.b}) {
-          if (nm->empty() || small_.count(*nm) != 0)
+          if (nm->empty() || held_->small.count(*nm) != 0)
             continue;
           const Tensor* t = need(*nm);
           if (t == nullptr)
             return false;
           std::vector<float> v;
           t->ReadAll(&v);
-          small_.emplace(*nm, std::move(v));
+          held_->small.emplace(*nm, std::move(v));
         }
         break;
       }
@@ -601,6 +605,27 @@ bool GraphExecutor::Prepare(Graph graph, const WeightStore* weights,
         break;
     }
   }
+  PlanTails();
+  prepared_ = true;
+  return true;
+}
+
+bool GraphExecutor::PrepareLane(const GraphExecutor& other,
+                                std::string* error) {
+  std::scoped_lock lock(mu_, other.mu_);
+  prepared_ = false;
+  if (!other.prepared_ || other.backend_ == LinearBackend::kNpuDevice) {
+    Fail(error, "graph: no lane of this executor is possible");
+    return false;
+  }
+  graph_ = other.graph_;
+  weights_ = other.weights_;
+  engine_ = other.engine_;
+  backend_ = other.backend_;
+  held_ = other.held_;
+  fused_ = other.fused_;
+  tail_ = other.tail_;
+  in_tail_ = other.in_tail_;
   prepared_ = true;
   return true;
 }
@@ -632,6 +657,164 @@ void GraphExecutor::PlanFusion() {
   }
 }
 
+void GraphExecutor::PlanTails() {
+  const std::size_t count = graph_.ops.size();
+  tail_.assign(count, 0);
+  in_tail_.assign(count, false);
+  for (std::size_t i = 0; i < count; ++i) {
+    const Op& op = graph_.ops[i];
+    const auto packed = held_->packed.find(op.w);
+    if (op.kind != OpKind::kLinear || op.host_f32 || fused_[i] == 0 ||
+        packed == held_->packed.end() || packed->second.wide == nullptr)
+      continue;
+    for (std::size_t j = i + fused_[i]; j < count; ++j) {
+      const OpKind k = graph_.ops[j].kind;
+      if (k != OpKind::kSwiGlu && k != OpKind::kGlu && k != OpKind::kResidual &&
+          k != OpKind::kRmsNorm)
+        break;
+      in_tail_[j] = true;
+      ++tail_[i];
+    }
+  }
+}
+
+bool GraphExecutor::RunWithTail(std::size_t index, RunStats* st,
+                                std::string* error) {
+  const std::size_t linears = fused_[index], first = index + linears,
+                    end = first + tail_[index];
+  const Buf* in = Get(graph_.ops[index].in);
+  const QuantWeightMatrix& qm = held_->packed.at(graph_.ops[index].w);
+  if (in == nullptr || qm.K != in->cols) {
+    Fail(error, "graph: Linear '" + graph_.ops[index].w + "' K mismatch");
+    return false;
+  }
+  const std::size_t rows = in->rows;
+  // A value is a buffer that was there before, a new buffer, or, when nothing
+  // after the tail reads it, a row in the scratch of the worker.
+  struct Value {
+    std::size_t cols{0}, scratch{0};
+    const float* before{nullptr};
+    std::vector<float> made;
+    [[nodiscard]] const float* Row(std::size_t r, const float* s) const {
+      return before != nullptr ? before + r * cols
+             : made.empty()    ? s + scratch
+                               : made.data() + r * cols;
+    }
+    [[nodiscard]] float* Out(std::size_t r, float* s) {
+      return made.empty() ? s + scratch : made.data() + r * cols;
+    }
+  };
+  struct Step {
+    const Op* op;
+    std::size_t a, b, out;
+    const float* weight;
+  };
+  std::vector<Value> values;
+  std::vector<std::pair<std::string, std::size_t>> names;  // latest last
+  std::vector<Step> steps;
+  std::size_t scratch = 0;
+  const auto make = [&](std::size_t op_index, std::size_t cols) {
+    const std::string& name = graph_.ops[op_index].out;
+    Value v;
+    v.cols = cols;
+    bool again = false;
+    for (std::size_t j = op_index + 1; j < end; ++j)
+      again = again || graph_.ops[j].out == name;
+    if (!again && ReadLater(end - 1, name)) {
+      v.made = Take(rows * cols);
+    } else {
+      v.scratch = scratch;
+      scratch += cols;
+    }
+    values.push_back(std::move(v));
+    names.emplace_back(name, values.size() - 1);
+    return values.size() - 1;
+  };
+  const auto find = [&](const std::string& name) -> std::size_t {
+    for (auto it = names.rbegin(); it != names.rend(); ++it)
+      if (it->first == name)
+        return it->second;
+    const Buf* b = Get(name);
+    if (b == nullptr || b->rows != rows)
+      return values.size();
+    Value v;
+    v.cols = b->cols;
+    v.before = b->v.data();
+    values.push_back(std::move(v));
+    names.emplace_back(name, values.size() - 1);
+    return values.size() - 1;
+  };
+  for (std::size_t j = index; j < first; ++j)
+    (void)make(j, weights_->Find(graph_.ops[j].w)->rows);
+  for (std::size_t j = first; j < end; ++j) {
+    const Op& op = graph_.ops[j];
+    Step s{&op, 0, 0, 0, nullptr};
+    s.a = find(op.in);
+    const bool two = op.kind == OpKind::kSwiGlu || op.kind == OpKind::kResidual;
+    if (s.a < values.size())
+      s.b = two ? find(op.in2) : s.a;
+    if (s.a >= values.size() || s.b >= values.size() ||
+        values[s.a].cols != values[s.b].cols ||
+        (op.kind == OpKind::kGlu && values[s.a].cols % 2 != 0)) {
+      Fail(error, "graph: shape mismatch in an op after '" +
+                      graph_.ops[index].w + "'");
+      return false;
+    }
+    if (op.kind == OpKind::kRmsNorm && !op.w.empty())
+      s.weight = held_->small.at(op.w).data();
+    const std::size_t cols = values[s.a].cols;
+    s.out = make(j, op.kind == OpKind::kGlu ? cols / 2 : cols);
+    steps.push_back(s);
+  }
+  const auto run_row = [&](std::size_t r, const std::uint16_t* c) {
+    thread_local std::vector<float> local;
+    if (local.size() < scratch)
+      local.resize(scratch);
+    float* s = local.data();
+    for (std::size_t j = 0; j < linears; ++j) {
+      const std::string& b = graph_.ops[index + j].b;
+      UnpackBf16AddBiasRow(c, b.empty() ? nullptr : held_->bias.at(b).data(),
+                           values[j].Out(r, s), values[j].cols);
+      c += values[j].cols;
+    }
+    for (const Step& step : steps) {
+      const float* a = values[step.a].Row(r, s);
+      const float* b = values[step.b].Row(r, s);
+      float* y = values[step.out].Out(r, s);
+      const std::size_t n = values[step.out].cols;
+      switch (step.op->kind) {
+        case OpKind::kSwiGlu:
+          dit::SwigluRow(a, b, y, n);
+          break;
+        case OpKind::kGlu:
+          GluRow(a, a + n, y, n);
+          break;
+        case OpKind::kResidual:
+          for (std::size_t i = 0; i < n; ++i)
+            y[i] = (a[i] + b[i]) * step.op->scale;
+          break;
+        default:
+          RmsNormRow(a, step.weight, n, step.op->eps, step.op->scale, y);
+      }
+    }
+  };
+  if (!engine_->GemmRows(in->v.data(), rows, qm, run_row, &st->npu_ms, error))
+    return false;
+  for (auto& [name, i] : names) {
+    Value& v = values[i];
+    if (v.made.empty())
+      continue;
+    Buf& b = bufs_[name];
+    if (b.v.capacity() != 0)
+      spare_.push_back(std::move(b.v));
+    b.v = std::move(v.made);
+    b.rows = rows;
+    b.cols = v.cols;
+    b.gen = ++gen_counter_;
+  }
+  return true;
+}
+
 bool GraphExecutor::PackFused(std::size_t first, std::string* error) {
   std::vector<float> all, one;
   const std::size_t K = weights_->Find(graph_.ops[first].w)->cols;
@@ -639,22 +822,24 @@ bool GraphExecutor::PackFused(std::size_t first, std::string* error) {
     const Op& op = graph_.ops[j];
     weights_->Find(op.w)->ReadAll(&one);
     all.insert(all.end(), one.begin(), one.end());
-    if (!op.b.empty() && bias_.count(op.b) == 0) {
+    if (!op.b.empty() && held_->bias.count(op.b) == 0) {
       const Tensor* b = weights_->Find(op.b);
       if (b == nullptr) {
         Fail(error, "graph: missing weight '" + op.b + "'");
         return false;
       }
-      b->ReadAll(&bias_[op.b]);
+      b->ReadAll(&held_->bias[op.b]);
     }
   }
   const std::size_t N = all.size() / K;
   RoundBfp16Ebs8NK(all.data(), N, K);
   QuantWeightMatrix qm;
-  if (!engine_->PackMatrixNK(all.data(), N, K, NpuQuantMode::kQ8Bfp16,
+  if (!(resident_weights_ &&
+        engine_->PackWideNK(all.data(), N, K, &qm, error)) &&
+      !engine_->PackMatrixNK(all.data(), N, K, NpuQuantMode::kQ8Bfp16,
                              resident_weights_, &qm, error, false))
     return false;
-  packed_[graph_.ops[first].w] = std::move(qm);
+  held_->packed[graph_.ops[first].w] = std::move(qm);
   return true;
 }
 
@@ -697,6 +882,8 @@ bool GraphExecutor::RunOps(std::span<const std::uint32_t> ids,
   *st = RunStats{};
   const auto t0 = Clock::now();
   for (std::size_t i = 0; i < graph_.ops.size(); ++i) {
+    if (in_tail_[i])
+      continue;
     if (!RunOp(i, ids, st, error))
       return false;
   }
@@ -779,7 +966,8 @@ bool GraphExecutor::RunBatch(
 bool GraphExecutor::RunFrom(const std::string& input_name, const float* x,
                             std::size_t rows, std::size_t cols,
                             std::vector<float>* out, RunStats* stats,
-                            std::string* error) {
+                            std::string* error,
+                            std::span<const std::size_t> lengths) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!prepared_) {
     Fail(error, "graph: not prepared");
@@ -789,8 +977,17 @@ bool GraphExecutor::RunFrom(const std::string& input_name, const float* x,
     Fail(error, "graph: empty input");
     return false;
   }
-  segs_.clear();  // one text, however many rows an op leaves it
+  segs_.clear();  // without lengths: one text, however many rows an op leaves
   skip_texts_ = 0;
+  std::size_t end = 0;
+  for (const std::size_t n : lengths) {
+    segs_.push_back({end, end + n, 0});
+    end += n;
+  }
+  if (!lengths.empty() && end != rows) {
+    Fail(error, "graph: the lengths do not add up to the rows");
+    return false;
+  }
   Buf& b = bufs_[input_name];
   b.v.assign(x, x + rows * cols);
   b.rows = rows;
@@ -871,8 +1068,8 @@ bool GraphExecutor::RunOp(std::size_t index, std::span<const std::uint32_t> ids,
       Buf* in = input(op.in);
       if (in == nullptr)
         return false;
-      const auto& w = small_.at(op.w);
-      const auto& b = small_.at(op.b);
+      const auto& w = held_->small.at(op.w);
+      const auto& b = held_->small.at(op.b);
       std::vector<float> out = Take(in->rows * in->cols);
       std::atomic<bool> norm_ok{true};
       PoolFor(
@@ -900,7 +1097,7 @@ bool GraphExecutor::RunOp(std::size_t index, std::span<const std::uint32_t> ids,
       Buf* in = input(op.in);
       if (in == nullptr)
         return false;
-      const float* w = op.w.empty() ? nullptr : small_.at(op.w).data();
+      const float* w = op.w.empty() ? nullptr : held_->small.at(op.w).data();
       const float pre = op.scale;
       std::vector<float> out = Take(in->rows * in->cols);
       PoolFor(
@@ -919,10 +1116,15 @@ bool GraphExecutor::RunOp(std::size_t index, std::span<const std::uint32_t> ids,
       is_linear = true;
       if (fused_[index] == 0)
         break;  // written together with the first Linear of its group
+      if (tail_[index] > 0) {
+        if (!RunWithTail(index, st, error))
+          return false;
+        break;
+      }
       Buf* in = input(op.in);
       if (in == nullptr)
         return false;
-      const float* bias = op.b.empty() ? nullptr : bias_.at(op.b).data();
+      const float* bias = op.b.empty() ? nullptr : held_->bias.at(op.b).data();
       std::size_t N = 0;
       std::vector<float> out;
       if (fused_[index] > 1) {
@@ -933,9 +1135,9 @@ bool GraphExecutor::RunOp(std::size_t index, std::span<const std::uint32_t> ids,
           const std::size_t n = weights_->Find(o.w)->rows;
           data.push_back(Take(in->rows * n));
           outs.push_back({data.back().data(), n,
-                          o.b.empty() ? nullptr : bias_.at(o.b).data()});
+                          o.b.empty() ? nullptr : held_->bias.at(o.b).data()});
         }
-        const auto& qm = packed_.at(op.w);
+        const auto& qm = held_->packed.at(op.w);
         const std::size_t rows = in->rows;
         if (qm.K != in->cols) {
           Fail(error, "graph: Linear '" + op.w + "' K mismatch");
@@ -948,7 +1150,7 @@ bool GraphExecutor::RunOp(std::size_t index, std::span<const std::uint32_t> ids,
         break;
       }
       if (UsesEngine(backend_) && !op.host_f32) {
-        const auto& qm = packed_.at(op.w);
+        const auto& qm = held_->packed.at(op.w);
         N = qm.N;
         if (qm.K != in->cols) {
           Fail(error, "graph: Linear '" + op.w + "' K mismatch");
@@ -978,7 +1180,7 @@ bool GraphExecutor::RunOp(std::size_t index, std::span<const std::uint32_t> ids,
         }
       } else {
         const Tensor* wt = weights_->Find(op.w);
-        const auto& w = hostw_.at(op.w);
+        const auto& w = held_->hostw.at(op.w);
         N = wt->rows;
         const std::size_t K = wt->cols;
         if (K != in->cols) {
@@ -1074,7 +1276,8 @@ bool GraphExecutor::RunOp(std::size_t index, std::span<const std::uint32_t> ids,
       const auto prepare = [&](float* row, std::size_t heads,
                                const std::string& w, bool norm,
                                const float* cs) {
-        const float* scale_row = w.empty() ? nullptr : small_.at(w).data();
+        const float* scale_row =
+            w.empty() ? nullptr : held_->small.at(w).data();
         for (std::size_t h = 0; h < heads; ++h, row += hd) {
           if (norm)
             RmsNormRow(row, scale_row, hd, op.eps, 1.0F, row);
@@ -1166,6 +1369,67 @@ bool GraphExecutor::RunOp(std::size_t index, std::span<const std::uint32_t> ids,
           },
           4096);
       set(op.out, std::move(out), g->rows, g->cols);
+      break;
+    }
+    case OpKind::kGlu: {
+      Buf* in = input(op.in);
+      if (in == nullptr)
+        return false;
+      const std::size_t n = in->cols / 2;
+      if (in->cols != 2 * n) {
+        Fail(error, "graph: Glu needs an even number of columns");
+        return false;
+      }
+      std::vector<float> out = Take(in->rows * n);
+      PoolFor(
+          in->rows,
+          [&](std::size_t r0, std::size_t r1) {
+            for (std::size_t r = r0; r < r1; ++r) {
+              const float* a = in->v.data() + r * 2 * n;
+              GluRow(a, a + n, out.data() + r * n, n);
+            }
+          },
+          8);
+      set(op.out, std::move(out), in->rows, n);
+      break;
+    }
+    case OpKind::kDepthwiseSilu: {
+      Buf* in = input(op.in);
+      if (in == nullptr)
+        return false;
+      const std::size_t n = in->cols;
+      const std::vector<float>& w = held_->small.at(op.w);
+      const float* bias = op.b.empty() ? nullptr : held_->small.at(op.b).data();
+      const std::size_t taps = w.size() / n;
+      if (taps * n != w.size() || taps % 2 == 0) {
+        Fail(error, "graph: DepthwiseSilu shape mismatch");
+        return false;
+      }
+      const Segment whole{0, in->rows, 0};
+      const std::span<const Segment> segs =
+          segs_.empty() ? std::span<const Segment>(&whole, 1) : segs_;
+      std::vector<float> out = Take(in->rows * n);
+      for (const Segment& seg : segs)
+        PoolFor(
+            seg.end - seg.begin,
+            [&](std::size_t r0, std::size_t r1) {
+              for (std::size_t r = seg.begin + r0; r < seg.begin + r1; ++r) {
+                float* y = out.data() + r * n;
+                if (bias == nullptr)
+                  std::fill_n(y, n, 0.0F);
+                else
+                  std::copy_n(bias, n, y);
+                for (std::size_t k = 0; k < taps; ++k) {
+                  const std::size_t at = r + k;  // row + taps / 2
+                  if (at >= seg.begin + taps / 2 && at < seg.end + taps / 2)
+                    AddProductRow(in->v.data() + (at - taps / 2) * n,
+                                  w.data() + k * n, y, n);
+                }
+                SiluRow(y, y, n);
+              }
+            },
+            8);
+      set(op.out, std::move(out), in->rows, n);
       break;
     }
     case OpKind::kGeGlu: {
@@ -1337,10 +1601,7 @@ namespace mbufo::core::npu::graph {
 void GraphExecutor::Release() {
   std::lock_guard<std::mutex> lock(mu_);
   prepared_ = false;
-  packed_.clear();
-  hostw_.clear();
-  bias_.clear();
-  small_.clear();
+  held_ = std::make_shared<Held>();  // a lane may still use the old one
   bufs_.clear();
   spare_.clear();
   prefix_ids_.clear();

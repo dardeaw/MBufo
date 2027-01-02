@@ -23,6 +23,7 @@
 
 #include "src/core/compute/npu/npu_device_hrx.hpp"
 #include "src/core/compute/npu/npu_packed_weights.hpp"
+#include "src/core/compute/npu/npu_wide_gemm.hpp"
 
 namespace mbufo::core::npu {
 
@@ -99,6 +100,9 @@ struct QuantWeightBlock {
 
 struct QuantWeightMatrix {
   NpuQuantMode mode{NpuQuantMode::kQ8Bfp16};
+  /// Set by PackWideNK: the whole matrix in the layout of the 768-wide kernel;
+  /// `blocks` is then empty.
+  std::shared_ptr<const NpuWideGemm::Matrix> wide;
   std::size_t K{0};  ///< Logical dimensions (what callers pass / receive).
   std::size_t N{0};
   std::size_t Kp{0};  ///< Scheduled dimensions: K / N, or zero-padded up to a
@@ -244,6 +248,11 @@ public:
                                   std::string* error = nullptr,
                                   bool force_1024_blocks = false);
 
+  /// Packs for the 768-wide one-dispatch kernel. False without an error when
+  /// that kernel has no instruction stream for (K, N): use PackMatrixNK.
+  [[nodiscard]] bool PackWideNK(const float* w_nk, std::size_t N, std::size_t K,
+                                QuantWeightMatrix* out, std::string* error);
+
   /// Host fp32 `C[M,N] = A[M,K] @ W_nk[N,K]^T (+bias)` on the engine's CPU baseline kernels
   /// (OpenBLAS sgemm / AVX-512 skinny GEMM); no NPU, any K and N. `ms_accum` receives the time.
   [[nodiscard]] static bool CpuGemmNK(const float* A, std::size_t M, const float* W_nk,
@@ -308,6 +317,14 @@ public:
                           std::span<const Output> outs, double* npu_ms_accum,
                           std::string* error);
 
+  /// `Gemm` whose product goes row by row to `sink`, from many threads, as BF16
+  /// without bias: work on single rows then needs no second pass over memory.
+  /// Only for a matrix packed with PackWideNK.
+  [[nodiscard]] bool GemmRows(const float* A, std::size_t M,
+                              const QuantWeightMatrix& W,
+                              const NpuWideGemm::Sink& sink,
+                              double* npu_ms_accum, std::string* error);
+
   /// Staged-A GEMM: activations already encoded as BF16 in pinned memory in
   /// the long-K tiled layout (per 256-row chunk, per K-span segment), read
   /// zero-copy via imported HRX buffers. Supports long-K Q8 shapes only;
@@ -350,6 +367,7 @@ private:
 
   bool ready_{false};
   NpuGemmStats stats_;
+  std::unique_ptr<NpuWideGemm> wide768_;
 
   /// Allocations behind the sliced staging buffers; outlives the slices.
   std::vector<std::unique_ptr<hrx::ext::bo>> io_arenas_;

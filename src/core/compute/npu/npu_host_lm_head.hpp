@@ -59,6 +59,68 @@
 
 namespace mbufo::core::npu {
 
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+/// Symmetric 8-bit codes of x[n] plus 128, for the unsigned side of VNNI.
+/// Returns the largest magnitude, which is code 127.
+__attribute__((target("avx512f,avx512bw"))) inline float QuantizeU8Row(
+    const float* x, std::size_t n, std::uint8_t* out) {
+  const auto mask = [n](std::size_t i) {
+    return n - i >= 16 ? __mmask16(0xFFFF) : __mmask16((1U << (n - i)) - 1U);
+  };
+  __m512 top = _mm512_setzero_ps();
+  for (std::size_t i = 0; i < n; i += 16)
+    top = _mm512_max_ps(top,
+                        _mm512_abs_ps(_mm512_maskz_loadu_ps(mask(i), x + i)));
+  const float amax = _mm512_reduce_max_ps(top);
+  const __m512 inv = _mm512_set1_ps(amax > 0.0F ? 127.0F / amax : 0.0F);
+  const __m512i low = _mm512_set1_epi32(-127), high = _mm512_set1_epi32(127),
+                zero = _mm512_set1_epi32(128);
+  for (std::size_t i = 0; i < n; i += 16) {
+    const __m512i v = _mm512_cvtps_epi32(
+        _mm512_mul_ps(_mm512_maskz_loadu_ps(mask(i), x + i), inv));
+    _mm512_mask_cvtepi32_storeu_epi8(
+        out + i, mask(i),
+        _mm512_add_epi32(_mm512_min_epi32(_mm512_max_epi32(v, low), high),
+                         zero));
+  }
+  return amax;
+}
+
+/// Dot products of one row of codes with four weight rows [4, n] that follow
+/// each other. The codes are read once and the sums are added up together.
+__attribute__((target("avx512f,avx512bw,avx512vnni"))) inline void Dot4Vnni(
+    const std::uint8_t* x, const std::int8_t* w, std::size_t n,
+    std::int32_t out[4]) {
+  __m512i a[4], b[4];
+  for (int r = 0; r < 4; ++r)
+    a[r] = b[r] = _mm512_setzero_si512();
+  std::size_t i = 0;
+  for (; i + 128 <= n; i += 128) {
+    const __m512i x0 = _mm512_loadu_si512(x + i);
+    const __m512i x1 = _mm512_loadu_si512(x + i + 64);
+    for (int r = 0; r < 4; ++r) {
+      const std::int8_t* row = w + std::size_t(r) * n + i;
+      a[r] = _mm512_dpbusd_epi32(a[r], x0, _mm512_loadu_si512(row));
+      b[r] = _mm512_dpbusd_epi32(b[r], x1, _mm512_loadu_si512(row + 64));
+    }
+  }
+  __m128i q[4];
+  for (int r = 0; r < 4; ++r) {
+    const __m512i s = _mm512_add_epi32(a[r], b[r]);
+    const __m256i h = _mm256_add_epi32(_mm512_castsi512_si256(s),
+                                       _mm512_extracti64x4_epi64(s, 1));
+    q[r] = _mm_add_epi32(_mm256_castsi256_si128(h),
+                         _mm256_extracti128_si256(h, 1));
+  }
+  _mm_storeu_si128(
+      reinterpret_cast<__m128i*>(out),
+      _mm_hadd_epi32(_mm_hadd_epi32(q[0], q[1]), _mm_hadd_epi32(q[2], q[3])));
+  for (; i < n; ++i)
+    for (int r = 0; r < 4; ++r)
+      out[r] += std::int32_t(x[i]) * w[std::size_t(r) * n + i];
+}
+#endif
+
 struct HostLmHead {
   std::vector<std::int8_t> data;  // [vocab, hidden]
   std::vector<float> scale;       // [vocab, ngroups]; ngroups==1 in row mode
@@ -134,18 +196,8 @@ struct HostLmHead {
 #if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
     if (ngroups == 1 && hidden >= 64 && row_sum.size() == vocab && HasAvx512Vnni()) {
       xu.resize(rows * hidden);
-      for (std::size_t m = 0; m < rows; ++m) {
-        const float* xm = x + m * hidden;
-        float amax = 0.0F;
-        for (std::size_t d = 0; d < hidden; ++d)
-          amax = std::max(amax, std::fabs(xm[d]));
-        const float x_inv = amax > 0.0F ? 127.0F / amax : 0.0F;
-        for (std::size_t d = 0; d < hidden; ++d) {
-          const int v = std::clamp(static_cast<int>(std::lrintf(xm[d] * x_inv)),
-                                   -127, 127);
-          xu[m * hidden + d] = static_cast<std::uint8_t>(v + 128);
-        }
-      }
+      for (std::size_t m = 0; m < rows; ++m)
+        (void)QuantizeU8Row(x + m * hidden, hidden, xu.data() + m * hidden);
     }
 #endif
     std::mutex mu;
@@ -155,7 +207,24 @@ struct HostLmHead {
         [&](std::size_t r0, std::size_t r1) {
           std::vector<float> lb(rows, -INFINITY);
           std::vector<std::uint32_t> li(rows, 0U);
-          for (std::size_t r = r0; r < r1; ++r) {
+          std::size_t r = r0;
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+          for (; !xu.empty() && r + 4 <= r1; r += 4)
+            for (std::size_t m = 0; m < rows; ++m) {
+              std::int32_t dot[4];
+              Dot4Vnni(xu.data() + m * hidden, data.data() + r * hidden, hidden,
+                       dot);
+              for (std::size_t i = 0; i < 4; ++i) {
+                const float val =
+                    float(dot[i] - 128 * row_sum[r + i]) * scale[r + i];
+                if (val > lb[m]) {
+                  lb[m] = val;
+                  li[m] = std::uint32_t(r + i);
+                }
+              }
+            }
+#endif
+          for (; r < r1; ++r) {
             for (std::size_t m = 0; m < rows; ++m) {
               float val = 0.0F;
 #if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
@@ -737,18 +806,26 @@ inline void MatVecQ8(const HostQ8Mat& M, const float* x, const float* bias, floa
       xu_vec.resize(M.K);
       xu = xu_vec.data();
     }
-    for (std::size_t i = 0; i < M.K; ++i) {
-      const int q = std::clamp(static_cast<int>(std::lrintf(x[i] * xinv)), -127, 127);
-      xu[i] = static_cast<std::uint8_t>(q + 128);
-    }
-    PoolFor(M.N, [&](std::size_t n0, std::size_t n1) {
-      for (std::size_t n = n0; n < n1; ++n) {
-        const std::int32_t dot =
-            HostQ8DotVnni(xu, M.w.data() + n * M.K, 128 * M.row_sum[n], M.K);
-        y[n] = static_cast<float>(dot) * M.scale[n] * unscale +
-               (bias != nullptr ? bias[n] : 0.0F);
-      }
-    }, 128);
+    (void)QuantizeU8Row(x, M.K, xu);
+    PoolFor(
+        M.N,
+        [&](std::size_t n0, std::size_t n1) {
+          const auto put = [&](std::size_t n, std::int32_t dot) {
+            y[n] = static_cast<float>(dot) * M.scale[n] * unscale +
+                   (bias != nullptr ? bias[n] : 0.0F);
+          };
+          std::size_t n = n0;
+          for (; n + 4 <= n1; n += 4) {
+            std::int32_t dot[4];
+            Dot4Vnni(xu, M.w.data() + n * M.K, M.K, dot);
+            for (std::size_t i = 0; i < 4; ++i)
+              put(n + i, dot[i] - 128 * M.row_sum[n + i]);
+          }
+          for (; n < n1; ++n)
+            put(n, HostQ8DotVnni(xu, M.w.data() + n * M.K, 128 * M.row_sum[n],
+                                 M.K));
+        },
+        128);
     return;
   }
 #endif
@@ -760,6 +837,48 @@ inline void MatVecQ8(const HostQ8Mat& M, const float* x, const float* bias, floa
       y[n] = s * M.scale[n] + (bias != nullptr ? bias[n] : 0.0F);
     }
   }, 128);
+}
+
+/// y[m, N] = x[m, K] @ M^T for a few rows, reading the weights once.
+inline void MatMulQ8(const HostQ8Mat& M, const float* x, std::size_t m,
+                     float* y) {
+#if defined(MBUFO_HOSTLMHEAD_HAS_AVX2_RUNTIME)
+  static const bool has_vnni =
+      __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+      __builtin_cpu_supports("avx512vnni") &&
+      std::getenv("MBUFO_HOSTLMHEAD_NO_VNNI") == nullptr;
+  if (has_vnni) {
+    std::vector<std::uint8_t> xu(m * M.K);
+    std::vector<float> unscale(m);
+    for (std::size_t r = 0; r < m; ++r)
+      unscale[r] =
+          QuantizeU8Row(x + r * M.K, M.K, xu.data() + r * M.K) / 127.0F;
+    PoolFor(
+        M.N,
+        [&](std::size_t n0, std::size_t n1) {
+          std::size_t n = n0;
+          for (; n + 4 <= n1; n += 4)
+            for (std::size_t r = 0; r < m; ++r) {
+              std::int32_t dot[4];
+              Dot4Vnni(xu.data() + r * M.K, M.w.data() + n * M.K, M.K, dot);
+              for (std::size_t i = 0; i < 4; ++i)
+                y[r * M.N + n + i] =
+                    static_cast<float>(dot[i] - 128 * M.row_sum[n + i]) *
+                    M.scale[n + i] * unscale[r];
+            }
+          for (; n < n1; ++n)
+            for (std::size_t r = 0; r < m; ++r)
+              y[r * M.N + n] = static_cast<float>(HostQ8DotVnni(
+                                   xu.data() + r * M.K, M.w.data() + n * M.K,
+                                   128 * M.row_sum[n], M.K)) *
+                               M.scale[n] * unscale[r];
+        },
+        64);
+    return;
+  }
+#endif
+  for (std::size_t r = 0; r < m; ++r)
+    MatVecQ8(M, x + r * M.K, nullptr, y + r * M.N);
 }
 
 // Debug-only: append a normed hidden row to the MBUFO_HEAD_DUMP binary

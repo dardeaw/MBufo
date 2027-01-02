@@ -797,6 +797,7 @@ int main() {
   target_sources(mbufo_core PRIVATE
     src/core/compute/npu/npu_packed_weights.cpp
     src/core/compute/npu/npu_quant_gemm.cpp
+    src/core/compute/npu/npu_wide_gemm.cpp
     src/core/compute/npu/npu_thinker_decode.cpp
     src/core/compute/npu/qwen3_talker_decode.cpp
     src/core/compute/npu/qwen3_predictor_decode.cpp
@@ -909,7 +910,7 @@ if (WIN32)
   target_link_libraries(mbufo_http PRIVATE bcrypt)  # BCryptGenRandom (component cache nonce)
 endif()
 if(TARGET mbufo_npu)
-  target_sources(mbufo_http PRIVATE src/cli/serve/d3_service.cpp src/cli/serve/qwen_asr_pipeline.cpp src/cli/serve/whisper_runner.cpp src/cli/serve/qwen_asr_npu_runner.cpp src/cli/serve/qwen_asr_npu_resident_runner.cpp src/cli/serve/qwen_tts_npu_runner.cpp src/cli/serve/npu_image_backend.cpp src/cli/serve/npu_vision_service.cpp)
+  target_sources(mbufo_http PRIVATE src/cli/serve/d3_service.cpp src/cli/serve/qwen_asr_pipeline.cpp src/cli/serve/whisper_runner.cpp src/cli/serve/cohere_asr_runner.cpp src/models/cohere_asr/features.cpp src/models/cohere_asr/tokenizer.cpp src/cli/serve/qwen_asr_npu_runner.cpp src/cli/serve/qwen_asr_npu_resident_runner.cpp src/cli/serve/qwen_tts_npu_runner.cpp src/cli/serve/npu_image_backend.cpp src/cli/serve/npu_vision_service.cpp)
   target_compile_definitions(mbufo_http PUBLIC MBUFO_HAVE_D3_NPU=1)
 else()
   # NPU-off builds still call GlobalNpuVisionService() unguarded from
@@ -1576,6 +1577,13 @@ add_executable(npu_vlm_run tests/core/npu_vlm_run.cpp)
   target_link_libraries(asr_pipeline_test PRIVATE mbufo_qwen3_asr)
   add_test(NAME asr_pipeline_test COMMAND asr_pipeline_test)
   set_tests_properties(asr_pipeline_test PROPERTIES LABELS "cpu;server;audio" TIMEOUT 30)
+  add_executable(cohere_asr_test
+    tests/cli/cohere_asr_test.cpp
+    src/models/cohere_asr/features.cpp
+    src/models/cohere_asr/tokenizer.cpp)
+  target_link_libraries(cohere_asr_test PRIVATE mbufo_qwen3_asr)
+  add_test(NAME cohere_asr_test COMMAND cohere_asr_test)
+  set_tests_properties(cohere_asr_test PROPERTIES LABELS "cpu;server;audio" TIMEOUT 30)
   add_executable(tts_pipeline_test
     tests/cli/tts_pipeline_test.cpp
     src/cli/serve/tts_pipeline.cpp)

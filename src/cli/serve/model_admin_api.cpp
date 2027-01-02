@@ -577,7 +577,8 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
     prof.task = "embedding";
     prof.badges.push_back("EMBEDDING");
   } else if (hay.find("asr") != std::string::npos ||
-             hay.find("whisper") != std::string::npos) {
+             hay.find("whisper") != std::string::npos ||
+             hay.find("cohere-transcribe") != std::string::npos) {
     prof.task = "audio";
     prof.has_audio = true;
     prof.badges.push_back("AUDIO");
@@ -616,7 +617,8 @@ ModelCapabilityProfile ClassifyModelCapabilities(std::string_view id_or_name,
       hay.find("audio") != std::string::npos ||
       hay.find("omni") != std::string::npos ||
       hay.find("asr") != std::string::npos ||
-      hay.find("whisper") != std::string::npos) {
+      hay.find("whisper") != std::string::npos ||
+      hay.find("cohere-transcribe") != std::string::npos) {
     prof.has_audio = true;
     if (prof.task != "audio")
       prof.badges.push_back("AUDIO");

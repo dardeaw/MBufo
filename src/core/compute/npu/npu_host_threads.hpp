@@ -81,29 +81,54 @@ public:
       fn(std::size_t{0}, n);
       return;
     }
-    std::lock_guard<std::mutex> serial(run_mu_);
+    Job* job = nullptr;
+    for (Job& j : jobs_)
+      if (!j.taken.exchange(true)) {
+        job = &j;
+        break;
+      }
+    if (job == nullptr) {  // more callers than slots
+      fn(std::size_t{0}, n);
+      return;
+    }
     std::function<void(std::size_t, std::size_t)> f = std::ref(fn);
+    job->fn = &f;
+    job->n = n;
+    job->chunk = chunk;
+    job->next.store(0);
+    job->open.store(true);
     {
-      std::lock_guard<std::mutex> lk(m_);
-      job_ = &f;
-      n_ = n;
-      chunk_ = chunk;
-      next_.store(0);
-      active_ = workers_.size();
+      const std::lock_guard<std::mutex> lk(m_);
       ++gen_;
     }
     if (sleeping_.load() != 0)
       cv_.notify_all();
     InJob() = true;
-    Drain();
+    Drain(*job);
     InJob() = false;
-    if (!Spin([&] { return active_.load() == 0; })) {
-      std::unique_lock<std::mutex> lk(m_);
-      done_cv_.wait(lk, [&] { return active_.load() == 0; });
-    }
+    // Every piece is handed out; only workers still inside one matter. Those
+    // that never woke up are not waited for.
+    job->open.store(false);
+    if (!Spin([&] { return job->users.load() == 0; }))
+      for (std::size_t u = job->users.load(); u != 0; u = job->users.load())
+        job->users.wait(u);
+    job->taken.store(false);
   }
 
 private:
+  /// One parallel region. Several callers can have one at the same time and
+  /// the workers spread over them.
+  struct Job {
+    std::function<void(std::size_t, std::size_t)>* fn{nullptr};
+    std::size_t n{0}, chunk{1};
+    std::atomic<std::size_t> next{0};
+    /// Workers that may be using the fields above. A worker counts itself
+    /// before it looks at `open`, the caller closes before it reads the count,
+    /// so the fields never change under a worker.
+    std::atomic<std::size_t> users{0};
+    std::atomic<bool> taken{false}, open{false};
+  };
+
   /// Waits briefly without sleeping: decode loops start hundreds of regions
   /// per token a few microseconds apart, and waking a thread takes longer.
   template<class Done>
@@ -126,7 +151,7 @@ private:
   HostPool() {
     const std::size_t nt = static_cast<std::size_t>(std::max(1, HostThreads()));
     for (std::size_t i = 1; i < nt; ++i)
-      workers_.emplace_back([this] { Loop(); });
+      workers_.emplace_back([this, i] { Loop(i); });
   }
   ~HostPool() {
     {
@@ -138,15 +163,15 @@ private:
     for (auto& t : workers_)
       t.join();
   }
-  void Drain() {
+  static void Drain(Job& job) {
     for (;;) {
-      const std::size_t b = next_.fetch_add(chunk_);
-      if (b >= n_)
+      const std::size_t b = job.next.fetch_add(job.chunk);
+      if (b >= job.n)
         return;
-      (*job_)(b, std::min(n_, b + chunk_));
+      (*job.fn)(b, std::min(job.n, b + job.chunk));
     }
   }
-  void Loop() {
+  void Loop(std::size_t self) {
     std::size_t seen = 0;
     for (;;) {
       if (!Spin([&] { return gen_.load() != seen; })) {
@@ -158,27 +183,33 @@ private:
       seen = gen_.load();
       if (stop_.load())
         return;
-      InJob() = true;
-      Drain();
-      InJob() = false;
-      if (active_.fetch_sub(1) == 1) {
-        std::lock_guard<std::mutex> lk(m_);
-        done_cv_.notify_one();
+      for (std::size_t i = 0; i < kJobs; ++i) {
+        Job& job = jobs_[(self + i) % kJobs];
+        if (!job.open.load())
+          continue;
+        job.users.fetch_add(1);
+        if (job.open.load()) {
+          InJob() = true;
+          Drain(job);
+          InJob() = false;
+        }
+        if (job.users.fetch_sub(1) == 1)
+          job.users.notify_one();
       }
     }
   }
+  static constexpr std::size_t kJobs = 4;
+  Job jobs_[kJobs];
   std::vector<std::thread> workers_;
-  std::mutex m_, run_mu_;
-  std::condition_variable cv_, done_cv_;
-  std::function<void(std::size_t, std::size_t)>* job_{nullptr};
-  std::size_t n_{0}, chunk_{1};
-  std::atomic<std::size_t> next_{0}, gen_{0}, active_{0}, sleeping_{0};
+  std::mutex m_;
+  std::condition_variable cv_;
+  std::atomic<std::size_t> gen_{0}, sleeping_{0};
   std::atomic<bool> stop_{false};
 };
 
 /// Background work beside a time-critical thread: as long as `busy` is true the
-/// calling thread leaves the pool (one lock, one job at a time) and the memory
-/// bandwidth to the other one. Large matrices belong on the NPU meanwhile.
+/// calling thread leaves the pool and the memory bandwidth to the other one.
+/// Large matrices belong on the NPU meanwhile.
 class HostYieldScope {
 public:
   explicit HostYieldScope(const std::atomic<bool>* busy)
@@ -193,9 +224,9 @@ private:
   const std::atomic<bool>* before_;
 };
 
-/// Persistent-pool variant for the single-threaded orchestration loops (D3, EmbeddingGemma 2): many
-/// small regions per prompt, so per-call thread creation dominates. Runs serially when nested or when
-/// another caller owns the pool is NOT assumed: callers must be one thread at a time (it serializes).
+/// fn(begin, end) over [0, n) on the persistent pool: for loops with many small
+/// regions, where creating threads per call dominates. Callers on different
+/// threads share the workers; nested calls run serially.
 template <class F>
 inline void PoolFor(std::size_t n, F&& fn, std::size_t min_chunk = 64) {
   if (n == 0) return;

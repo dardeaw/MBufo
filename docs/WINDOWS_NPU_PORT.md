@@ -116,7 +116,7 @@ Vision models need the checkpoint under `$MBUFO_VISION_MODELS_DIR` and a graph b
 
 ## Smoke test
 
-`tools/windows/smoke.ps1` checks `llm`, `whisper`, `asr`, `tts` and `vision` against a running server.
+`tools/windows/smoke.ps1` checks `llm`, `whisper`, `cohere`, `asr`, `tts` and `vision` against a running server.
 Exit code 0 means every selected check passed.
 
 ```

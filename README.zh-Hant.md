@@ -56,7 +56,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 | **多模態 LLM** *（經 `/v1/vision`）* | Qwen3.5-4B Opus-Distilled v2 *（推理蒸餾 + 原廠 ViT）*<br>Qwen3.5 (4B / 2B) |
 | **視覺（VLM）** | LFM3-VL-2B<br>Qwen3-VL-2B<br>InternVL2.5-1B |
 | **OCR** | PP-OCRv5<br>GOT-OCR2 |
-| **語音（ASR / TTS）** | Qwen3-ASR 1.7B<br>Qwen3-TTS 12Hz 1.7B<br>Whisper-V3-Turbo |
+| **語音（ASR / TTS）** | Qwen3-ASR 1.7B<br>Qwen3-TTS 12Hz 1.7B<br>Whisper-V3-Turbo<br>Cohere Transcribe 2 Nano |
 | **決策** | D3-Decide (lite / nano / mini / turbo / ultra) |
 | **向量嵌入與重排** | EmbeddingGemma 2<br>Qwen3-Embedding 0.6B<br>Qwen3-Reranker 0.6B<br>bge-reranker-v2-m3<br>bge-m3<br>SigLIP (base / so400m) |
 | **生圖** | **FLUX.2-klein-4B**（主打推薦）<br>Z-Image-Turbo<br>MOSS-Image-SFT |
@@ -292,6 +292,7 @@ Embedding 與重排序（經由 HTTP 服務端的單次請求，長度單位為 
 | **Qwen3.5-4B** | 首 token / 輸出 / 4 客戶端 | 0.86 s / 23.1 tok/s / 39.5 tok/s vs 1.26 s / 17.2 tok/s / 15.3 tok/s | **1.5× / 1.34× / 2.6×** |
 | **Qwen3.5-2B** | 首 token / 輸出 / 4 客戶端 | 0.51 s / 51.3 tok/s / 72 tok/s vs 1.06 s / 28.0 tok/s / 23 tok/s | **2.1× / 1.8× / 3.1×** |
 | **Whisper-V3-Turbo** | 首次請求 / 暖機 | 1,117 ms / 1,114–1,123 ms vs 2,294 ms / 1,169 ms | **2.05× / 1.04×** |
+| **Cohere Transcribe 2 Nano** | 10 秒 / 85 秒 / 300 秒語音 | 84 ms / 342 ms / 1.08 s vs 208 ms / 675 ms / 2.30 s | **2.48× / 1.97× / 2.13×** |
 | **D3-Decide** (`d3-lite`) | 單次決策 / 16 客戶端 | 66–74 ms / 26 req/s vs 102 ms / 10 req/s | **1.4–1.5× / 2.6×** |
 | **EmbeddingGemma 2** | 單筆 / 10 筆 / 16 客戶端 | 21 ms / 161 ms / 69–75 req/s vs 168 ms / 1,729 ms / 6 req/s | **8× / 10.7× / 12×** |
 

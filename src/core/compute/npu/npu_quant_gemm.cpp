@@ -618,6 +618,8 @@ bool NpuQuantGemmEngine::Init(const std::string& kernel_dir,
     overlay_ = true;
   }
 
+  wide768_ = NpuWideGemm::Open(session_.get(), dir + "/../wide768");
+
   // Stage 63: one xclbin for every Q8 GEMV (M <= 16) K chunk: K = 1024 / 2048 / 4096 and 1..4 blocks per dispatch differ
   // only in their instruction streams (e39_gemv4_kv.py). MBUFO_NPU_NO_GEMV_KSCALE=1 keeps the Stage 53 K = 1024 kernel.
   gemv_kv_ = false;
@@ -1186,6 +1188,47 @@ bool NpuQuantGemmEngine::CpuGemmNK(const float* A, std::size_t M, const float* W
   return true;
 }
 
+bool NpuQuantGemmEngine::GemmRows(const float* A, std::size_t M,
+                                  const QuantWeightMatrix& W,
+                                  const NpuWideGemm::Sink& sink,
+                                  double* npu_ms_accum, std::string* error) {
+  if (W.wide == nullptr || A == nullptr) {
+    if (error != nullptr)
+      *error = "NpuQuantGemmEngine: GemmRows needs a PackWideNK matrix";
+    return false;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  double ms = 0;
+  if (!wide768_->Run(A, M, *W.wide, sink, run_mu_, &ms, error))
+    return false;
+  if (npu_ms_accum != nullptr)
+    *npu_ms_accum += ms;
+  const std::lock_guard<std::mutex> lock(run_mu_);
+  stats_.calls += 1;
+  stats_.wall_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+  stats_.npu_ms += ms;
+  stats_.flop += 2.0 * double(M) * double(W.K) * double(W.N);
+  return true;
+}
+
+bool NpuQuantGemmEngine::PackWideNK(const float* w_nk, std::size_t N,
+                                    std::size_t K, QuantWeightMatrix* out,
+                                    std::string* error) {
+  if (wide768_ == nullptr || CpuPackOn() || !wide768_->Supports(K, N))
+    return false;
+  *out = QuantWeightMatrix{};
+  out->K = out->Kp = K;
+  out->N = N;
+  out->wide = wide768_->Pack(w_nk, N, K, error);
+  if (out->wide == nullptr)
+    return false;
+  out->Np = out->wide->padded_n;
+  out->total_packed_bytes = out->wide->bo->size();
+  return true;
+}
+
 bool NpuQuantGemmEngine::PackMatrixNK(const float* w_nk, std::size_t N,
                                       std::size_t K, NpuQuantMode mode,
                                       bool make_bo_resident,
@@ -1689,6 +1732,16 @@ bool NpuQuantGemmEngine::RunGemm(const float* A, const FillRow* fill,
   }
   const std::size_t K = W.K;
   const std::size_t N = W.N;
+  if (W.wide != nullptr)
+    return GemmRows(
+        A, M, W,
+        [&](std::size_t row, const std::uint16_t* c) {
+          for (const Output& o : outs) {
+            UnpackBf16AddBiasRow(c, o.bias, o.c + row * o.n, o.n);
+            c += o.n;
+          }
+        },
+        npu_ms_accum, error);
   // A vocoder or decoder may work beside the thread that generates.
   const std::lock_guard<std::mutex> one_at_a_time(run_mu_);
   const auto stat_t0 = std::chrono::steady_clock::now();
