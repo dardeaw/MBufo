@@ -7,6 +7,7 @@
   OpenAI-style endpoints), so it validates exactly what production serves:
     llm      GPU chat completion (a small GGUF, only if the catalog has one)
     whisper  Whisper-V3-Turbo NPU sidecar        -> /v1/audio/transcriptions
+    cohere   Cohere Transcribe 2 Nano sidecar    -> /v1/audio/transcriptions
     asr      Qwen3-ASR-1.7B NPU sidecar          -> /v1/audio/transcriptions
     tts      Qwen3-TTS-1.7B NPU sidecar          -> /v1/audio/speech (voice clone)
     vision   Qwen3.5-4B NPU in-process           -> /v1/vision (chart reading)
@@ -150,6 +151,16 @@ if (Want 'whisper') {
     }
     $med = ($times | Sort-Object)[[math]::Floor($times.Count / 2)]
     Add-Result 'whisper' ($last -match [regex]::Escape($WavText)) "median of $WhisperRuns, FLM ref ~1664 ms" $med
+  }
+}
+
+# --- cohere transcribe ---
+if (Want 'cohere') {
+  Invoke-NpuCheck 'cohere' 'cohere-transcribe-2-nano-npu' {
+    $null = Post-Wav 'cohere-transcribe-2-nano-npu' 'en'
+    $s = [Diagnostics.Stopwatch]::StartNew()
+    $out = Post-Wav 'cohere-transcribe-2-nano-npu' 'en'
+    Add-Result 'cohere' ($out -match [regex]::Escape($WavText)) ([string]$out).Substring(0, [math]::Min(80, ([string]$out).Length)) $s.Elapsed.TotalMilliseconds
   }
 }
 

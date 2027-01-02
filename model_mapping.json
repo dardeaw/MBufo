@@ -2599,6 +2599,52 @@
    ]
   },
   {
+   "id": "cohere-transcribe-2.0-nano",
+   "name": "Cohere Transcribe 2 Nano",
+   "task": "asr",
+   "params": "0.45B",
+   "engine": "cohere_asr_npu",
+   "format": "safetensors",
+   "match": {
+    "filename_patterns": [
+     "*cohere-transcribe-2.0-nano*"
+    ]
+   },
+   "huggingface": {
+    "repo": "CohereLabs/cohere-transcribe-2.0-nano",
+    "repos": [
+     "CohereLabs/cohere-transcribe-2.0-nano"
+    ],
+    "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano",
+    "is_search_url": false
+   },
+   "quant_formats": {
+    "dense_attention": [
+     "Q8"
+    ],
+    "routed_experts": [],
+    "recommended": "Q8"
+   },
+   "supported_backends": [
+    "npu"
+   ],
+   "recommended_backend": "npu",
+   "npu_quants": [
+    "q8"
+   ],
+   "recommended_npu_quant": "q8",
+   "http_routes": [
+    "/v1/audio/transcriptions"
+   ],
+   "status": "native_npu_inprocess",
+   "default_subdir": "cohere-transcribe-2.0-nano",
+   "note": "Encoder on the NPU, decoder on the CPU (serve cohere-asr / cohere-transcribe-2-nano-npu). Weights are packed to Q8 at load.",
+   "speculative": [],
+   "certified_quants": [
+    "Q8"
+   ]
+  },
+  {
    "id": "flux2-klein-4b",
    "name": "FLUX.2-klein-4B",
    "task": "image_generation",

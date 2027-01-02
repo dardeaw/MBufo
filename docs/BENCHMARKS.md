@@ -80,6 +80,9 @@ MBufo into 200.
 | --- | --- | ---: | ---: | ---: | --- | --- |
 | Whisper-V3-Turbo | First request | **1,117 ms** | 2,294 ms | **2.05x** | [Limited checks](models/README.md#quality-status) | [Card](models/whisper-v3-turbo/BENCHMARKS.md) |
 | | Warm | **1,114–1,123 ms** | 1,169 ms | 1.04x | | |
+| Cohere Transcribe 2 Nano | 10 s of speech | **84 ms** | 208 ms | **2.48x** | [Pass](models/cohere-transcribe-2-nano/QUALITY.md) | [Card](models/cohere-transcribe-2-nano/BENCHMARKS.md) |
+| | 85 s of speech | **342 ms** | 675 ms | **1.97x** | | |
+| | 300 s of speech | **1.08 s** | 2.30 s | **2.13x** | | |
 | Qwen3-ASR 1.7B | 11 s of speech | 870 ms | N/A | — | [Pass](models/qwen3-asr/QUALITY.md) | [Card](models/qwen3-asr/BENCHMARKS.md) |
 | Qwen3-TTS 12Hz 1.7B | 5.9 s of speech | 2.7 s (RTF 0.45) | N/A | — | [Pass](models/qwen3-tts/QUALITY.md) | [Card](models/qwen3-tts/BENCHMARKS.md) |
 

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
 #include <filesystem>
 #include <memory>
 
@@ -25,7 +24,7 @@ constexpr const char* kLanguages[] = {"ar", "de", "el", "en", "es", "fr", "it",
 
 class CohereAsrNpu final : public AsrPipeline {
 public:
-  bool Open(const std::string& dir, std::string* error) {
+  bool Open(const std::string& dir, bool reference, std::string* error) {
     const std::filesystem::path root(dir);
     core::npu::CohereAsrFile file;
     if (!tokenizer_.Open((root / "tokenizer.json").string(), error) ||
@@ -38,10 +37,6 @@ public:
         *error = std::string("tokenizer.json has no ") + token;
         return false;
       }
-    // The same graph in fp32 on the host: the reference of the quality tests.
-    const char* where = std::getenv("MBUFO_COHERE_ASR_BACKEND");
-    const bool reference =
-        where != nullptr && std::string_view(where) == "reference";
     std::shared_ptr<core::npu::NpuQuantGemmEngine> engine;
     if (!reference) {
       engine = core::npu::graph::SharedQuantEngine(error);
@@ -175,9 +170,10 @@ private:
 }  // namespace
 
 AsrServiceOptions::Runner MakeCohereAsrNpuRunner(const std::string& model_dir,
+                                                 bool reference,
                                                  std::string* error) {
   auto engine = std::make_shared<CohereAsrNpu>();
-  if (!engine->Open(model_dir, error))
+  if (!engine->Open(model_dir, reference, error))
     return {};
   return AsrPipeline::AsRunner(std::move(engine), error);
 }

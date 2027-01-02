@@ -695,10 +695,6 @@ std::string WhisperModelPath() {
 }
 
 std::string CohereAsrModelDir() {
-  if (const char* e = std::getenv("MBUFO_COHERE_ASR_MODEL");
-      e != nullptr && *e != '\0') {
-    return e;
-  }
   return (std::filesystem::path(ResolveModelsRoot()) /
           "cohere-transcribe-2.0-nano")
       .string();

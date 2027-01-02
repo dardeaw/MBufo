@@ -1261,6 +1261,10 @@ int RunServe(std::span<const char* const> args) {
                      "Model", &model);
     parser.AddOption("", "--served-model-name", "NAME", "Public model ID",
                      "Model", &name);
+    std::string backend = "npu";
+    parser.AddOption("", "--backend", "npu|cpu",
+                     "cpu = fp32 on the host, slow, for quality checks",
+                     "Model", &backend);
     add_server_options(parser, false);
     if (!parser.Parse(sub_args, &parse_err)) {
       std::cerr << "Error: " << parse_err << '\n';
@@ -1272,9 +1276,14 @@ int RunServe(std::span<const char* const> args) {
       std::cerr << "Error: --model <DIR> is required for cohere-asr server\n";
       return 2;
     }
+    if (backend != "npu" && backend != "cpu") {
+      std::cerr << "Error: --backend must be npu or cpu\n";
+      return 2;
+    }
     ModelLoadLog load_log("cohere-asr", model);
     std::string open_error;
-    auto runner = server::MakeCohereAsrNpuRunner(model.string(), &open_error);
+    auto runner = server::MakeCohereAsrNpuRunner(model.string(),
+                                                 backend == "cpu", &open_error);
     if (!runner) {
       std::cerr << "Error loading Cohere Transcribe: " << open_error << '\n';
       return 1;
@@ -1286,7 +1295,7 @@ int RunServe(std::span<const char* const> args) {
         .model_id = name,
         .runner = std::move(runner),
     });
-    load_log.Complete("model=" + name + " device=npu");
+    load_log.Complete("model=" + name + " device=" + backend);
 #endif
   } else if (subcommand == "video") {
     std::filesystem::path video_model;
