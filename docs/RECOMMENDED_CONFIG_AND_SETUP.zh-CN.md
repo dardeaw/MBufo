@@ -95,6 +95,22 @@ Windows 上请明确钉住 config 路径（如 `$env:MBUFO_CONFIG_FILE = "$env:A
 MCP 的 Windows 作法（第 3 節）：用 `py -m venv .venv` 建桥接 venv，以 `.\.venv\Scripts\python -m pip install -r requirements.txt` 安装，并用 `.\.venv\Scripts\python run_server.py --http --host 127.0.0.1 --port 8742` 执行（或 stdio 模式，client 的 MCP 配置填同一个 `.venv\Scripts\python.exe` 路徑）。
 
 ---
+
+### Fusion 模式（GPU + NPU，实验功能）
+
+Fusion 让 GPU 与 NPU 合跑同一个模型，目前只支持 Windows。在 `/admin` 加载窗口选择 **GPU + NPU (Fusion)**（有支持的模型才会出现），或启动时加 `--device fusion`。需要：
+
+1. NPU 驱动正常（见第 0 节）。
+2. 同时启用 GPU 与 NPU 后端的版本，编译时需有 XRT SDK（`-DMBUFO_XRT_DIR=...`；不能用 MinGW）。
+3. NPU 执行文件 `flm_i8_bf16.xclbin` 与 `flm_i8_bf16_*.bin`，MBufo 不附带。放进名为 `fusion_i8_bf16` 的文件夹，再把 `MBUFO_NPU_KERNELS_DIR` 指到它的上一层：
+
+```powershell
+# 写入用户环境变量（重启仍有效），再开一个新终端。
+[Environment]::SetEnvironmentVariable("MBUFO_NPU_KERNELS_DIR", "C:\mbufo\npu-kernels", "User")
+```
+
+缺少任何一项时，加载会失败并指出缺什么，不会改成只用 GPU 运行。
+
 ---
 
 

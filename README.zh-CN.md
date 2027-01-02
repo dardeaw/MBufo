@@ -27,7 +27,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整实测；UD-Q4_K_XL 常规解码同为 38 to
 - **低精度量化**：支持 K 系列、IQ4、MXFP4 与 ROCmFP4，横跨 GPU 与 NPU 后端。
 - **多模型 MCP Server**：单一端点开放对话、视觉、OCR、ASR、TTS、决策、向量嵌入、重排与生图模型（[启动与 MCP 配置指南](docs/RECOMMENDED_CONFIG_AND_SETUP.zh-CN.md)）。
 - **跨芯片与双平台**：原生支持 Linux 与 Windows（`mbufo-tray`），涵盖 Strix Halo、Gorgon Halo、Strix Point 与 Kraken Point / Krackan 及 NPU + CPU 异构计算（[基准测试](docs/BENCHMARKS.md)）。
-- **Fusion（实验功能）**：GPU 与 NPU 合跑同一个模型（`--device fusion`），让 Strix Point、Kraken Point 等小型 APU 也能运行本地智能体。支持模型逐步增加；不附 NPU kernel 文件。
+- **Fusion（实验功能）**：GPU 与 NPU 合跑同一个模型（`--device fusion`），让 Strix Point、Kraken Point 等小型 APU 也能运行本地智能体。支持模型逐步增加。
 
 **目录：** [支持模型](#1-支持模型) · [高并发架构](#2-效能與高并发架构) · [低精度与内存](#3-低精度计算与成本优化) · [启动与 MCP](#5-启动admin-与-mcp-指南) · [性能基准](#性能基准gfx1151-strix-halo) · [构建](#从源码构建) · [文档索引](#文档索引) · [限制](#兼容性与限制)
 
