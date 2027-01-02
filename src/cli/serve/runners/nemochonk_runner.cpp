@@ -2,6 +2,7 @@
 // engine sessions with serial one-token decode. No prefix snapshots, MTP,
 // vision or tool-call parsing yet (see docs/models/mistral-5-nano/README.md).
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <iostream>
