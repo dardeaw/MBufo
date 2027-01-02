@@ -20,7 +20,6 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 
 **Key features**
 
-- **Fusion (GPU + NPU in one model, experimental)**: with `--device fusion`, the NPU computes MoE experts while the GPU computes attention, so both work on the same prompt. The goal is to make local agents practical on smaller APUs such as Strix Point and Kraken Point, where the GPU alone reads long prompts slowly. Supported models are being added step by step. Needs XRT and NPU kernel files that MBufo does not distribute.
 - **Multiple models, one port**: serve GPU and NPU models side by side with hot-swap from `/admin` ([Model Catalog](docs/MODEL_CATALOG.md)).
 - **High concurrency & fair scheduling**: 16+ concurrent streams up to 256K context using mixed-batch, anti-starvation scheduling.
 - **Speculative decoding**: MTP, DFlash2, and DSpark drafting for faster single- and multi-stream decode.
@@ -28,6 +27,7 @@ Mistral 5 Nano: MXFP4_MOE was measured end to end; UD-Q4_K_XL decodes at the sam
 - **Low-precision quantization**: K-quants, IQ4, MXFP4, and ROCmFP4 across GPU and NPU backends.
 - **Multi-model MCP Server**: expose chat, vision, OCR, ASR, TTS, decision, embedding, reranking, and image-gen models from one endpoint ([Setup & MCP](docs/RECOMMENDED_CONFIG_AND_SETUP.md)).
 - **Cross-chip & dual-OS**: native Linux and Windows (`mbufo-tray`) support across Strix Halo, Gorgon Halo, Strix Point, and Kraken Point / Krackan with NPU + CPU heterogeneous execution ([Benchmarks](docs/BENCHMARKS.md)).
+- **Fusion (experimental)**: GPU and NPU run one model together (`--device fusion`), to bring local agents to smaller APUs such as Strix Point and Kraken Point. More models are being added; NPU kernel files are not included.
 
 **Contents:** [Models](#1-supported-models) · [Concurrency](#2-performance--high-concurrency-architecture) · [Compute & Memory](#3-low-precision-compute--memory-optimization) · [Setup & MCP](#5-setup-admin--mcp-guides) · [Benchmarks](#benchmarks-gfx1151-strix-halo) · [Build](#build-from-source) · [Docs](#documentation-index) · [Limits](#compatibility--limits)
 
