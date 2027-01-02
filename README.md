@@ -10,7 +10,7 @@ MBufo's flagship models are **Qwen4-35B-A3B**, **Qwen3.8 Flash-Next** and **Mist
 
 | Model | Prefill | Decode | Notes |
 | --- | --- | --- | --- |
-| **Qwen4-35B-A3B** Q4_K_XL | 2,899 tok/s (2K) / 2,777 (128K) | 87 tok/s prose, MTP/DFlash2 speculative | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
+| **Qwen4-35B-A3B** Q4_K_M | 2,940 tok/s (2K) / 2,741 (128K) | 83 tok/s prose, MTP/DFlash2 speculative | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
 | **Qwen3.8 Flash-Next** (125B-A6B) ROCmFP4 | 1,733 tok/s (2K) / 1,585 (128K) | 54 tok/s prose, 78 repetitive (MTP) | Single-stream table in [§2](#2-performance--high-concurrency-architecture). |
 | **Hy4.1-Flash / Hy4-Flash** (220B-A12B) Q4_K_M | 886 / 873 (2K), 950 / 961 (8K), 842 / 835 (128K), 762 / 753 (250K) tok/s | 21–57 / 19–52 tok/s (DFly2-B6); 8 clients: **64.2** / 59.7 output (**115.2** / 106.6 incl. prompt) | LatentMoE + Sparse MLA + SWA + Engram N-gram streamed from SSD; no llama.cpp reference. [Hy4.1-Flash card](docs/models/hy4.1-flash/README.md) ([benchmarks](docs/models/hy4.1-flash/BENCHMARKS.md)), [Hy4-Flash card](docs/models/hy4-flash/README.md) ([benchmarks](docs/models/hy4-flash/BENCHMARKS.md)). |
 | **Mistral 5 Nano** (95B-A7B) MXFP4_MOE / UD-Q4_K_XL | 1,894 (2K) / 2,189 (32K) / 2,048 (128K) tok/s | **75.9 JSON / 78.4 code / 69.5 repetitive (temp 0, MTP)**; 64 after a 128K prompt; plain 38 tok/s; 8 clients: 149 tok/s aggregate | Preview. Mixed-batch decode, layered prefill, Mistral tool calls; no llama.cpp reference exists for this architecture. [Model card](docs/models/mistral-5-nano/README.md), [benchmarks](docs/models/mistral-5-nano/BENCHMARKS.md). |
