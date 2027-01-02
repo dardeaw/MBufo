@@ -2998,9 +2998,18 @@ __global__ __launch_bounds__(256) void AttentionSplitKernel(
 #pragma unroll
     for (int r = row_k; r < kAttnSplitTile; r += 8) {
       if (r < u_count) {
-        __half k8[8];
-        LoadKvElems<KB>(kc, key_s[r], col_d, k8);
-        __builtin_memcpy(&ks[r][col_d], k8, sizeof(k8));
+        // Whole 16-byte stores: both sides are aligned to them.
+        uint4 k8;
+        if constexpr (KB == 0) {
+          k8 = *reinterpret_cast<const uint4*>(
+              static_cast<const __half*>(kc) +
+              static_cast<std::size_t>(key_s[r]) * kHeadDim + col_d);
+        } else {
+          __half elems[8];
+          LoadKvElems<KB>(kc, key_s[r], col_d, elems);
+          __builtin_memcpy(&k8, elems, sizeof(k8));
+        }
+        *reinterpret_cast<uint4*>(&ks[r][col_d]) = k8;
       }
     }
     __syncthreads();
