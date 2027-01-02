@@ -21,7 +21,6 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 
 **核心特點**
 
-- **Fusion（GPU + NPU 合跑同一個模型，實驗功能）**：加上 `--device fusion`，NPU 算 MoE 專家層，GPU 同時算注意力，兩邊一起讀同一份提示。目標是讓 Strix Point、Kraken Point 這類小型 APU 也能跑本地代理：只靠 GPU 時，讀長提示太慢。支援的模型會逐步增加。需要 XRT 與 NPU kernel 檔，MBufo 不附帶。
 - **多模型單端口**：GPU 與 NPU 模型並行服務，可於 `/admin` 動態熱載入與卸載（[模型總清單](docs/MODEL_CATALOG.zh-Hant.md)）。
 - **高併發與公平排程**：支援 16 路以上併發、每路最長 256K 上下文，採混合批次與防飢餓排程。
 - **投機解碼**：支援 MTP、DFlash2 與 DSpark 草稿加速單流與多流解碼。
@@ -29,6 +28,7 @@ Mistral 5 Nano：MXFP4_MOE 已完整實測；UD-Q4_K_XL 一般解碼同為 38 to
 - **低精度量化**：支援 K 系列、IQ4、MXFP4 與 ROCmFP4，橫跨 GPU 與 NPU 後端。
 - **多模型 MCP Server**：單一端點開放對話、視覺、OCR、ASR、TTS、決策、向量嵌入、重排與生圖模型（[啟動與 MCP 設定指南](docs/RECOMMENDED_CONFIG_AND_SETUP.zh-Hant.md)）。
 - **跨晶片與雙平台**：原生支援 Linux 與 Windows（`mbufo-tray`），涵蓋 Strix Halo、Gorgon Halo、Strix Point 與 Kraken Point / Krackan 及 NPU + CPU 異構運算（[基準測試](docs/BENCHMARKS.md)）。
+- **Fusion（實驗功能）**：GPU 與 NPU 合跑同一個模型（`--device fusion`），讓 Strix Point、Kraken Point 等小型 APU 也能跑本地代理。支援模型逐步增加；不附 NPU kernel 檔。
 
 **目錄：** [支援模型](#1-支援模型) · [高併發架構](#2-效能與高併發架構) · [低精度與記憶體](#3-低精度計算與成本優化) · [啟動與 MCP](#5-啟動admin-與-mcp-指南) · [效能基準](#效能基準gfx1151-strix-halo) · [建置](#從原始碼建置) · [文件索引](#文件索引) · [限制](#相容性與限制)
 
