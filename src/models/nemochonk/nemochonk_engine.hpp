@@ -137,10 +137,26 @@ private:
   std::vector<unsigned char> data_;
 };
 
+/// Host copy of what a session at `position` holds besides its K/V/indexer
+/// rows: every GDP block's state and conv window, the logits and, with an MTP
+/// head, h_last. Taken inside a longer prompt pass (Engine::PrefillCapture),
+/// it makes a snapshot of that position possible after the pass.
+struct PassFrontier {
+  std::size_t position{0};
+  std::unique_ptr<unsigned char[]> data;
+};
+
 class Session {
 public:
   /// Host bytes SaveSnapshot needs at the current position.
   [[nodiscard]] std::size_t SnapshotBytes() const;
+  /// Host bytes of a snapshot at `position`, as a pass ending there leaves it.
+  [[nodiscard]] std::size_t SnapshotBytesAt(std::size_t position) const;
+  /// The snapshot a pass ending at `frontier.position` would have left. The
+  /// session must have run past that position and not been cut back below it.
+  /// Synchronous; the engine stream must be idle.
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshotAt(
+      const PassFrontier& frontier, hip::PinnedCopier& copier) const;
   /// Copies the state out (synchronous). The engine stream must be idle.
   [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(
       hip::PinnedCopier& copier) const;
@@ -210,6 +226,12 @@ public:
 private:
   friend class Engine;
   friend class SessionStateAccess;  // the cache's row/state copies
+  [[nodiscard]] std::size_t SnapshotBytes(std::size_t rows,
+                                          std::size_t mtp_rows) const;
+  /// `frontier` null: the private state is the session's current one.
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(
+      std::size_t position, std::size_t mtp_rows, const PassFrontier* frontier,
+      hip::PinnedCopier& copier) const;
   /// Backs K/V/indexer rows [first, end) before they are written.
   void BackRows(std::size_t first, std::size_t end);
   /// Same for the MTP head's rows.
@@ -355,6 +377,12 @@ public:
                       bool logits, std::span<const std::size_t> boundaries,
                       const PrefillCheckpointConsumer& consume,
                       const PrefillYield* yield = nullptr);
+  /// PrefillThrough that returns each boundary's private state in host memory,
+  /// where later passes cannot overwrite it.
+  [[nodiscard]] std::vector<PassFrontier> PrefillCapture(
+      Session& s, std::span<const std::int32_t> tokens, bool logits,
+      std::span<const std::size_t> boundaries, hip::PinnedCopier& copier,
+      const PrefillYield* yield = nullptr);
   /// The index of trunk block `block` among the GDP blocks (-1 for MQA).
   [[nodiscard]] int gdp_ordinal(std::size_t block) const {
     return gdp_ordinal_.at(block);
