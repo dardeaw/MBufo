@@ -694,6 +694,16 @@ std::string WhisperModelPath() {
       .string();
 }
 
+std::string CohereAsrModelDir() {
+  if (const char* e = std::getenv("MBUFO_COHERE_ASR_MODEL");
+      e != nullptr && *e != '\0') {
+    return e;
+  }
+  return (std::filesystem::path(ResolveModelsRoot()) /
+          "cohere-transcribe-2.0-nano")
+      .string();
+}
+
 std::string ResolveRepoDir() {
   if (const char* e = std::getenv("MBUFO_REPO_DIR");
       e != nullptr && *e != '\0') {
@@ -880,6 +890,10 @@ bool BuildArgv(const SidecarLaunchSpec& spec, std::vector<std::string>* out,
               "--served-model-name", "whisper-v3-turbo", "--port", port};
       break;
     }
+    case SidecarLaunchSpec::Kind::kNpuCohereAsr:
+      *out = {SelfExePath(),       "serve",  "cohere-asr", "-m",
+              CohereAsrModelDir(), "--port", port};
+      break;
     case SidecarLaunchSpec::Kind::kPyImageSidecar: {
       const std::filesystem::path script =
           std::filesystem::path(ResolveRepoDir()) /
@@ -975,6 +989,11 @@ const std::vector<SidecarLaunchSpec>& KnownSidecars() noexcept {
        "asr", "AUDIO", 8764, "http://127.0.0.1:8764", "/health",
        "/v1/audio/transcriptions", 2500, SidecarLaunchSpec::Kind::kNpuWhisper,
        "", ""},
+      {"cohere-transcribe-2-nano-npu",
+       "Cohere Transcribe 2 Nano (XDNA2 NPU, in-process)", "npu", "asr",
+       "AUDIO", 8763, "http://127.0.0.1:8763", "/health",
+       "/v1/audio/transcriptions", 1500, SidecarLaunchSpec::Kind::kNpuCohereAsr,
+       "", ""},
       // In-process XDNA2 NPU variants (safetensors -> NPU-only; GPU sidecars
       // removed).
       {"qwen3-asr-1.7b-npu", "Qwen3-ASR-1.7B (XDNA2 NPU, in-process)", "npu",
@@ -1018,6 +1037,7 @@ SidecarWarmupRequest WarmupRequestFor(const SidecarLaunchSpec& spec) {
       break;
     case Kind::kGufoAsr:
     case Kind::kNpuAsr:
+    case Kind::kNpuCohereAsr:
     case Kind::kNpuWhisper: {
       const std::string boundary = "----mbufoWarmup7MA4YWxkTrZu0gW";
       r.content_type = "multipart/form-data; boundary=" + boundary;
@@ -1062,7 +1082,8 @@ std::string LowerAscii(std::string_view v) {
   return o;
 }
 bool SameFamily(const std::string& model, const std::string& spec_id) {
-  for (const char* key : {"flux", "z-image", "zimage", "whisper", "qwen3-asr", "qwen3-tts"}) {
+  for (const char* key : {"flux", "z-image", "zimage", "whisper",
+                          "cohere-transcribe", "qwen3-asr", "qwen3-tts"}) {
     std::string k = key;
     std::string alt = k == "zimage" ? "z-image" : k;
     if (model.find(k) != std::string::npos &&
@@ -1105,7 +1126,8 @@ std::string ResolveRunningSidecarBase(std::string_view task, std::string_view re
   }
   if (family != nullptr) return family->base_url;
   if (want.empty()) return first != nullptr ? first->base_url : std::string{};
-  for (const char* key : {"flux", "z-image", "zimage", "whisper", "qwen3-asr", "qwen3-tts"})
+  for (const char* key : {"flux", "z-image", "zimage", "whisper",
+                          "cohere-transcribe", "qwen3-asr", "qwen3-tts"})
     if (want.find(key) != std::string::npos) return {};
   return first != nullptr ? first->base_url : std::string{};
 }
@@ -1178,6 +1200,8 @@ bool SidecarModelAvailable(const SidecarLaunchSpec& spec) {
       return std::filesystem::is_directory(AsrModelDir(), ec);
     case SidecarLaunchSpec::Kind::kNpuWhisper:
       return std::filesystem::exists(WhisperModelPath(), ec);
+    case SidecarLaunchSpec::Kind::kNpuCohereAsr:
+      return std::filesystem::is_directory(CohereAsrModelDir(), ec);
     case SidecarLaunchSpec::Kind::kPyImageSidecar: {
       const std::filesystem::path script =
           std::filesystem::path(ResolveRepoDir()) /
@@ -1437,6 +1461,9 @@ bool SidecarManager::Start(const std::string& id, std::string* error,
         break;
       case SidecarLaunchSpec::Kind::kNpuWhisper:
         needles = {"serve", "whisper", "--port", std::to_string(spec->port)};
+        break;
+      case SidecarLaunchSpec::Kind::kNpuCohereAsr:
+        needles = {"serve", "cohere-asr", "--port", std::to_string(spec->port)};
         break;
       case SidecarLaunchSpec::Kind::kNpuImage:
         needles = {"serve", "image", "--port", std::to_string(spec->port)};

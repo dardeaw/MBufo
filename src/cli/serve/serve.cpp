@@ -36,6 +36,7 @@
 #include "src/cli/serve/admin_ops.hpp"
 #include "src/cli/serve/asr_service.hpp"
 #ifdef MBUFO_HAVE_D3_NPU
+#include "src/cli/serve/cohere_asr_runner.hpp"
 #include "src/cli/serve/whisper_runner.hpp"
 #endif
 #include "src/cli/serve/http_server.hpp"
@@ -966,7 +967,7 @@ int RunServe(std::span<const char* const> args) {
     }
     if (arg == "llm" || arg == "video" || (arg == "tts" || arg == "asr") ||
         arg == "image" || arg == "d3" || arg == "whisper" ||
-        arg == "audio-generation") {
+        arg == "cohere-asr" || arg == "audio-generation") {
       subcommand = arg;
       sub_args.erase(sub_args.begin() + static_cast<std::ptrdiff_t>(i));
     } else if (arg == "--help" || arg == "-h" || arg == "help") {
@@ -974,7 +975,7 @@ int RunServe(std::span<const char* const> args) {
           arg == "help" && i + 1 < args.size() ? args[i + 1] : "";
       if (!topic.empty() && topic != "llm" && topic != "video" &&
           topic != "tts" && topic != "asr" && topic != "image" &&
-          topic != "d3" && topic != "whisper" &&
+          topic != "d3" && topic != "whisper" && topic != "cohere-asr" &&
           topic != "audio-generation") {
         std::cerr << "Error: unknown serve command '" << topic << "'\n";
         return 2;
@@ -1024,11 +1025,12 @@ int RunServe(std::span<const char* const> args) {
     // and the `queue_budget` line is emitted now so an absolute threshold
     // (`--log-level=error`) suppresses this INFO startup diagnostic with the
     // rest of the boot sequence instead of leaking it before SetLevel ran.
-    const auto profile = subcommand == "llm" ? diagnostics::QueueProfile::kText
-                         : (subcommand == "tts" || subcommand == "asr" ||
-                            subcommand == "whisper")
-                             ? diagnostics::QueueProfile::kAudio
-                             : diagnostics::QueueProfile::kUnmeasured;
+    const auto profile =
+        subcommand == "llm" ? diagnostics::QueueProfile::kText
+        : (subcommand == "tts" || subcommand == "asr" ||
+           subcommand == "whisper" || subcommand == "cohere-asr")
+            ? diagnostics::QueueProfile::kAudio
+            : diagnostics::QueueProfile::kUnmeasured;
     const auto plan =
         diagnostics::PlanQueues(profile, diagnostics::QueryQueueCensus(),
                                 std::getenv("GPU_MAX_HW_QUEUES"));
@@ -1238,6 +1240,43 @@ int RunServe(std::span<const char* const> args) {
     auto runner = server::MakeWhisperNpuRunner(model.string(), &werr);
     if (!runner) {
       std::cerr << "Error loading Whisper: " << werr << '\n';
+      return 1;
+    }
+    asr = std::make_shared<server::AsrService>(server::AsrServiceOptions{
+        .model_root = model,
+        .native_context_tokens = 0,
+        .validate_model = false,
+        .model_id = name,
+        .runner = std::move(runner),
+    });
+    load_log.Complete("model=" + name + " device=npu");
+  } else if (subcommand == "cohere-asr") {
+    std::filesystem::path model;
+    std::string name = "cohere-transcribe-2.0-nano";
+    ArgParser parser("mbufo serve cohere-asr",
+                     "Serve Cohere Transcribe 2 Nano on the NPU "
+                     "(/v1/audio/transcriptions).");
+    parser.AddOption("-m", "--model", "DIR",
+                     "Directory of model.safetensors and tokenizer.json",
+                     "Model", &model);
+    parser.AddOption("", "--served-model-name", "NAME", "Public model ID",
+                     "Model", &name);
+    add_server_options(parser, false);
+    if (!parser.Parse(sub_args, &parse_err)) {
+      std::cerr << "Error: " << parse_err << '\n';
+      return 2;
+    }
+    if (!prepare_server_options())
+      return 2;
+    if (model.empty()) {
+      std::cerr << "Error: --model <DIR> is required for cohere-asr server\n";
+      return 2;
+    }
+    ModelLoadLog load_log("cohere-asr", model);
+    std::string open_error;
+    auto runner = server::MakeCohereAsrNpuRunner(model.string(), &open_error);
+    if (!runner) {
+      std::cerr << "Error loading Cohere Transcribe: " << open_error << '\n';
       return 1;
     }
     asr = std::make_shared<server::AsrService>(server::AsrServiceOptions{

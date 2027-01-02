@@ -86,6 +86,64 @@ __attribute__((target("avx512f"))) inline void SnakeRowAvx(const float* p, const
 }
 #endif
 
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+/// u * sigmoid(g) over the leading n (a multiple of 16) floats.
+__attribute__((target("avx512f"))) inline void SigmoidGateAvx(const float* u,
+                                                              const float* g,
+                                                              float* out,
+                                                              std::size_t n) {
+  const __m512 one = _mm512_set1_ps(1.0F);
+  for (std::size_t i = 0; i < n; i += 16) {
+    const __m512 e =
+        Exp512(_mm512_sub_ps(_mm512_setzero_ps(), _mm512_loadu_ps(g + i)));
+    _mm512_storeu_ps(
+        out + i, _mm512_div_ps(_mm512_loadu_ps(u + i), _mm512_add_ps(one, e)));
+  }
+}
+
+__attribute__((target("avx512f,fma"))) inline void AddProductAvx(
+    const float* a, const float* b, float* y, std::size_t n) {
+  for (std::size_t i = 0; i < n; i += 16)
+    _mm512_storeu_ps(
+        y + i, _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i),
+                               _mm512_loadu_ps(y + i)));
+}
+#endif
+
+/// out = u * sigmoid(g); out may alias either input.
+inline void GluRow(const float* u, const float* g, float* out, std::size_t n) {
+  std::size_t i = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool avx512 = __builtin_cpu_supports("avx512f");
+  if (avx512) {
+    i = n / 16 * 16;
+    SigmoidGateAvx(u, g, out, i);
+  }
+#endif
+  for (; i < n; ++i)
+    out[i] = u[i] / (1.0F + std::exp(-g[i]));
+}
+
+/// out = x * sigmoid(x); out may alias x.
+inline void SiluRow(const float* x, float* out, std::size_t n) {
+  GluRow(x, x, out, n);
+}
+
+/// y += a * b, element by element.
+inline void AddProductRow(const float* a, const float* b, float* y,
+                          std::size_t n) {
+  std::size_t i = 0;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+  static const bool avx512 = __builtin_cpu_supports("avx512f");
+  if (avx512) {
+    i = n / 16 * 16;
+    AddProductAvx(a, b, y, i);
+  }
+#endif
+  for (; i < n; ++i)
+    y[i] += a[i] * b[i];
+}
+
 /// out[i] = gelu(gate[i]) * up[i]; tanh approximation (Gemma) or exact erf. out
 /// may alias gate or up. GELU on n floats, tanh form or exact erf; out may
 /// alias in.

@@ -80,10 +80,13 @@ enum class OpKind : std::uint8_t {
   kGelu,       ///< out = gelu(in)  (exact erf)
   kSwiGlu,     ///< out = silu(in) * in2
   kGeGlu,      ///< out = gelu_tanh(in) * in2
-  kResidual,   ///< out = (in + in2) * scale
-  kPool,       ///< out[texts, cols] = cls | mean | last row of each text
-  kL2Norm,     ///< out = in / ||in||  (per row)
-  kRowDot,     ///< out[rows, k] = dot(in[row], W.row(ids[j]))  (lm-head probe)
+  kGlu,        ///< out = a * sigmoid(b), a and b the halves of in's columns
+  kDepthwiseSilu,  ///< out = silu(conv(in) + b), one filter w[taps, cols] per
+                   ///< column over the rows, centred, zero padding
+  kResidual,       ///< out = (in + in2) * scale
+  kPool,           ///< out[texts, cols] = cls | mean | last row of each text
+  kL2Norm,         ///< out = in / ||in||  (per row)
+  kRowDot,  ///< out[rows, k] = dot(in[row], W.row(ids[j]))  (lm-head probe)
 };
 
 enum class PoolMode : std::uint8_t { kCls, kMean, kLast };
@@ -231,6 +234,12 @@ public:
                              std::shared_ptr<NpuQuantGemmEngine> engine,
                              LinearBackend backend, std::string* error);
 
+  /// A second executor of the same graph for another thread: it has buffers of
+  /// its own and shares the packed weights of `other`, so one can use the host
+  /// while the other waits for the NPU. Not for kNpuDevice.
+  [[nodiscard]] bool PrepareLane(const GraphExecutor& other,
+                                 std::string* error);
+
   /// Runs the graph for token `ids`. Writes the output buffer row-major to
   /// `out` (rows*cols floats; rows==1 for the pooled outputs).
   [[nodiscard]] bool Run(std::span<const std::uint32_t> ids,
@@ -249,11 +258,15 @@ public:
 
   /// Like Run, for graphs that start from a dense activation instead of token
   /// ids (ASR audio tower): `x` ([rows, cols] row-major) is bound to the buffer
-  /// `input_name` before the ops run. The graph must not contain kEmbed/kRowDot.
+  /// `input_name` before the ops run. The graph must not contain
+  /// kEmbed/kRowDot. `lengths` splits the rows into independent texts, as
+  /// RunBatch does; their sum is `rows`, and no op may change the number of
+  /// rows then.
   [[nodiscard]] bool RunFrom(const std::string& input_name, const float* x,
                              std::size_t rows, std::size_t cols,
                              std::vector<float>* out, RunStats* stats,
-                             std::string* error);
+                             std::string* error,
+                             std::span<const std::size_t> lengths = {});
 
   /// Resident BOs (default) keep every packed weight on the device: fastest,
   /// but a large model (EmbeddingGemma 2) exhausts the NPU buffer-object pool.
@@ -310,14 +323,25 @@ private:
   const WeightStore* weights_{nullptr};
   std::shared_ptr<NpuQuantGemmEngine> engine_;
   LinearBackend backend_{LinearBackend::kNpuQ8};
-  std::unordered_map<std::string, QuantWeightMatrix> packed_;
-  std::unordered_map<std::string, std::vector<float>> hostw_;  // kHostF32 only
-  std::unordered_map<std::string, std::vector<float>> bias_;   // resolved f32
-  std::unordered_map<std::string, std::vector<float>>
-      small_;  // norm scales etc.
+  /// What Prepare makes of the weights; read-only afterwards.
+  struct Held {
+    std::unordered_map<std::string, QuantWeightMatrix> packed;
+    std::unordered_map<std::string, std::vector<float>> hostw;  // kHostF32 only
+    std::unordered_map<std::string, std::vector<float>> bias;   // resolved f32
+    std::unordered_map<std::string, std::vector<float>>
+        small;  // norm scales etc.
+  };
+  std::shared_ptr<Held> held_ = std::make_shared<Held>();
   std::unordered_map<std::string, Buf> bufs_;
   std::vector<std::vector<float>> spare_;
   std::vector<std::size_t> fused_;  // per op: Linears run by it, 0 = done
+  /// Row-local ops (SwiGLU, GLU, residual, RMSNorm) right behind the Linears of
+  /// op i run on each row as it leaves the NPU: tail_[i] of them, and
+  /// in_tail_ marks the ones done that way.
+  void PlanTails();
+  bool RunWithTail(std::size_t index, RunStats* st, std::string* error);
+  std::vector<std::size_t> tail_;
+  std::vector<bool> in_tail_;
   std::vector<Segment> segs_;       // the run's texts; the prefix comes first
   std::size_t skip_texts_{0};       // leading segments without an output row
   std::vector<std::uint32_t> prefix_ids_;        // what prefix_kv_ holds

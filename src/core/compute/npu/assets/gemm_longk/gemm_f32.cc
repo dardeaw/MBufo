@@ -80,4 +80,56 @@ void gemm_f32_finish(const float* __restrict acc, bfloat16* __restrict out) {
   }
 }
 
+/// For e41_gemm_wide_export.py: block `m` of an accumulator that holds several
+/// row blocks, and A already in bfp16ebs8, so it takes half the stream and no
+/// conversion here. Both operands come as pairs, A [M/16][K/8][2] and B^T
+/// [N/16][K/8][2] of 8 x 8 blocks: the core has two load FIFOs, one for each.
+void gemm_f32_zero_at(float* __restrict acc, int m) {
+  gemm_f32_zero(acc + m * int(kRows * kCols * kBlock));
+}
+void gemm_f32_step_bfp_at(const bfp16ebs8* __restrict a,
+                          const bfp16ebs8* __restrict b, float* __restrict acc,
+                          int m) {
+  float* __restrict c1 = acc + m * int(kRows * kCols * kBlock);
+  unsigned i = 0, j = 0;
+  for (unsigned tile = 0; tile < kRows * kCols / 4; ++tile) {
+    float* __restrict c2 = c1 + kCols * kBlock;
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> as(a);
+    aie::block_vector_input_buffer_stream<bfp16ebs8, 64> bs(b);
+    as.seek(i * kInner);
+    bs.seek(j * kInner);
+    aie::accum<accfloat, kBlock> c00(aie::load_v<kBlock>(c1));
+    aie::accum<accfloat, kBlock> c01(aie::load_v<kBlock>(c1 + kBlock));
+    aie::accum<accfloat, kBlock> c10(aie::load_v<kBlock>(c2));
+    aie::accum<accfloat, kBlock> c11(aie::load_v<kBlock>(c2 + kBlock));
+    // Unrolled, the loads and stores of C overlap with the products: 67 cycles
+    // for 32 products, against about 124 with the loop.
+#pragma clang loop unroll(full)
+    for (unsigned k = 0; k < kInner; ++k) {
+      const auto v0 = as.pop();
+      const auto v1 = as.pop();
+      const auto w0 = bs.pop();
+      const auto w1 = bs.pop();
+      c00 = mac_8x8_8x8T(v0, w0, c00);
+      c01 = mac_8x8_8x8T(v0, w1, c01);
+      c10 = mac_8x8_8x8T(v1, w0, c10);
+      c11 = mac_8x8_8x8T(v1, w1, c11);
+    }
+    aie::store_v(c1, c00.template to_vector<float>());
+    aie::store_v(c1 + kBlock, c01.template to_vector<float>());
+    aie::store_v(c2, c10.template to_vector<float>());
+    aie::store_v(c2 + kBlock, c11.template to_vector<float>());
+
+    j += 2;
+    const bool wrap = j == kCols;
+    j = wrap ? 0 : j;
+    i += wrap ? 2 : 0;
+    c1 += wrap ? (kCols + 2) * kBlock : 2 * kBlock;
+  }
+}
+void gemm_f32_finish_at(const float* __restrict acc, bfloat16* __restrict out,
+                        int m) {
+  gemm_f32_finish(acc + m * int(kRows * kCols * kBlock), out);
+}
+
 }  // extern "C"
