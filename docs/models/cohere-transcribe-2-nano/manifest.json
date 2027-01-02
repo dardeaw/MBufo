@@ -1,0 +1,8 @@
+{
+  "engines": [
+    {
+      "id": "cohere-transcribe-2-nano",
+      "model": "cohere-transcribe-2.0-nano/model.safetensors"
+    }
+  ]
+}
