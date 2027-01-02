@@ -7,6 +7,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "src/core/compute/attention/blocked_kv_codec.hpp"
 #include "src/models/nemochonk/hip/nemochonk_kernels.hpp"
 
 namespace mbufo::models::nemochonk::hipk {
@@ -2891,9 +2892,50 @@ __global__ __launch_bounds__(256) void AttentionKernel(
 constexpr int kAttnSplitTile = 16;
 constexpr int kAttnSplitStride = kHeadDim + 2;  // m, l, acc[256]
 
+/// Elements [d, d + N) of row `key` of a K or V cache, N dividing 32 and d a
+/// multiple of N. BB is the cache's bytes per 32-element block: 34 (8-bit
+/// codes), 18 (packed 4-bit codes) or 0 for plain F16 rows. Blocked rows give
+/// the bits DequantizeKvRows writes; this model stores no rotated blocks.
+template <int BB, int N>
+__device__ inline void LoadKvElems(const void* __restrict__ cache, int key,
+                                   int d, __half (&out)[N]) {
+  if constexpr (BB == 0) {
+    __builtin_memcpy(
+        out,
+        static_cast<const __half*>(cache) +
+            static_cast<std::size_t>(key) * kHeadDim + d,
+        sizeof(out));
+  } else {
+    namespace blocked = mbufo::core::compute::blocked_kv;
+    const auto* block = static_cast<const std::uint8_t*>(cache) +
+                        static_cast<std::size_t>(key) * (kHeadDim / 32 * BB) +
+                        d / 32 * BB;
+    const float scale = blocked::LoadScaleF16(block + BB - 2);
+    const int e = d % 32;
+    if constexpr (BB == 34) {
+      std::uint8_t code[N];
+      __builtin_memcpy(code, block + e, N);
+#pragma unroll
+      for (int i = 0; i < N; ++i)
+        out[i] = __float2half(blocked::KvCodecQ8::Decode(code[i]) * scale);
+    } else {
+      static_assert(BB == 18);
+#pragma unroll
+      for (int i = 0; i < N; ++i) {
+        const std::uint32_t byte = block[(e + i) / 2];
+        out[i] = __float2half(
+            static_cast<float>(blocked::KvCodecQ4::DecodeNibble(
+                byte >> (4 * ((e + i) & 1)))) *
+            scale);
+      }
+    }
+  }
+}
+
+template <int KB, int VB>
 __global__ __launch_bounds__(256) void AttentionSplitKernel(
-    const float* __restrict__ q, int ldq, const __half* __restrict__ kc,
-    const __half* __restrict__ vc, int pos0,
+    const float* __restrict__ q, int ldq, const void* __restrict__ kc,
+    const void* __restrict__ vc, int pos0,
     const std::int32_t* __restrict__ sel,
     const std::int32_t* __restrict__ count, int sel_ld, int splits, int rows,
     float* __restrict__ part) {
@@ -2953,15 +2995,23 @@ __global__ __launch_bounds__(256) void AttentionSplitKernel(
       key_s[tid] = ids != nullptr ? ids[j] : j;
     }
     __syncthreads();
-    if (row_k < u_count)
-      *reinterpret_cast<uint4*>(&ks[row_k][col_d]) =
-          *reinterpret_cast<const uint4*>(
-              kc + static_cast<std::size_t>(key_s[row_k]) * kHeadDim + col_d);
-    if (row_k + 8 < u_count)
-      *reinterpret_cast<uint4*>(&ks[row_k + 8][col_d]) =
-          *reinterpret_cast<const uint4*>(
-              kc + static_cast<std::size_t>(key_s[row_k + 8]) * kHeadDim +
-              col_d);
+#pragma unroll
+    for (int r = row_k; r < kAttnSplitTile; r += 8) {
+      if (r < u_count) {
+        // Whole 16-byte stores: both sides are aligned to them.
+        uint4 k8;
+        if constexpr (KB == 0) {
+          k8 = *reinterpret_cast<const uint4*>(
+              static_cast<const __half*>(kc) +
+              static_cast<std::size_t>(key_s[r]) * kHeadDim + col_d);
+        } else {
+          __half elems[8];
+          LoadKvElems<KB>(kc, key_s[r], col_d, elems);
+          __builtin_memcpy(&k8, elems, sizeof(k8));
+        }
+        *reinterpret_cast<uint4*>(&ks[r][col_d]) = k8;
+      }
+    }
     __syncthreads();
 
     for (int u = 0; u < u_count; ++u) {
@@ -3006,8 +3056,9 @@ __global__ __launch_bounds__(256) void AttentionSplitKernel(
     for (int h = 0; h < kHeads; ++h)
       acc[h] *= corr_s[h];
     for (int u = 0; u < u_count; ++u) {
-      const float vf = __half2float(
-          vc[static_cast<std::size_t>(key_s[u]) * kHeadDim + tid]);
+      __half v1[1];
+      LoadKvElems<VB>(vc, key_s[u], tid, v1);
+      const float vf = __half2float(v1[0]);
 #pragma unroll
       for (int h = 0; h < kHeads; ++h)
         acc[h] = fmaf(scores[h][u], vf, acc[h]);
@@ -4217,25 +4268,46 @@ bool IndexerTopKFiltered(hipStream_t s, const float* q, const float* w,
   return h_ov == 0u;
 }
 
-void Attention(hipStream_t s, const float* q, int ldq, const __half* k_cache,
-               const __half* v_cache, int pos0, int rows,
-               const std::int32_t* sel, const std::int32_t* count, int sel_ld,
-               float* out, int ldo, float* scratch) {
+bool AttentionSplits(int pos0, int rows, const float* scratch) {
+  return scratch != nullptr && pos0 + rows >= 256 && rows <= 16;
+}
+
+void Attention(hipStream_t s, const float* q, int ldq, const void* k_cache,
+               const void* v_cache, int pos0, int rows, const std::int32_t* sel,
+               const std::int32_t* count, int sel_ld, float* out, int ldo,
+               float* scratch, int k_block_bytes, int v_block_bytes) {
   if (rows <= 0)
     return;
-  if (scratch != nullptr && pos0 + rows >= 256 && rows <= 16) {
+  if (AttentionSplits(pos0, rows, scratch)) {
     // Fixed split count independent of `rows` so AR (rows=1), verify
     // (rows=2..4) and batched lanes produce bit-identical logits.
     constexpr int splits = 32;
-    AttentionSplitKernel<<<dim3(splits, rows), 256, 0, s>>>(
-        q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, splits, rows,
-        scratch);
+    const auto split = [&]<int KB, int VB>() {
+      AttentionSplitKernel<KB, VB><<<dim3(splits, rows), 256, 0, s>>>(
+          q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, splits, rows,
+          scratch);
+    };
+    if (k_block_bytes == 0 && v_block_bytes == 0)
+      split.template operator()<0, 0>();
+    else if (k_block_bytes == 34 && v_block_bytes == 34)
+      split.template operator()<34, 34>();
+    else if (k_block_bytes == 34 && v_block_bytes == 18)
+      split.template operator()<34, 18>();
+    else if (k_block_bytes == 18 && v_block_bytes == 34)
+      split.template operator()<18, 34>();
+    else if (k_block_bytes == 18 && v_block_bytes == 18)
+      split.template operator()<18, 18>();
+    else
+      throw std::invalid_argument("nemochonk: unknown KV block layout");
     AttentionCombineKernel<<<dim3(kHeads, rows), 256, 0, s>>>(scratch, splits,
                                                               rows, out, ldo);
     return;
   }
+  if (k_block_bytes != 0 || v_block_bytes != 0)
+    throw std::invalid_argument("nemochonk: blocked KV needs split attention");
   AttentionKernel<<<dim3(kHeads, rows), 256, 0, s>>>(
-      q, ldq, k_cache, v_cache, pos0, sel, count, sel_ld, out, ldo);
+      q, ldq, static_cast<const __half*>(k_cache),
+      static_cast<const __half*>(v_cache), pos0, sel, count, sel_ld, out, ldo);
 }
 
 void RouterSelect(hipStream_t s, const float* logits, const float* bias,

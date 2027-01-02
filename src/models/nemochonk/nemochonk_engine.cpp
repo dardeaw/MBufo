@@ -7,6 +7,7 @@
 #include <deque>
 #include <functional>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 #include "src/core/compute/attention/blocked_kv.hpp"
@@ -716,28 +717,77 @@ void CheckCopy(hipError_t e, const char* what) {
 }  // namespace
 
 std::size_t Session::SnapshotBytes() const {
+  return RowBytes(pos_, mtp_rows_) + StateBytes();
+}
+
+std::size_t Session::SnapshotBytesAt(std::size_t position) const {
+  return RowBytes(position, position > 0 ? position - 1 : 0) + StateBytes();
+}
+
+std::size_t Session::RowBytes(std::size_t rows, std::size_t mtp_rows) const {
+  const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
+  std::size_t total = h_last_ != nullptr ? mtp_rows : 0;
+  for (const Mqa& m : mqa)
+    if (m.k != nullptr)
+      total += rows;
+  return total * L.mqa_row_bytes;
+}
+
+std::size_t Session::StateBytes() const {
   const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
   std::size_t bytes = L.logits_bytes;
-  for (std::size_t i = 0; i < mqa.size(); ++i) {
-    if (mqa[i].k != nullptr)
-      bytes += pos_ * L.mqa_row_bytes;
-    if (gdp[i].state != nullptr)
+  for (const Gdp& g : gdp)
+    if (g.state != nullptr)
       bytes += L.gdp_state_bytes + L.gdp_conv_bytes;
-  }
-  if (h_last_ != nullptr)
-    bytes += mtp_rows_ * L.mqa_row_bytes + L.h_last_bytes;
-  return bytes;
+  return bytes + (h_last_ != nullptr ? L.h_last_bytes : 0);
 }
 
 std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
     hip::PinnedCopier& copier) const {
   const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
-  auto snap = std::make_unique<SessionSnapshot>();
-  snap->position_ = pos_;
-  snap->mtp_rows_ = mtp_rows_;
+  auto state = std::make_shared_for_overwrite<unsigned char[]>(StateBytes());
+  unsigned char* out = state.get();
+  const auto put = [&](const float* src, std::size_t bytes, const char* what) {
+    CheckCopy(copier.ToHost(out, src, bytes), what);
+    out += bytes;
+  };
+  for (const Gdp& g : gdp) {
+    if (g.state != nullptr) {
+      put(g.state, L.gdp_state_bytes, "gdp state");
+      put(g.conv, L.gdp_conv_bytes, "gdp conv");
+    }
+  }
+  put(logits_, L.logits_bytes, "logits");
+  if (h_last_ != nullptr)
+    put(h_last_, L.h_last_bytes, "h_last");
+  auto snap = SaveRows(pos_, mtp_rows_, std::move(state), copier);
   snap->history_ = history_;
-  snap->data_.resize(SnapshotBytes());
-  unsigned char* out = snap->data_.data();
+  return snap;
+}
+
+std::unique_ptr<SessionSnapshot> Session::SaveSnapshotAt(
+    const PassFrontier& frontier, hip::PinnedCopier& copier) const {
+  const std::size_t position = frontier.position;
+  if (position == 0 || position > pos_ || history_.size() < position ||
+      (h_last_ != nullptr && mtp_rows_ + 1 < position) || !frontier.data)
+    throw std::logic_error("nemochonk: no state for a snapshot inside a pass");
+  auto snap = SaveRows(position, position - 1, frontier.data, copier);
+  snap->history_.assign(history_.begin(), history_.begin() + position);
+  return snap;
+}
+
+std::unique_ptr<SessionSnapshot> Session::SaveRows(
+    std::size_t position, std::size_t mtp_rows,
+    std::shared_ptr<const unsigned char[]> state,
+    hip::PinnedCopier& copier) const {
+  const SnapshotLayout L(k_row_bytes_, v_row_bytes_);
+  auto snap = std::make_unique<SessionSnapshot>();
+  snap->position_ = position;
+  snap->mtp_rows_ = h_last_ != nullptr ? mtp_rows : 0;
+  snap->state_ = std::move(state);
+  snap->state_bytes_ = StateBytes();
+  snap->rows_.resize(RowBytes(position, mtp_rows));
+  unsigned char* out = snap->rows_.data();
   const auto rows_out = [&](const Mqa& m, std::size_t rows) {
     const std::size_t kb = rows * L.k_row_bytes;
     const std::size_t vb = rows * L.v_row_bytes;
@@ -749,24 +799,11 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(
     CheckCopy(copier.ToHost(out, m.idx, ib), "idx");
     out += ib;
   };
-  for (std::size_t i = 0; i < mqa.size(); ++i) {
-    if (mqa[i].k != nullptr)
-      rows_out(mqa[i], pos_);
-    if (gdp[i].state != nullptr) {
-      CheckCopy(copier.ToHost(out, gdp[i].state, L.gdp_state_bytes),
-                "gdp state");
-      out += L.gdp_state_bytes;
-      CheckCopy(copier.ToHost(out, gdp[i].conv, L.gdp_conv_bytes), "gdp conv");
-      out += L.gdp_conv_bytes;
-    }
-  }
-  CheckCopy(copier.ToHost(out, logits_, L.logits_bytes), "logits");
-  out += L.logits_bytes;
-  if (h_last_ != nullptr) {
-    rows_out(mtp, mtp_rows_);
-    CheckCopy(copier.ToHost(out, h_last_, L.h_last_bytes), "h_last");
-    out += L.h_last_bytes;
-  }
+  for (const Mqa& m : mqa)
+    if (m.k != nullptr)
+      rows_out(m, position);
+  if (h_last_ != nullptr)
+    rows_out(mtp, mtp_rows);
   return snap;
 }
 
@@ -782,7 +819,7 @@ void Session::RestoreSnapshot(const SessionSnapshot& snap,
     BackRows(0, pos);
   if (h_last_ != nullptr && mtp_rows > 0)
     BackMtpRows(0, mtp_rows);
-  const unsigned char* in = snap.data_.data();
+  const unsigned char* in = snap.rows_.data();
   const auto rows_in = [&](const Mqa& m, std::size_t rows) {
     const std::size_t kb = rows * L.k_row_bytes;
     const std::size_t vb = rows * L.v_row_bytes;
@@ -794,24 +831,25 @@ void Session::RestoreSnapshot(const SessionSnapshot& snap,
     CheckCopy(copier.ToDevice(m.idx, in, ib), "idx");
     in += ib;
   };
-  for (std::size_t i = 0; i < mqa.size(); ++i) {
-    if (mqa[i].k != nullptr)
-      rows_in(mqa[i], pos);
-    if (gdp[i].state != nullptr) {
-      CheckCopy(copier.ToDevice(gdp[i].state, in, L.gdp_state_bytes),
-                "gdp state");
-      in += L.gdp_state_bytes;
-      CheckCopy(copier.ToDevice(gdp[i].conv, in, L.gdp_conv_bytes), "gdp conv");
-      in += L.gdp_conv_bytes;
+  for (const Mqa& m : mqa)
+    if (m.k != nullptr)
+      rows_in(m, pos);
+  if (h_last_ != nullptr)
+    rows_in(mtp, mtp_rows);
+  in = snap.state_.get();
+  const auto state_in = [&](float* dst, std::size_t bytes, const char* what) {
+    CheckCopy(copier.ToDevice(dst, in, bytes), what);
+    in += bytes;
+  };
+  for (const Gdp& g : gdp) {
+    if (g.state != nullptr) {
+      state_in(g.state, L.gdp_state_bytes, "gdp state");
+      state_in(g.conv, L.gdp_conv_bytes, "gdp conv");
     }
   }
-  CheckCopy(copier.ToDevice(logits_, in, L.logits_bytes), "logits");
-  in += L.logits_bytes;
-  if (h_last_ != nullptr) {
-    rows_in(mtp, mtp_rows);
-    CheckCopy(copier.ToDevice(h_last_, in, L.h_last_bytes), "h_last");
-    in += L.h_last_bytes;
-  }
+  state_in(logits_, L.logits_bytes, "logits");
+  if (h_last_ != nullptr)
+    state_in(h_last_, L.h_last_bytes, "h_last");
   pos_ = pos;
   mtp_rows_ = mtp_rows;
   history_ = snap.history_;
@@ -1336,11 +1374,11 @@ class NemoFlashDecodeKernel final
       const core::compute::flash_sink::FlashDecodeArgs& a) const override {
     const auto* aux = static_cast<const NemoDecodeAux*>(a.aux);
     hipk::Attention(static_cast<hipStream_t>(a.stream), a.q, aux->ldq,
-                    static_cast<const __half*>(a.k_cache),
-                    static_cast<const __half*>(a.v_cache),
-                    static_cast<int>(a.start_pos),
+                    a.k_cache, a.v_cache, static_cast<int>(a.start_pos),
                     static_cast<int>(a.n_tokens), aux->sel, aux->count,
-                    aux->sel_ld, a.out, aux->ldo, a.partials);
+                    aux->sel_ld, a.out, aux->ldo, a.partials,
+                    static_cast<int>(a.key_block_bytes),
+                    static_cast<int>(a.value_block_bytes));
     return true;
   }
   [[nodiscard]] std::string_view Name() const override { return "nemo_mqa"; }
@@ -1350,6 +1388,40 @@ class NemoFlashDecodeKernel final
 const core::compute::flash_sink::IFlashDecodeKernel& DecodeKernel() {
   static const NemoFlashDecodeKernel kInstance;
   return kInstance;
+}
+
+void Engine::DecodeAttention(const Session::Mqa& m, Scratch& sc, const float* q,
+                             float* out, const std::int32_t* sel,
+                             const std::int32_t* count, int p0, int rows) {
+  const NemoDecodeAux aux{Fused::kMqaRows, sel, count, Config::kIdxTopK, kLdQ};
+  core::compute::flash_sink::FlashDecodeArgs a{
+      q,
+      m.k,
+      m.v,
+      nullptr,
+      out,
+      static_cast<std::uint32_t>(rows),
+      static_cast<std::uint32_t>(p0),
+      static_cast<std::uint32_t>(p0 + rows),
+      16,
+      1,
+      256,
+      0,
+      1.0F,
+      stream_,
+      sc.score,
+      0,
+      &aux};
+  // Only the attended keys are decoded. Expanding the whole history first
+  // would cost every step time in proportion to the context.
+  if (kv_blocked_ && hipk::AttentionSplits(p0, rows, sc.score)) {
+    a.key_block_bytes = k_bb_;
+    a.value_block_bytes = v_bb_;
+  } else {
+    std::tie(a.k_cache, a.v_cache) =
+        StageMqaKv(m, static_cast<std::uint32_t>(p0 + rows));
+  }
+  (void)DecodeKernel().Decode(a);
 }
 
 void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
@@ -1415,23 +1487,17 @@ void Engine::MqaMixer(const DeviceBlock& b, Session::Mqa& m, Scratch& sc,
       run_dense(0, rows);
     }
   }
-  const auto [k_plane, v_plane] =
-      StageMqaKv(m, static_cast<std::uint32_t>(n_kv));
-  if (sc.prefill)
+  if (sc.prefill) {
+    const auto [k_plane, v_plane] =
+        StageMqaKv(m, static_cast<std::uint32_t>(n_kv));
     hipk::AttentionPrefill(st, sc.proj, Fused::kMqaRows, k_plane, v_plane, p0,
                            rows, sparse ? sc.sel : nullptr,
                            sparse ? sc.count : nullptr, C::kIdxTopK, sc.o,
                            kAttentionPrecision, kLdQ);
-  else
-    {
-      const NemoDecodeAux aux{Fused::kMqaRows, sparse ? sc.sel : nullptr,
-                              sparse ? sc.count : nullptr, C::kIdxTopK, kLdQ};
-      (void)DecodeKernel().Decode(
-          {sc.proj, k_plane, v_plane, nullptr, sc.o,
-           static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(p0),
-           static_cast<std::uint32_t>(p0 + rows), 16, 1, 256,
-           0, 1.0F, st, sc.score, 0, &aux});
-    }
+  } else {
+    DecodeAttention(m, sc, sc.proj, sc.o, sparse ? sc.sel : nullptr,
+                    sparse ? sc.count : nullptr, p0, rows);
+  }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
 }
 
@@ -1499,20 +1565,10 @@ void Engine::BatchMixer(const DeviceBlock& b, int il, Scratch& sc, int rows) {
                    row(sc.sel, r, C::kIdxTopK), sc.count + r, topk_scratch);
       }
     }
-    {
-      const auto [k_plane, v_plane] =
-          StageMqaKv(m, static_cast<std::uint32_t>(n_kv));
-      const NemoDecodeAux aux{Fused::kMqaRows,
-                              sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
-                              sparse ? sc.count + L.row0 : nullptr,
-                              C::kIdxTopK, kLdQ};
-      (void)DecodeKernel().Decode(
-          {row(sc.proj, L.row0, Fused::kMqaRows), k_plane, v_plane, nullptr,
-           row(sc.o, L.row0, kLdQ), static_cast<std::uint32_t>(L.rows),
-           static_cast<std::uint32_t>(p0),
-           static_cast<std::uint32_t>(p0 + L.rows), 16, 1, 256, 0,
-           1.0F, st, sc.score, 0, &aux});
-    }
+    DecodeAttention(m, sc, row(sc.proj, L.row0, Fused::kMqaRows),
+                    row(sc.o, L.row0, kLdQ),
+                    sparse ? row(sc.sel, L.row0, C::kIdxTopK) : nullptr,
+                    sparse ? sc.count + L.row0 : nullptr, p0, L.rows);
   }
   Mm(sc, b.mqa_out, sc.o, kLdQ, sc.upd, kLdU, rows, hipk::Epilogue::kStore);
 }
@@ -2050,6 +2106,35 @@ void Engine::PrefillThrough(Session& s, std::span<const std::int32_t> tokens,
     cp.gdp_conv = cp_conv_ + i * gdp * kGdpConvFloats;
     consume(i, cp);
   }
+}
+
+std::vector<PassFrontier> Engine::PrefillCapture(
+    Session& s, std::span<const std::int32_t> tokens, bool logits,
+    std::span<const std::size_t> boundaries, hip::PinnedCopier& copier,
+    const PrefillYield* yield) {
+  std::vector<PassFrontier> frontiers(boundaries.size());
+  const auto consume = [&](std::size_t i, const PrefillCheckpoint& cp) {
+    PassFrontier& f = frontiers[i];
+    f.position = cp.position;
+    auto data = std::make_shared_for_overwrite<unsigned char[]>(
+        PrefillCheckpointScratchBytes());
+    unsigned char* out = data.get();
+    f.data = data;
+    const auto put = [&](const float* src, std::size_t floats) {
+      const std::size_t bytes = floats * sizeof(float);
+      CheckCopy(copier.ToHost(out, src, bytes), "checkpoint");
+      out += bytes;
+    };
+    for (std::size_t g = 0; g < static_cast<std::size_t>(gdp_blocks_); ++g) {
+      put(cp.gdp_state + g * kGdpStateFloats, kGdpStateFloats);
+      put(cp.gdp_conv + g * kGdpConvFloats, kGdpConvFloats);
+    }
+    put(cp.logits, Config::kVocab);
+    if (cp.h_last != nullptr)
+      put(cp.h_last, Config::kEmbd);
+  };
+  PrefillThrough(s, tokens, logits, boundaries, consume, yield);
+  return frontiers;
 }
 
 void Engine::Decode(Session& s, std::span<const std::int32_t> tokens,

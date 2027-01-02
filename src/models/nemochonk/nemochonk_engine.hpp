@@ -125,7 +125,7 @@ struct PrefillCancelled : std::runtime_error {
 class SessionSnapshot {
 public:
   [[nodiscard]] std::size_t SizeBytes() const {
-    return data_.size() + history_.size() * sizeof(std::int32_t);
+    return rows_.size() + state_bytes_ + history_.size() * sizeof(std::int32_t);
   }
   [[nodiscard]] std::size_t position() const { return position_; }
 
@@ -134,13 +134,32 @@ private:
   std::size_t position_{0};
   std::size_t mtp_rows_{0};
   std::vector<std::int32_t> history_;
-  std::vector<unsigned char> data_;
+  std::vector<unsigned char> rows_;  ///< K/V/indexer rows, block by block
+  /// Everything else (PassFrontier::data), shared with the pass that made it.
+  std::shared_ptr<const unsigned char[]> state_;
+  std::size_t state_bytes_{0};
+};
+
+/// Host copy of what a session at `position` holds besides its K/V/indexer
+/// rows: every GDP block's state and conv window, the logits and, with an MTP
+/// head, h_last. Taken inside a longer prompt pass (Engine::PrefillCapture),
+/// it makes a snapshot of that position possible after the pass.
+struct PassFrontier {
+  std::size_t position{0};
+  std::shared_ptr<const unsigned char[]> data;
 };
 
 class Session {
 public:
   /// Host bytes SaveSnapshot needs at the current position.
   [[nodiscard]] std::size_t SnapshotBytes() const;
+  /// Host bytes of a snapshot at `position`, as a pass ending there leaves it.
+  [[nodiscard]] std::size_t SnapshotBytesAt(std::size_t position) const;
+  /// The snapshot a pass ending at `frontier.position` would have left. The
+  /// session must have run past that position and not been cut back below it.
+  /// Synchronous; the engine stream must be idle.
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshotAt(
+      const PassFrontier& frontier, hip::PinnedCopier& copier) const;
   /// Copies the state out (synchronous). The engine stream must be idle.
   [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveSnapshot(
       hip::PinnedCopier& copier) const;
@@ -210,6 +229,15 @@ public:
 private:
   friend class Engine;
   friend class SessionStateAccess;  // the cache's row/state copies
+  /// Host bytes of the K/V/indexer rows and of everything else.
+  [[nodiscard]] std::size_t RowBytes(std::size_t rows,
+                                     std::size_t mtp_rows) const;
+  [[nodiscard]] std::size_t StateBytes() const;
+  /// A snapshot of the first rows around `state` (StateBytes() of it).
+  [[nodiscard]] std::unique_ptr<SessionSnapshot> SaveRows(
+      std::size_t position, std::size_t mtp_rows,
+      std::shared_ptr<const unsigned char[]> state,
+      hip::PinnedCopier& copier) const;
   /// Backs K/V/indexer rows [first, end) before they are written.
   void BackRows(std::size_t first, std::size_t end);
   /// Same for the MTP head's rows.
@@ -355,6 +383,12 @@ public:
                       bool logits, std::span<const std::size_t> boundaries,
                       const PrefillCheckpointConsumer& consume,
                       const PrefillYield* yield = nullptr);
+  /// PrefillThrough that returns each boundary's private state in host memory,
+  /// where later passes cannot overwrite it.
+  [[nodiscard]] std::vector<PassFrontier> PrefillCapture(
+      Session& s, std::span<const std::int32_t> tokens, bool logits,
+      std::span<const std::size_t> boundaries, hip::PinnedCopier& copier,
+      const PrefillYield* yield = nullptr);
   /// The index of trunk block `block` among the GDP blocks (-1 for MQA).
   [[nodiscard]] int gdp_ordinal(std::size_t block) const {
     return gdp_ordinal_.at(block);
@@ -491,6 +525,11 @@ private:
   /// In blocked mode, dequantizes [0, kv_len) into the shared staging pair.
   [[nodiscard]] std::pair<const __half*, const __half*> StageMqaKv(
       const Session::Mqa& kv, std::uint32_t kv_len);
+  /// Attention of `rows` decode rows at p0 over `kv`, reading blocked KV in
+  /// place where the kernel can. `sel` null: every key up to the row's own.
+  void DecodeAttention(const Session::Mqa& kv, Scratch& sc, const float* q,
+                       float* out, const std::int32_t* sel,
+                       const std::int32_t* count, int p0, int rows);
 
   /// The K, V and indexer-key rows of an MQA block for `xa` (sc.proj holds
   /// them after; with `with_q`, the queries too).

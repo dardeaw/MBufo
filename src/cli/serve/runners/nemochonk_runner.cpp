@@ -2,11 +2,13 @@
 // engine sessions with serial one-token decode. No prefix snapshots, MTP,
 // vision or tool-call parsing yet (see docs/models/mistral-5-nano/README.md).
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cmath>
 #include <iostream>
 #include <limits>
 #include <list>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -88,6 +90,7 @@ public:
   }
   void Renew() {
     const std::lock_guard lock(owner_->mutex);
+    frontiers.clear();
     session_.reset();
     session_ = owner_->engine().NewSession();
     if (!image_rows_.empty())
@@ -139,6 +142,15 @@ public:
   }
   [[nodiscard]] nc::Session& session() const override { return *session_; }
   std::optional<TextDecodeSelection> pending;  ///< selected, not yet run
+  /// Checkpoints inside the last prefill step, until the state moves on.
+  std::vector<nc::PassFrontier> frontiers;
+  [[nodiscard]] const nc::PassFrontier& Frontier(std::size_t position) const {
+    const auto it =
+        std::ranges::find(frontiers, position, &nc::PassFrontier::position);
+    if (it == frontiers.end())
+      throw std::runtime_error("NemoChonk snapshot position was not marked");
+    return *it;
+  }
   std::unique_ptr<nc::NemoChonkTargetExecutor> target;
   std::unique_ptr<speculative::SpeculativeVerifier> verifier;
   std::vector<float> host_logits;
@@ -267,6 +279,7 @@ public:
             owner->Advance(st, steps[i].selections.front().token);
             continue;
           }
+          st.frontiers.clear();
           budgets[i] = static_cast<std::uint32_t>(budget);
           current[i][0] = static_cast<tokenization::TokenId>(
               steps[i].selections.front().token);
@@ -353,6 +366,7 @@ public:
         const std::array<tokenization::TokenId, 1> current{
             static_cast<tokenization::TokenId>(step.selections.front().token)};
         speculative::SpeculativeVerifier::StepResult result;
+        st.frontiers.clear();
         try {
           const std::lock_guard lock(owner_->mutex);
           result = st.verifier->VerifyStep(
@@ -406,6 +420,7 @@ public:
           if (pos >= owner->max_context_)
             throw std::runtime_error("NemoChonk context is full");
           st.has_logits = false;
+          st.frontiers.clear();
           states.push_back(&st);
           sessions.push_back(&st.session());
           ids.push_back(static_cast<std::int32_t>(a.token));
@@ -434,6 +449,7 @@ public:
   };
   struct CooperativeImpl final : public CooperativePrefillCapable {
     [[nodiscard]] bool SupportsYield() const noexcept override { return true; }
+    [[nodiscard]] bool SupportsMarks() const noexcept override { return true; }
   };
   BatchedDecodeImpl batched_decode_{this};
   BatchedAdvanceImpl batched_advance_{this};
@@ -462,6 +478,22 @@ public:
     return std::make_unique<NemoTextRunnerSnapshot>(
         owner_, st.session().SaveSnapshot(owner_->snapshot_copier));
   }
+  // A checkpoint inside a prefill step: the rows below it never change
+  // afterwards, and the step kept the recurrent state and logits it had there.
+  [[nodiscard]] std::size_t SnapshotBytesAt(
+      const TextRunnerState& state, std::size_t position) const override {
+    return Require(state).session().SnapshotBytesAt(position) +
+           position * sizeof(std::int32_t);
+  }
+  [[nodiscard]] std::unique_ptr<TextRunnerSnapshot> SnapshotAt(
+      const TextRunnerState& state, std::size_t position) const override {
+    const auto& st = Require(state);
+    const auto& frontier = st.Frontier(position);
+    const std::lock_guard lock(owner_->mutex);
+    HipOk(hipStreamSynchronize(owner_->engine().stream()), "snapshot sync");
+    return std::make_unique<NemoTextRunnerSnapshot>(
+        owner_, st.session().SaveSnapshotAt(frontier, owner_->snapshot_copier));
+  }
   void RestoreOrFork(TextRunnerState& state,
                      const TextRunnerSnapshot& snapshot) const override {
     const auto* snap = dynamic_cast<const NemoTextRunnerSnapshot*>(&snapshot);
@@ -471,6 +503,7 @@ public:
           "NemoChonk snapshot does not belong to this model");
     auto& st = Require(state);
     st.pending.reset();
+    st.frontiers.clear();
     const std::lock_guard lock(owner_->mutex);
     HipOk(hipStreamSynchronize(owner_->engine().stream()), "restore sync");
     try {
@@ -500,10 +533,14 @@ public:
                             ? static_cast<std::size_t>(nc::Engine::kMaxDecodeBatch)
                             : 0,
                     .prefix_reuse = true,
+                    .in_pass_checkpoint = true,
                     .mixed_prefill_decode = false,
                     // Prompt passes split into layer groups; the scheduler's
                     // decode round runs between them (the mixed schedule).
                     .layered_prefill = true,
+                    // A pass keeps the state of the positions inside it that
+                    // need a checkpoint, so they do not split it.
+                    .prefill_marks = true,
                 },
             .persistence = std::nullopt};
   }
@@ -768,15 +805,13 @@ public:
       throw std::logic_error("NemoChonk prefill offset does not match state");
     if (offset >= prompt.size())
       throw std::logic_error("NemoChonk prefill has no input");
-    const std::size_t n = std::min({max_input_tokens, prompt.size() - offset,
-                                    static_cast<std::size_t>(nc::Engine::kPassRows)});
+    std::size_t n = std::min({max_input_tokens, prompt.size() - offset,
+                              static_cast<std::size_t>(nc::Engine::kPassRows)});
     if (offset + n > max_context_)
       throw std::runtime_error("NemoChonk prompt exceeds the context");
-    const bool last = offset + n == prompt.size();
-    std::vector<std::int32_t> ids(prompt.begin() + offset,
-                                  prompt.begin() + offset + n);
     st.has_logits = false;
     st.pending.reset();
+    st.frontiers.clear();
     if (st.session().history().size() != offset) {
       const std::vector<std::int32_t> known(prompt.begin(),
                                             prompt.begin() + offset);
@@ -786,6 +821,26 @@ public:
     // without the engine lock (the engine finishes its group before yielding,
     // and decode uses its own scratch).
     std::unique_lock lock(owner_->mutex);
+    std::vector<std::size_t> inside;
+    const auto find_inside = [&] {
+      inside.clear();
+      for (const std::size_t mark : st.prefill_marks())
+        if (mark > offset && mark < offset + n)
+          inside.push_back(mark);
+    };
+    find_inside();
+    if (!inside.empty()) {
+      // Captures live in one pass: the step ends where that pass must.
+      constexpr auto kMost =
+          static_cast<std::size_t>(nc::Engine::kMaxPassCheckpoints);
+      if (inside.size() > kMost)
+        n = inside[kMost] - offset;
+      n = owner_->engine().PrefillPassRows(n);
+      find_inside();
+    }
+    const bool last = offset + n == prompt.size();
+    const std::vector<std::int32_t> ids(prompt.begin() + offset,
+                                        prompt.begin() + offset + n);
     const nc::PrefillYield yield{
         static_cast<int>(st.prefill_yield_groups()),
         [&] {
@@ -803,7 +858,11 @@ public:
         yield.groups >= 2 || yield.cancelled ? &yield : nullptr;
     try {
       auto& e = owner_->engine();
-      e.Prefill(st.session(), ids, last, y);
+      if (inside.empty())
+        e.Prefill(st.session(), ids, last, y);
+      else
+        st.frontiers = e.PrefillCapture(st.session(), ids, last, inside,
+                                        owner_->snapshot_copier, y);
       HipOk(hipStreamSynchronize(e.stream()), "prefill");
     } catch (...) {
       if (lock.owns_lock())
@@ -813,6 +872,41 @@ public:
     }
     st.has_logits = last;
     return {.consumed_tokens = n, .decode_ready = last};
+  }
+
+  [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens,
+      std::size_t position) const override {
+    const std::size_t n =
+        std::min({max_input_tokens, prompt.size() - offset,
+                  static_cast<std::size_t>(nc::Engine::kPassRows)});
+    const std::lock_guard lock(owner_->mutex);
+    const auto& e = owner_->engine();
+    if (!e.CanCaptureInPass(offset, n, position) || !e.CanPrefillPassRows(n))
+      return std::nullopt;
+    return SnapshotBytesAt(state, position);
+  }
+  [[nodiscard]] TextPrefillStep PrefillThrough(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens, std::size_t position,
+      std::unique_ptr<TextRunnerSnapshot>* captured,
+      const std::function<std::unique_ptr<TextRunnerSnapshot>()>& = {})
+      const override {
+    std::vector<std::size_t> marks(state.prefill_marks().begin(),
+                                   state.prefill_marks().end());
+    if (!std::ranges::binary_search(marks, position))
+      marks.insert(std::ranges::upper_bound(marks, position), position);
+    state.SetPrefillMarks(std::move(marks));
+    auto step = Prefill(state, prompt, offset, max_input_tokens);
+    if (offset + step.consumed_tokens > position) {
+      const auto started = std::chrono::steady_clock::now();
+      *captured = SnapshotAt(state, position);
+      step.checkpoint_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+    }
+    return step;
   }
 
   [[nodiscard]] TextDecodeSelection SelectNext(
@@ -838,6 +932,7 @@ public:
       throw std::runtime_error("NemoChonk context is full");
     const std::int32_t id = static_cast<std::int32_t>(token);
     st.has_logits = false;
+    st.frontiers.clear();
     try {
       const std::lock_guard lock(owner_->mutex);
       auto& e = owner_->engine();
